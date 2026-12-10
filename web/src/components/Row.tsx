@@ -124,7 +124,7 @@ export function Row({
             <Tag
               look="maybe"
               tip={tr(
-                `机器猜这句是 ${maybeOf} 的概率。它没归给 ${maybeOf}，但有可能是`,
+                `模型预测该片段属于 ${maybeOf} 的概率（未直接归属，但有可能属于该角色）`,
                 `The machine's chance that this line is ${maybeOf}. It didn't give it to them, but it might be`,
               )}
             >
@@ -137,7 +137,7 @@ export function Row({
               name={best.name}
               p={best.p}
               title={tr(
-                "机器觉得这句是这个目标角色的概率",
+                "模型预测该片段属于此目标角色的概率",
                 "The machine's chance that this line is this target character",
               )}
             />

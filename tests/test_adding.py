@@ -191,8 +191,8 @@ def test_bad_input_is_refused_before_starting(files: Path, monkeypatch: pytest.M
         job.start(files / "good.mkv", files / "ep.ass", offset=0, display_subtitles=files / "x.srt")
     with pytest.raises(ValueError, match="cannot read this subtitle file"):
         job.start(files / "good.mkv", files / "notes.ass", offset=0)
-    monkeypatch.setattr("avoc.pipeline.has_hf_token", lambda: False)
-    with pytest.raises(ValueError, match="no Hugging Face token"):
+    monkeypatch.setattr("shutil.which", lambda _: None)
+    with pytest.raises(ValueError, match="FFmpeg was not found"):
         job.start(files / "good.mkv", files / "ep.ass")
     assert job.status()["state"] == "idle"
 
@@ -253,10 +253,10 @@ def test_every_problem_is_given_before_any_episode_starts(
     with pytest.raises(ValueError, match="repeated names: a"):
         job.enqueue([episode(files, "a", "good.mkv"), episode(files, "a", "good2.mkv")], offset=0)
     # A reason every episode shares is said once, without the names.
-    monkeypatch.setattr("avoc.pipeline.has_hf_token", lambda: False)
+    monkeypatch.setattr("shutil.which", lambda _: None)
     with pytest.raises(ValueError) as refused:
         job.enqueue([episode(files, "a", "good.mkv"), episode(files, "b", "good2.mkv")])
-    assert str(refused.value).count("no Hugging Face token") == 1
+    assert str(refused.value).count("FFmpeg was not found") == 1
     assert job.status()["state"] == "idle"
     assert not (files / "work" / "adding.json").exists()
 

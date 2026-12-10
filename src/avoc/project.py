@@ -82,8 +82,8 @@ def segment_rows(episode: str, spans: list[dict[str, Any]]) -> list[dict[str, An
         key = line_key(row)
         if not (math.isfinite(key[0]) and math.isfinite(key[1])):
             raise ValueError("Clip subtitle times must be finite")
-        if not key[0] <= round(start, 3) < round(end, 3) <= key[1]:
-            raise ValueError("A clip must lie inside its subtitle line")
+        if not (round(start, 3) < key[1] and round(end, 3) > key[0]):
+            raise ValueError("A clip must overlap its subtitle line")
         if key in seen:
             raise ValueError("Clip has a duplicate time range (in milliseconds)")
         seen.add(key)

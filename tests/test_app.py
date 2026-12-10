@@ -483,11 +483,14 @@ def test_clips_whose_voices_overlap_are_marked() -> None:
     assert overlapping(spans) == {(0.0, 2.0), (1.5, 3.0)}
 
 
-def test_a_clip_must_lie_inside_its_line() -> None:
+def test_a_clip_must_overlap_its_line() -> None:
     from avoc.project import segment_rows
 
+    # Small outward snap beyond the subtitle line is allowed, as long as it overlaps the line.
+    rows = segment_rows("ep1", [{"start": 0.8, "end": 2.2, "line_start": 1.0, "line_end": 2.0}])
+    assert len(rows) == 1
     with pytest.raises(ValueError):
-        segment_rows("ep1", [{"start": 0.5, "end": 2.5, "line_start": 1.0, "line_end": 2.0}])
+        segment_rows("ep1", [{"start": 2.5, "end": 3.0, "line_start": 1.0, "line_end": 2.0}])
 
 
 def test_an_episode_without_voiceprints_is_skipped_not_fatal(tmp_path: Path) -> None:

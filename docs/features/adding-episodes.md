@@ -16,10 +16,11 @@ Open it from the first page of an empty workspace, or with "+ Add an episode…"
 
 - **What the voices are for** is chosen once, at the top of the form before the first episode, and kept in the workspace (`labels/purpose.json`). It starts at "Read text aloud (GPT-SoVITS and such)", which keeps both ways open. After that the form and Export only show it; switching later is not supported yet ([roadmap](../ROADMAP.md#labeling-interface)).
 - **Video** and **the language the characters speak**: by default the language is taken from the audio track, and the form shows which track and language. Change it only to collect a dub.
+- **Voice separation**: by default the built-in model separates vocals from the video's audio track. Choose "Already vocals (skip)" when the video's audio was already separated in another tool (such as Jianying or MSST), or "Use a separate vocal file" (for one episode) to reuse an existing vocal track without separating again.
 - **Main subtitles**, best in that language. The form shows the language of each subtitle file. When the voices are for reading text aloud, the main subtitles must be in the spoken language (a bilingual file counts): with a translation there, Start stays off and the form says to put it under secondary subtitles, or, before the first episode, to choose "Sound only". With "Sound only", a translation is accepted, and the form warns in large type that such an episode can never give text later.
 - **Secondary subtitles**, if you like.
 - **Episode name**: left empty, it is the next unused `epNN`. A name such as `usagi-s1-ep01` keeps several anime or seasons apart in one workspace.
-- **Offset**: filled in with the last episode's offset. Leave it empty to have it measured; that needs the [Hugging Face token](../guide/install.md#hugging-face-token-for-automatic-timing).
+- **Offset**: filled in with the last episode's offset. Leave it empty to have it measured automatically ([automatic subtitle timing](../guide/install.md#automatic-subtitle-timing)).
 
 "Browse…" next to each box opens the system's file window ([where it opens](../UI_DESIGN.md#typing)); pasting a path also works. If the window cannot open, for example a Linux Python built without Tk or no desktop, the page says so; paste the paths instead.
 

@@ -204,19 +204,19 @@ export function ExportView({
         <Choice
           value={includeAuto ? "auto" : "confirmed"}
           options={[
-            ["confirmed", tr("只要人确认过的", "Only confirmed by you")],
-            ["auto", tr("再加上机器很自信的", "Plus the machine's confident ones")],
+            ["confirmed", tr("仅人工已确认", "Only confirmed by you")],
+            ["auto", tr("包含模型高置信度预测", "Plus the machine's confident ones")],
           ]}
           onPick={(v) => setIncludeAuto(v === "auto")}
         />
         <Note>
           {includeAuto
             ? tr(
-                `机器很自信指自信程度不低于 ${pct(state.model.auto_confidence)}，第 3 集上这一档约 97% 判对。训练数据里混进别人的声音，模型就会学歪。`,
+                `高置信度指置信度不低于 ${pct(state.model.auto_confidence)}（第 3 集实测准确率约 97%）。若训练数据混入其他说话人声音，会影响模型训练效果。`,
                 `Confident means at least ${pct(state.model.auto_confidence)} sure; on episode 3 about 97% of these were right. Other people's voices in the training data make the voice model learn the wrong thing.`,
               )
             : tr(
-                "最干净。数据不够时再考虑加上机器很自信的。",
+                "最干净。数据量不足时再考虑加入模型高置信度预测。",
                 "The cleanest. Add the machine's confident ones only if you don't have enough.",
               )}
         </Note>

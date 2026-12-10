@@ -21,7 +21,7 @@ from avoc.language import say
 MAX_LINE = 20.0
 SEARCH_SECONDS = 30.0
 STEP = 0.01
-MIN_OVERLAP_RATIO = 0.6
+MIN_OVERLAP_RATIO = 0.5
 
 OTHER_ENCODINGS = ["gb18030", "big5", "cp932", "euc_jp", "euc_kr", "cp1252"]
 """Encodings tried for a file that is not UTF-8. Older Chinese subtitles are often GBK (GB18030

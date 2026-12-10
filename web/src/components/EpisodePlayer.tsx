@@ -11,6 +11,8 @@ const FRAME = 0.04;
 
 interface EpisodePlayerProps {
   clip: Clip;
+  /* Live preview boundaries when trimming; defaults to clip.start / clip.end. */
+  range?: { start: number; end: number };
   hasVideo: boolean;
   sound: Sound;
   context: number;
@@ -36,6 +38,7 @@ interface EpisodePlayerProps {
    more than DRIFT apart. With no video, the vocals play alone. Each line stops at its end, as a cut would. */
 export function EpisodePlayer({
   clip,
+  range,
   hasVideo,
   sound,
   context,
@@ -50,27 +53,35 @@ export function EpisodePlayer({
   const video = useRef<HTMLVideoElement | null>(null);
   const audio = useRef<HTMLAudioElement | null>(null);
   const track = hasVideo ? sound : "vocals";
+  const activeStart = range ? range.start : clip.start;
+  const activeEnd = range ? range.end : clip.end;
+  const customRange =
+    !!range && (Math.abs(range.start - clip.start) > 1e-4 || Math.abs(range.end - clip.end) > 1e-4);
   /* As the cuts do: the line itself, with the extra context when there is some, and `pad` more picture at each
      end. The vocals are heard only within the line; the original sound plays all of it. */
-  const heardFrom = Math.max(0, clip.start - context);
-  const heardTo = clip.end + context;
+  const heardFrom = Math.max(0, activeStart - context);
+  const heardTo = activeEnd + context;
   const extra = hasVideo ? pad : 0;
   const from = Math.max(0, heardFrom - extra);
   const to = heardTo + extra;
   const muteOutside = extra > 0 && track === "vocals";
-  /* The vocals come from the line's own cut, which the server makes in a few hundredths of a second: it holds
-     exactly the line (with any extra context), so nothing before or after it is heard, however late the speakers
-     are, and it ends by itself. The picture still comes from the copy and follows it. With the padded picture the
-     vocals play through the pad muted, so then they come from the copy. `shift` is the episode time of the
-     sound's start. */
-  const ownCut = track === "vocals" && extra === 0;
-  const shift = ownCut ? heardFrom : 0;
-  const soundKey = ownCut ? `${clip.id}-${context}` : `${clip.episode}-${track}`;
   /* The picture stays hidden until it has been moved to the line, so the frame it was on, from another line or
      the episode's start, is not shown under the spinner as if it were this line. A drift correction, a replay of
      the same line or another sound keeps it shown. */
-  const place = `${clip.id}-${context}-${pad}`;
+  const place = `${clip.id}-${clip.start}-${clip.end}-${context}-${pad}`;
   const [placedAt, setPlacedAt] = useState<string | null>(null);
+  /* When the user clicks outside the clip's own cut on the waveform, temporarily switch to the whole-episode
+     vocals copy so scrubbing/preview works anywhere in the waveform window. */
+  const [forceWhole, setForceWhole] = useState<string | null>(null);
+  /* The vocals come from the line's own cut, which the server makes in a few hundredths of a second: it holds
+     exactly the line (with any extra context), so nothing before or after it is heard, however late the speakers
+     are, and it ends by itself. The picture still comes from the copy and follows it. With the padded picture,
+     a live draft trim range, or an outside-clip waveform seek, the vocals come from the episode's whole copy so
+     scrubbing and preview are instant. `shift` is the episode time of the sound's start. */
+  const ownCut = track === "vocals" && extra === 0 && !customRange && forceWhole !== place;
+  const shift = ownCut ? heardFrom : 0;
+  const cutVersion = `${clip.start}-${clip.end}`;
+  const soundKey = ownCut ? `${clip.id}-${context}-${cutVersion}` : `${clip.episode}-${track}`;
   /* What the event handlers below read: the line now, and whether both players should start once there. */
   const now = useRef({
     place,
@@ -87,6 +98,9 @@ export function EpisodePlayer({
     onPlaying,
   });
   const startWhenThere = useRef(false);
+  const pendingSeek = useRef<{ time: number; play: boolean } | null>(null);
+  const recentSeek = useRef<{ time: number; play: boolean; at: number } | null>(null);
+  const endedAt = useRef<number | null>(null);
   /* The players already sent to the line's start; a player made anew (another sound) is sent again. */
   const moved = useRef(new WeakSet<HTMLMediaElement>());
   const picture = () => (hasVideo ? video.current : null);
@@ -125,12 +139,15 @@ export function EpisodePlayer({
       }
       if (!moved.current.has(m)) {
         moved.current.add(m);
-        m.currentTime = now.current.from - (m === a ? now.current.shift : 0);
+        const startAt = pendingSeek.current?.time ?? now.current.from;
+        m.currentTime = Math.max(0, startAt - (m === a ? now.current.shift : 0));
       }
       if (m.seeking || m.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) there = false;
     }
     if (!there || !a) return;
+    const wantPlay = pendingSeek.current ? pendingSeek.current.play : true;
     startWhenThere.current = false;
+    pendingSeek.current = null;
     a.muted = !heard(a.currentTime + now.current.shift);
     playLog(
       a.muted ? "start, muted," : "start",
@@ -138,10 +155,15 @@ export function EpisodePlayer({
       now.current.from,
     );
     now.current.onReady();
-    a.play().catch(() => {});
+    if (wantPlay) {
+      a.play().catch(() => {});
+    } else {
+      setPlacedAt(now.current.place);
+    }
   };
 
   const jump = () => {
+    endedAt.current = null;
     audio.current?.pause();
     picture()?.pause();
     startWhenThere.current = true;
@@ -166,14 +188,27 @@ export function EpisodePlayer({
     };
   });
 
-  /* A new line, more context or another sound: go to the line's start and play it. */
+  /* A new line, saved trim, more context or another sound: go to the line's start and play it. */
   useEffect(() => {
     /* A picture already inside the new line stays shown; see `placedAt`. */
     const v = picture();
     if (v && !v.seeking && v.currentTime >= from && v.currentTime <= to) setPlacedAt(place);
     jump();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- only when the line itself changes
-  }, [clip.id, context, track, pad]);
+  }, [clip.id, clip.start, clip.end, context, track, pad]);
+
+  /* If <audio> just remounted right after a seek (e.g. the first trim nudge switched ownCut to false),
+     carry that seek onto the newly mounted audio element so preview plays cleanly. */
+  useEffect(() => {
+    const recent = recentSeek.current;
+    if (!recent || performance.now() - recent.at > 150) return;
+    recentSeek.current = null;
+    pendingSeek.current = { time: recent.time, play: recent.play };
+    startWhenThere.current = true;
+    moved.current = new WeakSet();
+    tryStart();
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- only on audio element swap
+  }, [soundKey]);
 
   /* Another episode or sound makes new players, which start at normal speed; so does each line's own cut. A sound
      slower than the picture makes the picture run ahead and be pulled back again and again. */
@@ -191,6 +226,51 @@ export function EpisodePlayer({
       replay: jump,
       pause: () => audio.current?.pause(),
       frame: () => (hasVideo ? video.current : null),
+      time: () => {
+        const a = audio.current;
+        if (!a || a.readyState < HTMLMediaElement.HAVE_METADATA) return null;
+        if (a.paused && endedAt.current !== null) return endedAt.current;
+        return a.currentTime + now.current.shift;
+      },
+      seek: (episodeTime: number, play = false) => {
+        const a = audio.current;
+        const v = picture();
+        const n = now.current;
+        const target = Math.max(0, episodeTime);
+        endedAt.current = null;
+        startWhenThere.current = false;
+        /* Seeking outside the clip's own cut needs the whole-episode vocal track. */
+        if (n.ownCut && (target < n.heardFrom - 1e-3 || target > n.heardTo + 1e-3)) {
+          pendingSeek.current = { time: target, play };
+          recentSeek.current = null;
+          startWhenThere.current = true;
+          moved.current = new WeakSet();
+          setForceWhole(n.place);
+          return;
+        }
+        recentSeek.current = { time: target, play, at: performance.now() };
+        if (v && v.readyState >= HTMLMediaElement.HAVE_METADATA) {
+          v.pause();
+          v.currentTime = target;
+          setPlacedAt(n.place);
+        }
+        if (a && a.readyState >= HTMLMediaElement.HAVE_METADATA) {
+          a.pause();
+          const rel = Math.max(0, target - n.shift);
+          a.currentTime = Number.isFinite(a.duration)
+            ? Math.min(rel, Math.max(0, a.duration - 0.01))
+            : rel;
+          if (play) {
+            a.muted = !heard(target);
+            a.play().catch(() => {});
+          }
+        } else {
+          pendingSeek.current = { time: target, play };
+          startWhenThere.current = true;
+          moved.current = new WeakSet();
+          tryStart();
+        }
+      },
     };
     return () => {
       playerRef.current = null;
@@ -209,6 +289,7 @@ export function EpisodePlayer({
     const t = sent(a);
     /* The line's own cut ends by itself, exactly at the line's end. */
     if (!n.ownCut && t >= n.to - EARLY) {
+      endedAt.current = n.to;
       a.pause();
       playLog(`stop, heard now ${a.currentTime.toFixed(3)}, sent`, t, n.to);
       n.onEnded();
@@ -292,11 +373,14 @@ export function EpisodePlayer({
     <audio
       ref={audio}
       key={soundKey}
-      src={ownCut ? media("audio", clip.id, context) : episodeMedia(clip.episode, track)}
+      src={
+        ownCut ? media("audio", clip.id, context, 0, cutVersion) : episodeMedia(clip.episode, track)
+      }
       preload="auto"
       {...loading}
       onTimeUpdate={check}
       onPlay={() => {
+        endedAt.current = null;
         follow();
         plan();
         now.current.onPlaying(true);

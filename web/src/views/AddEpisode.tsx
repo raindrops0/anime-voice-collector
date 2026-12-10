@@ -14,6 +14,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
+import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
 import { Note } from "../components/Notes";
 import { Section } from "../components/Section";
@@ -70,8 +71,8 @@ function MachineChecks({
   const shown = (list ?? []).filter((c) => all || !c.ok);
   if (list && !shown.length) return null;
   return (
-    <Section id={MACHINE} title={tr("这台机器", "This machine")}>
-      {!list && <Note>{tr("正在检查这台机器…", "Checking this machine…")}</Note>}
+    <Section id={MACHINE} title={tr("运行环境检查", "Environment checks")}>
+      {!list && <Note>{tr("正在检查运行环境…", "Checking environment…")}</Note>}
       <ul className="m-0 flex list-none flex-col gap-1 p-0 text-[13px]">
         {shown.map((c) => (
           <li
@@ -91,9 +92,7 @@ function MachineChecks({
             <span className="flex min-w-0 flex-col gap-1">
               {c.text}
               {!c.ok &&
-                (c.topic === "token" ? (
-                  <TokenSteps />
-                ) : c.topic === "ffmpeg" ? (
+                (c.topic === "ffmpeg" ? (
                   <FfmpegSteps canInstall={c.can_install} onDone={onCheck} />
                 ) : (
                   c.fix && <span className="text-muted-foreground">{c.fix}</span>
@@ -105,9 +104,7 @@ function MachineChecks({
       {shown.some((c) => !c.ok) && (
         <div>
           <Button type="button" variant="outline" size="sm" disabled={checking} onClick={onCheck}>
-            {checking
-              ? tr("正在检查…", "Checking…")
-              : tr("改好了，再检查一次", "Fixed it, check again")}
+            {checking ? tr("正在检查…", "Checking…") : tr("重新检查", "Check again")}
           </Button>
         </div>
       )}
@@ -227,56 +224,6 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
         {tr(
           " 下载 Windows 版，解压后把里面的 bin 文件夹加进 PATH 环境变量，再同样重启终端和 avoc。",
           ", unzip it and add its bin folder to the PATH environment variable, then restart the terminal and avoc the same way.",
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* How to get the Hugging Face token that measuring the offset needs, step by step. */
-function TokenSteps() {
-  return (
-    <div className="flex flex-col gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3.5 py-3 text-[13px] text-foreground">
-      <div className="font-semibold">
-        {tr(
-          "自动测字幕偏移要用它。做一次这几步（免费，约 3 分钟）：",
-          "Measuring the subtitle offset needs it. Do these steps once (free, about 3 minutes):",
-        )}
-      </div>
-      <ol className="m-0 flex list-decimal flex-col gap-1 pl-5">
-        <li>
-          {tr("登录 ", "Log in to ")}
-          {link("https://huggingface.co/login", "Hugging Face")}
-          {tr("，没有账号就免费注册一个。", " (sign up for free if you have no account).")}
-        </li>
-        <li>
-          {tr("打开 ", "Open ")}
-          {link(
-            "https://huggingface.co/pyannote/speaker-diarization-community-1",
-            tr("测偏移用的模型页", "the page of the model that measures the offset"),
-          )}
-          {tr("，同意使用条款。", " and accept its terms of use.")}
-        </li>
-        <li>
-          {tr("在 ", "On ")}
-          {link("https://huggingface.co/settings/tokens", tr("令牌页", "the tokens page"))}
-          {tr(
-            " 新建一个令牌，类型选 Read，复制它。",
-            ", create a new token of type Read and copy it.",
-          )}
-        </li>
-        <li>
-          {tr(
-            "在启动 avoc 的文件夹里打开终端（用 Windows 下载包的话，双击里面的 terminal.bat），运行下面这条命令，按提示粘贴令牌：",
-            "Open a terminal in the folder you started avoc in (with the Windows download, double-click terminal.bat in it), run this command, and paste the token when asked:",
-          )}
-          {shell("uv run hf auth login")}
-        </li>
-      </ol>
-      <div className="text-muted-foreground">
-        {tr(
-          "不想弄的话，在下面自己填字幕偏移也行，比如同一片源、同一字幕组之前测过的值。",
-          "Or type the subtitle offset below yourself, such as the value measured for an earlier episode from the same source and subtitle group.",
         )}
       </div>
     </div>
@@ -653,6 +600,9 @@ export function AddEpisode({
   const [video, setVideo] = useState("");
   const [subtitles, setSubtitles] = useState("");
   const [displaySubtitles, setDisplaySubtitles] = useState("");
+  /* How to get the vocals: separate with the built-in model, use the video's audio as-is, or give a vocal file. */
+  const [separation, setSeparation] = useState<"separate" | "skip" | "file">("separate");
+  const [vocals, setVocals] = useState("");
   /* An episode whose subtitle timing jumped has no one offset to carry over, so the next is measured too. */
   const [offset, setOffset] = useState(
     last && (last.offset_parts ?? 1) === 1 ? String(last.offset) : "",
@@ -676,7 +626,6 @@ export function AddEpisode({
   /* The server writes the checks in the page language, so they are fetched again when it changes. */
   const language = currentLanguage();
   useEffect(check, [language]);
-  const noToken = !!checks?.some((c) => c.topic === "token" && !c.ok);
   /* Several episodes at once: a video folder and a subtitle folder, paired by episode number on the server. The
      first ticked episode stands for all of them in the audio track and subtitle style checks below. */
   const [several, setSeveral] = useState(false);
@@ -821,6 +770,7 @@ export function AddEpisode({
           offset: seconds,
           styles: same ? null : styles,
           spoken: spoken || null,
+          skip_separation: separation === "skip",
         },
         "/api/add/queue",
       );
@@ -830,6 +780,8 @@ export function AddEpisode({
       video,
       subtitles,
       display_subtitles: displaySubtitles,
+      vocals: separation === "file" ? vocals : "",
+      skip_separation: separation === "skip",
       offset: seconds,
       styles,
       spoken: spoken || null,
@@ -863,17 +815,17 @@ export function AddEpisode({
      done; stopped partway, it starts over. */
   const kept = adding?.cut
     ? tr(
-        "切好的片段和算好的声纹都留着，在下面「没做完的集」里点「接着做」，从停下的地方接着做。",
+        "已切分的片段与已计算的声纹均已保留，可在下方「未完成的剧集」中点击「继续处理」从断点恢复。",
         "The clips and the voiceprints already done are kept. Press Carry on under Unfinished episodes to go on from where it stopped.",
       )
     : tr(
-        "切片段这一步没做完，没有留下什么。在下面「没做完的集」里点「接着做」，会从头切。",
+        "片段切分阶段尚未完成，未保留中间产物。点击「继续处理」将从头开始切分。",
         "Cutting the clips was not finished, so nothing is kept. Pressing Carry on under Unfinished episodes cuts them again from the start.",
       );
   const after =
     adding?.state === "failed"
       ? tr(
-          `改好问题以后再试：文件没问题就点「接着做」，要换文件就在下面重填再点「开始」。${kept}`,
+          `请先排查上述原因：若文件无误可点击「继续处理」，如需更换文件请在下方重新选择后点击「开始」。${kept}`,
           `Fix the problem, then try again: if the files are right, press Carry on; to use other files, fill in the form below and press Start. ${kept}`,
         )
       : kept;
@@ -895,11 +847,53 @@ export function AddEpisode({
     adding &&
     {
       idle: "",
-      running: tr(`正在加 ${adding.episode}…`, `Adding ${adding.episode}…`),
-      done: tr(`${adding.episode} 加好了`, `${adding.episode} is added`),
-      failed: tr(`${adding.episode} 没加成`, `${adding.episode} failed`),
-      stopped: tr(`${adding.episode} 已停下`, `${adding.episode} was stopped`),
+      running: tr(`正在导入 ${adding.episode}…`, `Adding ${adding.episode}…`),
+      done: tr(`${adding.episode} 导入完成`, `${adding.episode} is added`),
+      failed: tr(`${adding.episode} 导入失败`, `${adding.episode} failed`),
+      stopped: tr(`${adding.episode} 已停止`, `${adding.episode} was stopped`),
     }[adding.state];
+  const barMatch = adding?.bar?.match(/(\d{1,3})%/);
+  const barPct = barMatch ? Math.max(0, Math.min(100, Number(barMatch[1]))) : null;
+  const stageText = (() => {
+    if (!adding || !running) return "";
+    if (adding.cut) return tr("当前阶段：计算声纹与质量特征", "Stage: computing voiceprints");
+    const recent = adding.lines.slice(-6).join("\n").toLowerCase();
+    if (recent.includes("separat") || recent.includes("分离"))
+      return tr("当前阶段：分离人声（最耗时）", "Stage: separating vocals (slowest step)");
+    if (recent.includes("align") || recent.includes("offset") || recent.includes("对齐"))
+      return tr("当前阶段：对齐字幕时间轴", "Stage: aligning subtitles");
+    if (recent.includes("extract") || recent.includes("ffmpeg") || recent.includes("提取"))
+      return tr("当前阶段：提取音频轨道", "Stage: extracting audio");
+    return tr("当前阶段：准备处理剧集", "Stage: preparing episode");
+  })();
+  const queueTotal = adding?.queue?.length ?? 0;
+  const queueDone = adding?.queue?.filter((q) => q.state === "done").length ?? 0;
+  const overallPct =
+    queueTotal > 1 ? Math.round(((queueDone + (barPct ?? 0) / 100) / queueTotal) * 100) : barPct;
+  const skipSep = separation !== "separate";
+  const countToAdd = several ? ticked.length : 1;
+  const estimateNote =
+    countToAdd > 0
+      ? skipSep
+        ? several
+          ? tr(
+              `预计耗时：已跳过内置人声分离，共 ${countToAdd} 集，总计约 ${countToAdd}–${countToAdd * 3} 分钟。`,
+              `Estimated time: built-in separation skipped; ~${countToAdd}–${countToAdd * 3} min for ${many(countToAdd, "episode")}.`,
+            )
+          : tr(
+              "预计耗时：已跳过内置人声分离，单集约 1–3 分钟。",
+              "Estimated time: built-in separation skipped; ~1–3 min for one episode.",
+            )
+        : several
+          ? tr(
+              `预计耗时：使用独立显卡每集约 10–15 分钟，共 ${countToAdd} 集预计 ${countToAdd * 10}–${countToAdd * 15} 分钟（仅 CPU 会更慢）。首次使用建议先导入 1 集确认效果。`,
+              `Estimated time: ~10–15 min per episode on GPU (~${countToAdd * 10}–${countToAdd * 15} min for ${many(countToAdd, "episode")}; slower on CPU). First-time users are advised to start with 1 episode.`,
+            )
+          : tr(
+              "预计耗时：使用独立显卡约 10–15 分钟（仅 CPU 会更慢）；若视频已完成外部人声分离，可在上方选择「已是纯人声（跳过）」大幅提速。",
+              "Estimated time: ~10–15 min on GPU (slower on CPU). If vocals were already separated externally, choose “Already vocals (skip)” above to speed this up.",
+            )
+      : null;
   return (
     <div className="flex flex-col gap-6">
       {adding && adding.state !== "idle" && (
@@ -917,7 +911,7 @@ export function AddEpisode({
             <span className="flex-1"></span>
             {running && (
               <Button variant="outline" size="sm" disabled={busy} onClick={stop}>
-                {tr("停下", "Stop")}
+                {tr("停止", "Stop")}
               </Button>
             )}
             {adding.state === "done" &&
@@ -928,6 +922,15 @@ export function AddEpisode({
                 </Button>
               )}
           </div>
+          {running && (
+            <div className="flex flex-col gap-1">
+              <div className="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
+                <span>{stageText}</span>
+                <span>{overallPct !== null ? `${overallPct}%` : tr("处理中…", "Working…")}</span>
+              </div>
+              <Progress value={overallPct} />
+            </div>
+          )}
           {(adding.queue?.length ?? 0) > 1 && <QueueList queue={adding.queue ?? []} />}
           <pre className={LOG} ref={log}>
             {adding.lines.join("\n") || tr("正在启动…", "Starting…")}
@@ -959,7 +962,7 @@ export function AddEpisode({
                   )}{" "}
               {adding.cut
                 ? tr(
-                    "片段已经切好，现在停下的话，下次从这里接着做。",
+                    "片段切分已完成，此时停止可在下次从断点继续。",
                     "The clips are cut; if it stops now, the next run goes on from here.",
                   )
                 : tr(
@@ -981,7 +984,7 @@ export function AddEpisode({
                 disabled={busy || running}
                 onClick={() => run({ resume: unfinished.map(([name]) => name) }, "/api/add/queue")}
               >
-                {tr("全部接着做，一集接一集", "Carry on with all, one after another")}
+                {tr("全部继续处理（依次执行）", "Carry on with all, one after another")}
               </Button>
             </div>
           )}
@@ -995,7 +998,7 @@ export function AddEpisode({
                 disabled={busy || running}
                 onClick={() => run({ resume: name })}
               >
-                {tr("接着做", "Carry on")}
+                {tr("继续处理", "Carry on")}
               </Button>
               {state.not_cut?.includes(name) && (
                 <Tip
@@ -1020,7 +1023,7 @@ export function AddEpisode({
       )}
       <MachineChecks list={checks} all={allChecks} onCheck={check} checking={checking} />
       <form className="flex flex-col gap-6" onSubmit={start}>
-        <Section title={tr("收集声音做什么用", "What the voices are for")}>
+        <Section title={tr("数据集用途", "What the voices are for")}>
           {/* Chosen once, before the first episode; after that only shown. */}
           {state.purpose ? (
             <>
@@ -1062,7 +1065,7 @@ export function AddEpisode({
               <Note warn={!text}>
                 <b className="mb-1 block text-base">
                   {tr(
-                    "想好再选：拿不准就选「朗读文字」。",
+                    "请确认用途：不确定时建议选择「朗读文字」。",
                     'Decide first: if unsure, choose "Read text aloud".',
                   )}
                 </b>
@@ -1074,18 +1077,20 @@ export function AddEpisode({
             </>
           )}
         </Section>
-        <Section title={tr("加几集", "How many episodes")}>
+        <Section title={tr("导入模式", "How many episodes")}>
           <Choice
             value={several ? "many" : "one"}
             options={[
-              ["one", tr("一集", "One")],
-              ["many", tr("多集，一集接一集", "Several, one after another")],
+              ["one", tr("单集导入", "One")],
+              ["many", tr("批量导入", "Several, one after another")],
             ]}
             onPick={(v) => {
-              setSeveral(v === "many");
+              const many = v === "many";
+              setSeveral(many);
+              if (many && separation === "file") setSeparation("separate");
               /* Episodes from one source can differ by a second (S2 of one test anime: -1.30 and -0.67), so a
                  queue measures each by default. */
-              if (v === "many") setOffset("");
+              if (many) setOffset("");
             }}
           />
         </Section>
@@ -1218,6 +1223,52 @@ export function AddEpisode({
             )}
           </Note>
         </Section>
+        <Section title={tr("人声分离", "Voice separation")}>
+          <Choice<"separate" | "skip" | "file">
+            value={several && separation === "file" ? "separate" : separation}
+            options={
+              several
+                ? [
+                    ["separate", tr("内置分离", "Built-in separation")],
+                    ["skip", tr("已是纯人声（跳过）", "Already vocals (skip)")],
+                  ]
+                : [
+                    ["separate", tr("内置分离", "Built-in separation")],
+                    ["skip", tr("已是纯人声（跳过）", "Already vocals (skip)")],
+                    ["file", tr("使用单独的人声文件", "Use a separate vocal file")],
+                  ]
+            }
+            onPick={setSeparation}
+          />
+          {!several && separation === "file" && (
+            <PathInput
+              kind="audio"
+              value={vocals}
+              onChange={setVocals}
+              placeholder={tr(
+                "人声音频文件的路径（WAV / FLAC 等）",
+                "Path to the vocal audio file (WAV / FLAC)",
+              )}
+              toast={toast}
+            />
+          )}
+          <Note>
+            {separation === "skip"
+              ? tr(
+                  "直接把视频里的音轨当纯人声使用，不再跑分离模型。适合已经在剪映或其他工具里分离过人声的视频，省时间也避免二次损伤音质。",
+                  "Uses the video's audio track directly as vocals without running separation. Use this when the video's audio was already separated in another tool, to save time and avoid separating twice.",
+                )
+              : separation === "file" && !several
+                ? tr(
+                    "跳过内置分离，直接用这份人声文件切片段和导出。采样率和时长需要与视频音轨一致。",
+                    "Skips built-in separation and cuts clips from this vocal file instead. Its sample rate and duration must match the video's audio track.",
+                  )
+                : tr(
+                    "用内置模型从视频音轨里分离人声。如果视频本身已经是分离好的人声，选「已是纯人声（跳过）」。",
+                    'Separates vocals from the video\'s audio with the built-in model. If the video already has separated vocals, choose "Already vocals (skip)".',
+                  )}
+          </Note>
+        </Section>
         <Section title={tr("主字幕", "Main subtitles")} aside="ASS / SRT">
           {several ? (
             first && (
@@ -1301,7 +1352,7 @@ export function AddEpisode({
           )}
           <Note>
             {tr(
-              "辅助字幕是另一份你看得懂的字幕，一般是译文。标注时它用浅色小字显示在每句台词下面，帮你听懂角色在说什么。它只给你看：不影响怎么切台词、机器认人，也不会被导出。",
+              "辅助字幕是另一份便于阅读的字幕（通常为译文）。标注时会以浅色小字显示在台词下方辅助理解，不影响切分与模型识别，也不会被导出。",
               "Secondary subtitles are another subtitle file you can read, usually a translation. While labeling they are shown in small gray type under each line, so you know what is being said. They are only for you: they change nothing in how lines are cut or who the machine thinks is speaking, and they are not exported.",
             )}
           </Note>
@@ -1318,21 +1369,18 @@ export function AddEpisode({
         </Section>
         <Section
           title={tr("字幕偏移（秒）", "Subtitle offset (seconds)")}
-          aside={tr(
-            "空着就自动测（要 Hugging Face 令牌）",
-            "leave it empty to measure it (needs a Hugging Face token)",
-          )}
+          aside={tr("留空则自动检测偏移", "leave empty to measure automatically")}
         >
           <Input
             className="max-w-[120px]"
             value={offset}
             onChange={(e) => setOffset(e.target.value)}
-            placeholder={tr("自动测", "Auto-measure")}
+            placeholder={tr("自动检测", "Auto-measure")}
           />
           <Note>
             {several
               ? tr(
-                  "字幕时间要加几秒才和声音对上。空着的话每集各测各的：同一片源、同一字幕组的集也可能差半秒以上。填了的话每集都用这个值。",
+                  "字幕时间需要加减多少秒才能与声音对齐。留空则按每集分别自动检测（同一片源与字幕组的不同集也可能相差半秒以上）；手动填写则所有剧集统一使用该值。",
                   "How many seconds to add to the subtitle times so they line up with the sound. Left empty, each episode is measured on its own: episodes from the same source and subtitle group can differ by half a second or more. Filled in, every episode uses this value.",
                 )
               : last
@@ -1345,23 +1393,6 @@ export function AddEpisode({
                     "How many seconds to add to the subtitle times so they line up with the sound. Later episodes from the same source and subtitle group get the measured value filled in.",
                   )}
           </Note>
-          {noToken && !offset.trim() && (
-            <Note warn>
-              {tr(
-                "这台机器没有 Hugging Face 令牌，测不了：照上面的步骤弄好，或者在这里填上偏移。",
-                "This machine has no Hugging Face token, so it cannot be measured: follow the steps above, or type the offset here.",
-              )}{" "}
-              <button
-                type="button"
-                className="text-primary underline underline-offset-2"
-                onClick={() =>
-                  document.getElementById(MACHINE)?.scrollIntoView({ behavior: "smooth" })
-                }
-              >
-                {tr("看步骤", "See the steps")}
-              </button>
-            </Note>
-          )}
         </Section>
         {!several && (
           <Section title={tr("集名", "Episode name")} aside={tr("可以不填", "optional")}>
@@ -1398,6 +1429,7 @@ export function AddEpisode({
             ),
           )}
         </Note>
+        {estimateNote && <Note>{estimateNote}</Note>}
         <div>
           <Button
             type="submit"
@@ -1407,7 +1439,12 @@ export function AddEpisode({
               (!!found?.styles && chosen.size === 0) ||
               (several
                 ? ticked.length === 0
-                : running || !video.trim() || !subtitles.trim() || badName || takenName)
+                : running ||
+                  !video.trim() ||
+                  !subtitles.trim() ||
+                  (separation === "file" && !vocals.trim()) ||
+                  badName ||
+                  takenName)
             }
           >
             {several
@@ -1434,7 +1471,7 @@ export function AddDialog({ onClose, ...props }: AddEpisodeProps & { onClose: ()
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-[680px]">
         <DialogHeader>
-          <DialogTitle>{tr("加一集", "Add an episode")}</DialogTitle>
+          <DialogTitle>{tr("导入剧集", "Add an episode")}</DialogTitle>
         </DialogHeader>
         <AddEpisode {...props} />
       </DialogContent>

@@ -123,7 +123,7 @@ export function Dock({
         <div className="ml-auto flex flex-none flex-col items-stretch gap-0.5">
           <Tip
             text={tr(
-              "机器重新猜过后，列表先不动；点这里按新的猜测更新列表",
+              "模型更新预测后列表保持不变；点击此处应用最新预测",
               "After the machine guesses again the list stays as it is; click to update it with the new guesses",
             )}
           >
@@ -139,7 +139,7 @@ export function Dock({
           </Tip>
           <Tip
             text={tr(
-              "勾上后，机器重新猜过就马上更新列表，不用再点；台词会在你眼前加进来、移出去、换位置",
+              "启用后，模型每次更新预测将自动刷新列表",
               "When ticked, the list updates as soon as the machine guesses again, without a click; lines join, leave and move while you watch",
             )}
           >

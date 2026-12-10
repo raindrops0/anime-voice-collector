@@ -17,6 +17,9 @@ export type Clip = {
   start: number;
   end: number;
   duration: number;
+  orig_start: number;
+  orig_end: number;
+  edited?: boolean;
   short: boolean;
   overlap: boolean;
   text: string;

@@ -88,7 +88,7 @@ export function Pill({ clip }: { clip: Clip }) {
       <Tag
         look="stranger"
         tip={tr(
-          "跟已知角色确认过的台词都不太像",
+          "与已知角色的已确认片段声纹差距较大",
           "Not much like any confirmed line of a known character",
         )}
       >
@@ -102,7 +102,7 @@ export function Pill({ clip }: { clip: Clip }) {
       <Tag
         look={clip.status}
         tip={tr(
-          "机器猜这句是前面这个名字的概率",
+          "模型预测该片段属于前述角色的置信度",
           "The machine's chance that this line is the name before it",
         )}
       >

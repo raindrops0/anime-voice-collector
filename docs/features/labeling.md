@@ -62,6 +62,10 @@ People are told apart mainly by avatar, so names can be left blank.
 - A character with no avatar shows a picture made from its number. Background color, shape and pattern all change together, so characters are easy to tell apart at a glance.
 - **Cropping an avatar**: when a new character is made and the line has a picture, the same dialog crops an avatar ("No avatar" keeps only the name). Later, click the avatar, on the confirmed lines on the left or at the top of Characters. Drag the box to move it; drag the bottom-right corner or use the scroll wheel to zoom; use the slider to change the frame; Enter saves.
 
+## Trimming a clip
+
+A vocal waveform sits right under the player with a live playhead synced to the video and audio. Click the waveform to seek, or drag either handle to adjust the start and end times while watching the picture and hearing the vocals in sync. Press **T** (or click "Trim") to expand the fine-nudge buttons and edit the exported text inline. Saved trims take effect immediately for playback and export without recomputing the episode's voiceprints, and can be reset to the original subtitle boundaries at any time.
+
 ## Undo and history
 
 - **Backspace** (or Delete) clears the label of the current line and returns it to the machine's guess. Confirmed lines also have a "Clear label" button on the left.

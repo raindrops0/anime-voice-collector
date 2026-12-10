@@ -120,7 +120,7 @@ def test_prepare_uses_subtitle_boundaries_keeps_short_lines(
     def fail(*args: Any, **kwargs: Any) -> Any:
         pytest.fail("An explicit offset should not load the alignment model")
 
-    monkeypatch.setattr(audio, "diarize", fail)
+    monkeypatch.setattr(audio, "detect_speech", fail)
     video = tmp_path / "ep1.mp4"
     video.write_bytes(b"video")
     monkeypatch.setattr(pipeline, "video_seconds", lambda path: audio.audio_info(source).duration)
@@ -252,17 +252,32 @@ def test_add_refuses_a_missing_file_before_starting(tmp_path: Path) -> None:
     assert not (tmp_path / "ws").exists()
 
 
-def test_prepare_without_offset_or_token_stops_before_writing(
-    tmp_path: Path, monkeypatch: Any
-) -> None:
+def test_prepare_without_offset_uses_detect_speech(tmp_path: Path, monkeypatch: Any) -> None:
+    from avoc import audio
+
+    directory = episode(tmp_path, "ep1")
+    source = directory / "ep1.wav"
     subtitles = tmp_path / "test.srt"
-    subtitles.write_text("1\n00:00:01,000 --> 00:00:03,000\nHi\n", encoding="utf-8")
+    subtitles.write_text(
+        "1\n00:00:01,000 --> 00:00:03,000\nHi\n\n2\n00:00:04,000 --> 00:00:04,500\nOh\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(audio, "make_analysis_copy", tone_copy())
+    called: list[Path] = []
+
+    def fake_vad(wav: Path) -> list[tuple[float, float]]:
+        called.append(wav)
+        return [(0.5, 2.5), (3.5, 4.0)]
+
+    monkeypatch.setattr(audio, "detect_speech", fake_vad)
     video = tmp_path / "ep1.mp4"
     video.write_bytes(b"video")
-    monkeypatch.setattr(pipeline, "has_hf_token", lambda: False)
-    with pytest.raises(ValueError, match="--offset"):
-        pipeline.prepare(video, subtitles, tmp_path / "out", "new")
-    assert not (tmp_path / "out").exists()
+    monkeypatch.setattr(pipeline, "video_seconds", lambda path: audio.audio_info(source).duration)
+    out = tmp_path / "prepared"
+    summary = pipeline.prepare(video, subtitles, out, "new", source, None, audio=source)
+    assert len(called) == 1
+    assert summary["offset"] == pytest.approx(-0.5)
+    assert summary["overlap"] == pytest.approx(1.0)
 
 
 def _fake_prepare(calls: list[str]) -> Any:

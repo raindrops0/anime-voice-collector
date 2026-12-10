@@ -43,7 +43,9 @@ export function Welcome({
             <PickLanguage onPick={onLanguage} />
           </div>
         )}
-        <h2 className="mb-1.5 text-xl font-semibold">{tr("加第一集", "Add the first episode")}</h2>
+        <h2 className="mb-1.5 text-xl font-semibold">
+          {tr("导入第一集", "Add the first episode")}
+        </h2>
         <p className="text-muted-foreground">
           {tr(
             "这个工具把一个动画角色说的每一句台词收集成干净的单人音频，带上台词文字，可以直接拿去训练语音模型。",

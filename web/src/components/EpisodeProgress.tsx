@@ -12,13 +12,13 @@ export function EpisodeProgress({ progress }: { progress: Progress }) {
   return (
     <Tip
       text={tr(
-        "绿色是已经确认的，浅绿是机器很自信的",
+        "深绿表示已人工确认，浅绿表示模型高置信度预测",
         "Green is confirmed, light green is the machine's confident ones",
       )}
     >
       <div className="flex items-center gap-2 text-xs whitespace-nowrap text-muted-foreground tabular-nums">
         {tr(
-          `确认 ${Math.round(progress.done * 100)}%`,
+          `已确认 ${Math.round(progress.done * 100)}%`,
           `${Math.round(progress.done * 100)}% confirmed`,
         )}
         <div className="flex h-1.5 w-16 overflow-hidden rounded-full bg-muted">

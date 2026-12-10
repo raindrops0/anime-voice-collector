@@ -214,6 +214,8 @@ class Adding:
         spoken: str | None = None,
         display_subtitles: Path | None = None,
         job_id: str | None = None,
+        vocals: Path | None = None,
+        skip_separation: bool = False,
     ) -> dict[str, Any]:
         """Check what can be checked at once, then start `avoc add` in the background. Raises
         ValueError with a reason the person can act on. `styles` are the subtitle styles that hold
@@ -227,14 +229,42 @@ class Adding:
                         f"{self.episode} is still being added. Wait for it to finish",
                     )
                 )
-        name = self._check(video, subtitles, offset, name, styles, display_subtitles)
+        name = self._check(
+            video,
+            subtitles,
+            offset,
+            name,
+            styles,
+            display_subtitles,
+            vocals,
+            skip_separation,
+        )
         with self.lock:
             if name not in self.queue:  # A single episode, not one from the queue.
                 self.queue = {}
         self._remember(
-            name, video, subtitles, offset, styles, spoken, display_subtitles, job_id=job_id
+            name,
+            video,
+            subtitles,
+            offset,
+            styles,
+            spoken,
+            display_subtitles,
+            job_id=job_id,
+            vocals=vocals,
+            skip_separation=skip_separation,
         )
-        return self._launch(name, video, subtitles, offset, styles, spoken, display_subtitles)
+        return self._launch(
+            name,
+            video,
+            subtitles,
+            offset,
+            styles,
+            spoken,
+            display_subtitles,
+            vocals,
+            skip_separation,
+        )
 
     def _check(
         self,
@@ -244,9 +274,11 @@ class Adding:
         name: str | None,
         styles: list[str] | None,
         display_subtitles: Path | None,
+        vocals: Path | None = None,
+        skip_separation: bool = False,
     ) -> str:
         """Everything about one episode that can be checked before it starts. Returns its name."""
-        from avoc.pipeline import NO_TOKEN_HINT, find_episode_by_video, has_hf_token
+        from avoc.pipeline import find_episode_by_video
         from avoc.pipeline import next_episode_name as next_name
         from avoc.project import validate_name
 
@@ -265,14 +297,23 @@ class Adding:
                     f"cannot find the secondary subtitles: {display_subtitles}",
                 )
             )
+        if skip_separation and vocals is not None:
+            raise ValueError(
+                say(
+                    "不能同时选择跳过分离和指定单独的人声文件",
+                    "cannot both skip separation and give a separate vocal track",
+                )
+            )
+        if vocals is not None and not vocals.is_file():
+            raise ValueError(
+                say(f"找不到人声文件：{vocals}", f"cannot find the vocal track: {vocals}")
+            )
         from avoc.stages.subtitle import load_dialogue
 
         if not load_dialogue(subtitles, styles):
             raise ValueError(say("字幕里没有台词", "there are no dialogue lines in the subtitles"))
         if offset is not None and not math.isfinite(offset):
             raise ValueError(say("字幕偏移必须是一个数", "the subtitle offset must be a number"))
-        if offset is None and not has_hf_token():
-            raise ValueError(str(NO_TOKEN_HINT))
         if shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None:
             from avoc.doctor import ffmpeg_howto
 
@@ -307,6 +348,8 @@ class Adding:
         spoken: str | None,
         display_subtitles: Path | None,
         job_id: str | None = None,
+        vocals: Path | None = None,
+        skip_separation: bool = False,
     ) -> None:
         def path(p: Path | None) -> str | None:
             return str(p.resolve()) if p is not None else None
@@ -316,6 +359,8 @@ class Adding:
                 "video": path(video),
                 "subtitles": path(subtitles),
                 "display_subtitles": path(display_subtitles),
+                "vocals": path(vocals),
+                "skip_separation": skip_separation,
                 "offset": offset,
                 "styles": styles,
                 "spoken": spoken,
@@ -343,11 +388,17 @@ class Adding:
         styles: list[str] | None,
         spoken: str | None,
         display_subtitles: Path | None,
+        vocals: Path | None = None,
+        skip_separation: bool = False,
     ) -> dict[str, Any]:
         command = [*self.program, "add", str(self.workspace), str(video),
                    "--subs", str(subtitles), "--name", name]  # fmt: skip
         if display_subtitles is not None:
             command += ["--display-subs", str(display_subtitles)]
+        if vocals is not None:
+            command += ["--vocals", str(vocals)]
+        if skip_separation:
+            command += ["--skip-separation"]
         if offset is not None:
             command += ["--offset", str(offset)]
         if styles is not None:
@@ -500,6 +551,7 @@ class Adding:
         offset: float | None = None,
         styles: list[str] | None = None,
         spoken: str | None = None,
+        skip_separation: bool = False,
     ) -> dict[str, Any]:
         """Add several episodes one after another. Each of `episodes` has `name`, `video`,
         `subtitles` and maybe `display_subtitles`; the other choices are the same for all. All are
@@ -523,9 +575,14 @@ class Adding:
                 if e["name"] in busy:
                     raise ValueError(say("已经在加了", "already queued"))
                 self._check(
-                    e["video"], e["subtitles"], offset, e["name"], styles,
+                    e["video"],
+                    e["subtitles"],
+                    offset,
+                    e["name"],
+                    styles,
                     e.get("display_subtitles"),
-                )  # fmt: skip
+                    skip_separation=skip_separation,
+                )
             except ValueError as exc:
                 problems.setdefault(str(exc), []).append(e["name"])
         if problems:
@@ -537,9 +594,15 @@ class Adding:
             )
         for e in episodes:
             self._remember(
-                e["name"], e["video"], e["subtitles"], offset, styles, spoken,
+                e["name"],
+                e["video"],
+                e["subtitles"],
+                offset,
+                styles,
+                spoken,
                 e.get("display_subtitles"),
-            )  # fmt: skip
+                skip_separation=skip_separation,
+            )
         return self._queue(names)
 
     @serial
@@ -688,6 +751,8 @@ class Adding:
             record.get("styles"),
             record.get("spoken"),
             path("display_subtitles"),
+            vocals=path("vocals"),
+            skip_separation=bool(record.get("skip_separation")),
         )
 
     def forget(self, name: str) -> None:

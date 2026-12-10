@@ -16,6 +16,10 @@ export interface Player {
   pause: () => void;
   /* The picture, to crop an avatar from; null when the episode has no video. */
   frame: () => HTMLVideoElement | null;
+  /* Current playback position in episode seconds, or null if not ready. */
+  time: () => number | null;
+  /* Seek video and audio to an episode timestamp; optionally start playing in sync. */
+  seek: (episodeTime: number, play?: boolean) => void;
 }
 
 /* How far the picture may drift from the sound before it is moved to the sound. At double speed the sound's

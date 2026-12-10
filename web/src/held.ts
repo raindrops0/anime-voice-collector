@@ -20,18 +20,18 @@ function changeText({ join, leave }: Held, added: [string, string], gone: [strin
 
 /* The note shown when the machine has guessed again: what would change, and how to update the list. */
 export function heldText(held: Held) {
-  const change = changeText(held, ["要加进来", "to add"], ["要移出", "to take out"]);
+  const change = changeText(held, ["待加入", "to add"], ["待移出", "to take out"]);
   return tr(
-    `机器重新猜过了${change}。列表先不动，点「更新列表」再变。`,
+    `模型已更新预测${change}。列表暂未变动，点击「更新列表」应用最新结果。`,
     `The machine guessed again${change}. The list waits for Update list.`,
   );
 }
 
 /* The same note when Auto is on: the list has already changed. */
 export function autoText(held: Held) {
-  const change = changeText(held, ["加进来了", "added"], ["移出去了", "taken out"]);
+  const change = changeText(held, ["已加入", "added"], ["已移出", "taken out"]);
   return tr(
-    `机器重新猜过了，列表已跟着更新${change}。`,
+    `模型已更新预测，列表已同步刷新${change}。`,
     `The machine guessed again and the list updated${change}.`,
   );
 }

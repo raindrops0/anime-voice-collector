@@ -121,7 +121,6 @@ def checks(where: Path) -> list[Check]:
     import torch
 
     from avoc.audio import MODELS_DIR, SEPARATION_MODEL
-    from avoc.pipeline import TOKEN_HOWTO, has_hf_token
 
     cuda = torch.cuda.is_available()
     gpu = torch.cuda.get_device_name(0) if cuda else ""
@@ -188,24 +187,6 @@ def checks(where: Path) -> list[Check]:
                 "Voice separation model: will be downloaded automatically the first time it is "
                 "used",
             ),
-        )
-    )
-    token = has_hf_token()
-    found.append(
-        Check(
-            token,
-            say(
-                f"Hugging Face 令牌：{'有' if token else '没有'}",
-                f"Hugging Face token: {'present' if token else 'missing'}",
-            ),
-            say(
-                "只有不填字幕偏移、要自动测的时候才需要：",
-                "Only needed when the subtitle offset is not given and should be measured "
-                "automatically: ",
-            )
-            + str(TOKEN_HOWTO),
-            required=False,
-            topic="token",
         )
     )
     free = shutil.disk_usage(where).free / 2**30

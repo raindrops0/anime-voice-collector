@@ -106,6 +106,10 @@ class AddBody(Input):
     """The language spoken. None takes it from the video's audio track."""
     name: str = ""
     """The episode's name, such as usagi-s1-ep01. Empty takes the next free `epNN`."""
+    vocals: str = ""
+    """Optional existing vocal track at its original sample rate; skips voice separation."""
+    skip_separation: bool = False
+    """Use the video's audio track directly as vocals without running voice separation."""
     resume: str | None = None
     """Carry on with an episode that was not finished, using the files recorded for it."""
 
@@ -125,6 +129,7 @@ class QueueBody(Input):
     offset: float | None = None
     styles: list[str] | None = None
     spoken: str | None = None
+    skip_separation: bool = False
     resume: list[str] = []
     """Carry on with these unfinished episodes instead, using the files recorded for each."""
 
@@ -145,7 +150,7 @@ class SubtitleStylesBody(Input):
 
 class PickBody(Input):
     kind: str
-    """video, subtitles or folder"""
+    """video, subtitles, audio or folder"""
     current: str = ""
     """What the box holds now; the window opens in its folder."""
 
@@ -175,6 +180,14 @@ class AcceptBody(Input):
     suggestion: str
 
 
+class EditClipBody(Input):
+    clip: str
+    start: float | None = None
+    end: float | None = None
+    text: str | None = None
+    reset: bool = False
+
+
 Status = Literal["confirmed", "auto", "review", "unlabeled", "skipped", "ignored", "likely_low"]
 
 
@@ -189,6 +202,9 @@ class ClipView(BaseModel):
     start: float
     end: float
     duration: float
+    orig_start: float
+    orig_end: float
+    edited: bool = False
     short: bool
     overlap: bool
     text: str
