@@ -50,10 +50,14 @@ class Written:
     end: float
     lufs_before: float | None
     gain_db: float
+    clip_id: str = ""
 
     @property
     def duration(self) -> float:
         return self.end - self.start
+
+
+_METERS: dict[int, Any] = {}
 
 
 def _normalize(mono: Any, sample_rate: int) -> tuple[Any, float | None, float]:
@@ -65,7 +69,10 @@ def _normalize(mono: Any, sample_rate: int) -> tuple[Any, float | None, float]:
     if len(mono) < MIN_LOUDNESS_SECONDS * sample_rate:
         return mono, None, 0.0
 
-    meter = pyloudnorm.Meter(sample_rate)
+    meter = _METERS.get(sample_rate)
+    if meter is None:
+        meter = pyloudnorm.Meter(sample_rate)
+        _METERS[sample_rate] = meter
     loudness = float(meter.integrated_loudness(mono))
     if not np.isfinite(loudness):
         return mono, None, 0.0
@@ -143,16 +150,25 @@ def export(
                     handle = stack.enter_context(sf.SoundFile(str(vocals[clip.episode])))
                     opened[clip.episode] = handle
                 info = infos[clip.episode]
-                start_frame = int(clip.start * info.samplerate)
-                stop_frame = int(clip.end * info.samplerate)
+                start_frame = max(0, min(info.frames, int(clip.start * info.samplerate)))
+                stop_frame = max(start_frame, min(info.frames, int(clip.end * info.samplerate)))
+                if stop_frame <= start_frame:
+                    raise ValueError("A clip is outside the time range of its vocal track")
                 handle.seek(start_frame)
-                data = handle.read(
-                    max(0, stop_frame - start_frame), always_2d=True, dtype="float32"
-                )
+                data = handle.read(stop_frame - start_frame, always_2d=True, dtype="float32")
                 rate = info.samplerate
                 mono = data.mean(axis=1)
                 scaled, before, gain = _normalize(mono, rate)
-                out = folder / f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}.wav"
+                base_name = f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}"
+                out = folder / f"{base_name}.wav"
+                if out.exists():
+                    cid = getattr(clip, "id", "") or ""
+                    tag = re.sub(r"[^A-Za-z0-9_-]+", "", cid)[-8:] or "dup"
+                    out = folder / f"{base_name}_{tag}.wav"
+                    n = 2
+                    while out.exists():
+                        out = folder / f"{base_name}_{tag}_{n}.wav"
+                        n += 1
                 sf.write(str(out), np.clip(scaled, -1.0, 1.0), rate, subtype="PCM_24")
                 written.append(
                     Written(
@@ -163,6 +179,7 @@ def export(
                         end=clip.end,
                         lufs_before=None if before is None else round(before, 2),
                         gain_db=round(gain, 2),
+                        clip_id=str(getattr(clip, "id", "") or ""),
                     )
                 )
     return written

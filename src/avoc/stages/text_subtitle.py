@@ -161,7 +161,7 @@ COLOR_TAG = re.compile(r"\\1?c&H([0-9A-Fa-f]{1,8})&?")
 the last & and add a leading 00. SRT font colors are turned into the same tag when the file is
 read."""
 
-SCALE_TAG = re.compile(r"\\fsc([xy])([\d.]+)")
+SCALE_TAG = re.compile(r"\\fsc([xy])(\d+(?:\.\d+)?)")
 
 KANA = re.compile(r"[ぁ-ゖァ-ヺー]+")
 
@@ -223,16 +223,17 @@ def _shown_together(path: Path, styles: list[str] | None) -> list[tuple[float, f
     times = Counter((e.start, e.end) for e in events if not reading_row(e))
     events = [e for e in events if not (reading_row(e) and times[(e.start, e.end)])]
     rows: list[list[Any]] = []  # [start, end, text, color, place in file]
-    last: dict[str, list[Any]] = {}
+    last: dict[tuple[str, str], list[Any]] = {}
     for place, event in sorted(enumerate(events), key=lambda item: (item[1].start, item[1].end)):
         start, end, text = event.start / 1000.0, event.end / 1000.0, event.plaintext
-        before = last.get(text)
+        color = main_color(event, _style_color(subs, event.style))
+        key = (text, color)
+        before = last.get(key)
         if before is not None and start <= before[1] + SAME_ENTRY_GAP:
             before[1] = max(before[1], end)
             continue
-        color = main_color(event, _style_color(subs, event.style))
-        last[text] = [start, end, text, color, place]
-        rows.append(last[text])
+        last[key] = [start, end, text, color, place]
+        rows.append(last[key])
     groups: dict[tuple[float, float], list[list[Any]]] = {}
     for row in rows:
         groups.setdefault((row[0], row[1]), []).append(row)
@@ -346,7 +347,17 @@ def match_hits(
         inside = _shared(x, start, end) / (x.end - x.start)
         if inside < INSIDE and max(start - x.start, x.end - end) > SPARE:
             return text, say("有一行台词只对上一部分", "a line only partly matches")
-    covered = sum(_shared(x, start, end) for x in hits) / (end - start)
+    intervals = sorted((max(x.start, start), min(x.end, end)) for x in hits)
+    merged_len = 0.0
+    cur_a, cur_b = intervals[0]
+    for a, b in intervals[1:]:
+        if a <= cur_b:
+            cur_b = max(cur_b, b)
+        else:
+            merged_len += max(0.0, cur_b - cur_a)
+            cur_a, cur_b = a, b
+    merged_len += max(0.0, cur_b - cur_a)
+    covered = merged_len / (end - start)
     if covered < COVER:
         return text, say("台词只盖住片段一小部分", "the lines cover only a small part of the clip")
     return text, None

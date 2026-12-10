@@ -79,9 +79,10 @@ const saved = new URLSearchParams(location.hash.slice(1));
 const typing = (el: EventTarget | null) => {
   if (!(el instanceof HTMLElement)) return false;
   return (
+    el.isContentEditable ||
     el.tagName === "SELECT" ||
     el.tagName === "TEXTAREA" ||
-    !!el.closest("[role=menu]") ||
+    !!el.closest("[role=menu], [role=dialog]") ||
     (el instanceof HTMLInputElement && !["checkbox", "radio", "button", "range"].includes(el.type))
   );
 };
@@ -583,13 +584,14 @@ export function App() {
     const next = new Set(fresh);
     const changed = new Set([
       ...Object.keys(placed),
+      ...incoming.map((c) => c.id),
       ...(missedNext ? missedChanges([...clips, ...incoming], missedNext) : []),
       ...(view === "scene"
         ? [...order.filter((id) => !next.has(id)), ...fresh.filter((id) => !now.has(id))]
         : []),
     ]);
-    if (!changed.size && !incoming.length) return null;
-    const join = [...changed].filter((id) => next.has(id) && !now.has(id)).length + incoming.length;
+    if (!changed.size) return null;
+    const join = [...changed].filter((id) => next.has(id) && !now.has(id)).length;
     const leave = [...changed].filter((id) => now.has(id) && !next.has(id)).length;
     const keptNext = fresh.filter((id) => now.has(id));
     const moved = order.filter((id) => next.has(id)).some((id, i) => id !== keptNext[i]);
@@ -697,6 +699,7 @@ export function App() {
     return part && !roleParts.has(part) ? null : clip;
   };
   const current = shownClip(focus);
+  const currentEpisodeInfo = state?.episodes.find((e) => e.name === (current?.episode ?? episode));
   /* The open line's episode has its whole copy ready, so the stage plays from it instead of one cut per line. */
   const whole =
     !!current &&
@@ -709,8 +712,8 @@ export function App() {
     const at = order.indexOf(focus);
     if (at < 0) return;
     const next = order.slice(at + 1, at + 4).map((id) => byId[id]);
-    if (!whole && episodeInfo?.video) warm(next, "video", context);
-    if (!whole && (!episodeInfo?.video || sound === "vocals")) warm(next, "audio", context);
+    if (!whole && currentEpisodeInfo?.video) warm(next, "video", context);
+    if (!whole && (!currentEpisodeInfo?.video || sound === "vocals")) warm(next, "audio", context);
     /* The server makes the episode's whole copy in the background, and until it is ready first cuts the clips
        within a minute of this line, then on to the end of the episode. The answer says when the copy is ready.
        While J/K is held down to flip fast, only the line you stop on is sent. */
@@ -837,7 +840,8 @@ export function App() {
     setGroups((gs) => gs.map((g) => ({ ...g, clips: g.clips.map((c) => updated[c.id] ?? c) })));
     const flashing = new Set(result.updated.map((c) => c.id));
     setFlashes(flashing);
-    setTimeout(() => setFlashes(new Set()), 900);
+    clearTimeout(flashTimer.current);
+    flashTimer.current = window.setTimeout(() => setFlashes(new Set()), 900);
     /* After taking steps back: the lines a later step changed again, which keep that, and steps left out. */
     const kept = result.kept
       ? tr(
@@ -1070,12 +1074,13 @@ export function App() {
   };
   /* Cropping an avatar uses the video playing on the stage. `then` runs after cropping or cancelling, for example
      moving on after labeling a new character. */
+  const flashTimer = useRef(0);
   const stageVideo = () => playerRef.current?.frame() ?? null;
   const hasFrame = () => !!stageVideo()?.videoWidth;
   const openCrop = (name: string | null, then: (() => void) | null = null) => {
     if (!hasFrame() || !name) {
       showToast(
-        episodeInfo?.video
+        currentEpisodeInfo?.video
           ? tr("视频画面尚未加载", "The picture hasn't loaded yet")
           : tr(
               "本集未关联视频，无法截取头像",
@@ -1086,6 +1091,7 @@ export function App() {
       then?.();
       return;
     }
+    playerRef.current?.pause();
     setCrop({ name, then });
   };
   const closeCrop = () => {
@@ -1131,7 +1137,11 @@ export function App() {
     }
     if (!image) return;
     try {
-      setState(await call<Summary>("/api/roles/avatar", { name, image }));
+      const nextState = await call<Summary>("/api/roles/avatar", { name, image });
+      if (nextState.revision >= (revisionNow.current ?? -1)) {
+        revisionNow.current = nextState.revision;
+        setState(nextState);
+      }
       showToast(tr(`已换好 ${name} 的头像`, `Avatar of ${name} updated`));
     } catch (e) {
       showToast((e as Error).message, true);
@@ -1168,6 +1178,7 @@ export function App() {
       if (view === "groups") setFocus(nextUnlabeled(targets));
       else if (targets.length === 1) advance(from);
     };
+    playerRef.current?.pause();
     setCrop({
       name: result.role,
       then: onward,
@@ -1223,7 +1234,7 @@ export function App() {
   /* All shortcuts */
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (crop || renaming) return;
+      if (!state?.episodes.length || crop || renaming) return;
       if (help || addOpen) {
         if (e.key === "Escape") {
           setHelp(false);
@@ -1237,6 +1248,8 @@ export function App() {
         return;
       }
       if (typing(e.target) || (e.ctrlKey && e.key !== "z") || e.metaKey || e.altKey) return;
+      const onInteractive =
+        e.target instanceof HTMLElement && !!e.target.closest("button, a, [role=button]");
       const k = e.key.toLowerCase();
       /* Holding a key down repeats only moving between lines; a held Enter, digit or Z would label or undo a
          whole run of lines. */
@@ -1245,6 +1258,22 @@ export function App() {
         return;
       }
       const handled = () => e.preventDefault();
+      if (view === "export") {
+        if (e.key === "?") {
+          handled();
+          setHelp(true);
+        } else if (k === "g") {
+          handled();
+          setView("groups");
+        } else if (k === "s") {
+          handled();
+          setView("scene");
+        } else if (k === "o") {
+          handled();
+          setView("roles");
+        }
+        return;
+      }
       const clip = now();
       if (k === "j" || e.key === "ArrowDown") {
         handled();
@@ -1252,13 +1281,13 @@ export function App() {
       } else if (k === "k" || e.key === "ArrowUp") {
         handled();
         move(-1);
-      } else if (e.key === " ") {
+      } else if (e.key === " " && !onInteractive) {
         handled();
         replay();
       } else if (e.key === "Enter" && e.shiftKey && view === "roles") {
         handled();
         confirmRest();
-      } else if (e.key === "Enter") {
+      } else if (e.key === "Enter" && !onInteractive) {
         handled();
         accept();
       } else if (/^(Digit|Numpad)[1-9]$/.test(e.code)) {
@@ -1274,11 +1303,11 @@ export function App() {
         handled();
         pulse(OTHER);
         assign(OTHER, keyTargets());
-      } else if (k === "x" && view !== "export") {
+      } else if (k === "x") {
         handled();
         pulse(IGNORED);
         assign(IGNORED, keyTargets());
-      } else if (k === "n" && clip && view !== "export") {
+      } else if (k === "n" && clip) {
         handled();
         pulse(NEW_KEY);
         newRole(keyTargets());
@@ -1298,7 +1327,7 @@ export function App() {
       } else if (k === "l" && current) {
         handled();
         nextContext();
-      } else if (k === "t" && clip && view !== "export") {
+      } else if (k === "t" && clip) {
         handled();
         setTrimSignal((n) => n + 1);
       } else if (k === "f" && view === "scene") {
@@ -1481,7 +1510,7 @@ export function App() {
             setSound={setSound}
             speed={speed}
             setSpeed={setSpeed}
-            hasVideo={!!episodeInfo?.video}
+            hasVideo={!!currentEpisodeInfo?.video}
             whole={whole}
             playerRef={playerRef}
             onEnded={() => lineEnded.current()}
@@ -1567,7 +1596,7 @@ export function App() {
               onToggleTarget={toggleTarget}
               flashes={flashes}
               onAvatar={() => openCrop(role)}
-              canCrop={!!current && !!episodeInfo?.video}
+              canCrop={!!current && !!currentEpisodeInfo?.video}
               playing={playing}
               setPlaying={setPlaying}
             />
@@ -1630,6 +1659,10 @@ export function App() {
           taken={nameTaken}
           onSave={saveCrop}
           onClose={crop.naming ? cancelNew : closeCrop}
+          minTime={
+            whole && current ? Math.max(0, current.start - context - state.picture_pad) : undefined
+          }
+          maxTime={whole && current ? current.end + context + state.picture_pad : undefined}
         />
       )}
       {renaming && role && roles[role] && (

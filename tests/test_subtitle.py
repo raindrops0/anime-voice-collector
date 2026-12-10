@@ -89,3 +89,38 @@ def test_text_lines_take_each_part_offset(tmp_path) -> None:
     episode = {"subtitles": str(path), "subtitle_offset": -1.0,
                "subtitle_offsets": [[0, -1.0], [700, -0.5]]}  # fmt: skip
     assert subtitle_lines(episode) == [(9.0, 10.0, "before"), (779.5, 780.5, "after")]
+
+
+def test_find_offset_negative_shift_does_not_wrap_around() -> None:
+    from avoc.stages.subtitle import find_offset
+
+    # A subtitle at the start must not wrap around to match speech at the end under negative shifts.
+    lines = [(0.5, 2.0), (10.0, 12.0), (20.0, 22.0)]
+    speech = [(10.0, 12.0), (20.0, 22.0), (28.5, 30.0)]
+    offset, overlap = find_offset(lines, speech, 30.0)
+    assert abs(offset) < 0.05
+    assert overlap > 0.5
+
+
+def test_pick_styles_does_not_reinclude_sign_style_with_shared_prefix() -> None:
+    import pysubs2
+
+    from avoc.stages.subtitle import pick_styles
+
+    subs = pysubs2.SSAFile()
+    for i in range(20):
+        start = i * 60_000
+        subs.events.append(
+            pysubs2.SSAEvent(start=start, end=start + 2_000, style="Default", text="hello")
+        )
+    for i in range(15):
+        start = i * 60_000 + 5_000
+        subs.events.append(
+            pysubs2.SSAEvent(
+                start=start,
+                end=start + 2_000,
+                style="Default_Sign",
+                text=r"{\pos(100,100)}SIGN",
+            )
+        )
+    assert pick_styles(subs) == ["Default"]

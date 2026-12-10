@@ -165,7 +165,7 @@ export function ExportView({
     }
   };
   const forms: [Form, string][] = [
-    ["folder", tr("只要声音（RVC 等）", "Sound only (RVC and such)")],
+    ["folder", tr("仅音频（RVC 等）", "Sound only (RVC and such)")],
     ["gpt-sovits", tr("带文字（GPT-SoVITS）", "With text (GPT-SoVITS)")],
   ];
   return (
@@ -227,7 +227,7 @@ export function ExportView({
             <div className="text-sm font-medium">{forms[0][1]}</div>
             <Note>
               {tr(
-                "开始时选的用途是「只要声音」，没有收集台词文字，所以只能这样导出。中途换用途还不支持。",
+                "创建工作区时选定的用途为「仅音频」，未收集台词文本，因此仅支持此格式；暂不支持中途更改用途。",
                 'The purpose chosen at the start is "Sound only", so no text was collected and this is the only format. Switching midway is not supported yet.',
               )}
             </Note>
@@ -238,7 +238,7 @@ export function ExportView({
             <Note>
               {form === "folder"
                 ? tr(
-                    "只导出声音，不带文字，给 RVC 之类用。开始时选的用途「朗读文字」不变。",
+                    "仅导出音频（不含文本），适用于 RVC 等模型；工作区的「朗读文字」用途保持不变。",
                     'Sound only, no text, for RVC and such. The purpose chosen at the start, "Read text aloud", stays as it is.',
                   )
                 : tr(

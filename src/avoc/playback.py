@@ -100,7 +100,8 @@ class Playback:
                     )
                 )
             target.parent.mkdir(parents=True, exist_ok=True)
-            clip_start, clip_end = self.owner.clip_bounds(clip)
+            with self.lock:
+                clip_start, clip_end = self.owner.clip_bounds(clip)
             start = max(0.0, clip_start - context)
             if kind == "audio":
                 vocals_path = Path(episode["vocals"])
@@ -151,13 +152,10 @@ class Playback:
             for context in (0, *CONTEXT_SECONDS):
                 name = media_name(kind, clip_id, context, PICTURE_PAD)
                 path = folder / name
-                lock = self._cutting.get(name)
-                if lock is not None:
-                    with lock, contextlib.suppress(OSError):
-                        path.unlink(missing_ok=True)
-                else:
-                    with contextlib.suppress(OSError):
-                        path.unlink(missing_ok=True)
+                with self.lock:
+                    lock = self._cutting.setdefault(name, threading.Lock())
+                with lock, contextlib.suppress(OSError):
+                    path.unlink(missing_ok=True)
 
     def waveform(self, clip_id: str, pad: float = 2.0, bins: int = 200) -> dict[str, Any]:
         """Peak amplitude envelope of the separated vocals around a clip, for the trim editor."""
@@ -221,6 +219,8 @@ class Playback:
         person moves to another line, the whole queue is replaced, so lines flipped past quickly do
         not waste time. Also asks for the episode's whole copy (`want_copy`); once it is ready,
         nothing is cut. Returns how many jobs were queued."""
+        if self.stopped.is_set():
+            return 0
         clip = self.workspace.by_id.get(clip_id)
         if clip is None:
             raise KeyError(clip_id)
@@ -324,5 +324,9 @@ def _cut_audio(vocals: Path, start: float, end: float, target: Path) -> None:
     wave, _ = sf.read(str(vocals), start=int(start * rate), stop=int(end * rate), always_2d=True)
     # The process number keeps two apps open on the same project from writing into one file.
     temporary = target.with_suffix(f".{os.getpid()}.part.wav")
-    sf.write(str(temporary), wave, rate, subtype="PCM_16")
-    temporary.replace(target)
+    try:
+        sf.write(str(temporary), wave, rate, subtype="PCM_16")
+        temporary.replace(target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise

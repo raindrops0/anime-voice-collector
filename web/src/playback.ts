@@ -34,9 +34,15 @@ export const DRIFT = 0.3;
    speakers changed, and kept at 0 when the browser cannot tell. */
 let lag = 0;
 let measuring: AudioContext | null = null;
+let measuringInFlight = false;
+let lastMeasuredAt = 0;
+const LAG_RECHECK_MS = 60_000;
 export const outputLag = () => lag;
-async function measureLag() {
-  if (typeof AudioContext === "undefined" || measuring?.state === "running") return;
+async function measureLag(force = false) {
+  if (typeof AudioContext === "undefined" || measuringInFlight) return;
+  const now = performance.now();
+  if (!force && lastMeasuredAt > 0 && now - lastMeasuredAt < LAG_RECHECK_MS) return;
+  measuringInFlight = true;
   try {
     measuring ??= new AudioContext();
     await measuring.resume();
@@ -44,14 +50,18 @@ async function measureLag() {
     await new Promise((done) => setTimeout(done, 300));
     const seconds = (measuring.baseLatency || 0) + (measuring.outputLatency || 0);
     if (seconds > 0) lag = Math.min(seconds, 0.3);
+    lastMeasuredAt = performance.now();
     await measuring.suspend();
   } catch {
     /* No measure: stop at the line's end as before. */
+  } finally {
+    measuringInFlight = false;
   }
 }
 if (typeof window !== "undefined") {
   window.addEventListener("pointerdown", () => void measureLag(), { capture: true });
   window.addEventListener("keydown", () => void measureLag(), { capture: true });
+  navigator.mediaDevices?.addEventListener?.("devicechange", () => void measureLag(true));
 }
 
 /* When the sound starts, is muted and stops, written to the browser's console with the time it aimed for, to

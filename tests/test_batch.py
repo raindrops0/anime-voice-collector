@@ -21,6 +21,8 @@ from avoc.batch import episode_number, pair
         ("ご注文はうさぎですか 第05話.srt", 5),
         ("Show EP09 1080p.mp4", 9),
         ("show 4 x264 10bit.mkv", 4),
+        ("Title2 05.mkv", 5),
+        ("Anime_05_remake2.mkv", 5),
         ("notes.ass", None),
     ],
 )

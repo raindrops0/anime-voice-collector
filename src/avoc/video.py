@@ -62,7 +62,8 @@ def cut_video(video: Path, start: float, end: float, out: Path) -> None:
         "ffmpeg", "-v", "error", "-nostdin",
         "-ss", f"{max(0.0, start):.3f}", "-t", f"{max(0.05, end - start):.3f}",
         "-i", str(video),
-        "-vf", f"scale=-2:{VIDEO_HEIGHT}",
+        "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn",
+        "-vf", f"scale=-2:{VIDEO_HEIGHT},format=yuv420p",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
         "-c:a", "aac", "-b:a", "96k",
         "-movflags", "+faststart", "-y", str(temporary),
@@ -180,7 +181,9 @@ def make_copy(directory: Path, episode: dict[str, Any], device: str) -> str:
             source = str(episode["source" if name == "original" else "vocals"])
             args = ["-i", source, "-map", "0:a:0", "-c:a", "aac", "-b:a", "128k"]
             _ffmpeg(args, folder / f"{name}.m4a")
-    (folder / "copy.json").write_text(json.dumps(signature), encoding="utf-8")
+    from avoc.project import write_json
+
+    write_json(folder / "copy.json", signature)
     return made
 
 

@@ -26,7 +26,7 @@ import copy
 import json
 import threading
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from functools import wraps
 from pathlib import Path
@@ -158,6 +158,7 @@ class LabelStore:
         self._db: Any = None
         self._depth = 0
         self._version = -1
+        self._externally_changed = False
         self._before: Any = None
         self._dirty = False
         self._clear()
@@ -220,19 +221,26 @@ class LabelStore:
         ]
         for batch in self.batches:
             self._replay(batch)
+        if self._version != -1 and version != self._version:
+            self._externally_changed = True
         self._version = version
 
     def refresh(self) -> bool:
         """Read changes made by another process before returning workspace data."""
         with self._lock:
             if self._depth:
+                if self._externally_changed:
+                    self._externally_changed = False
+                    return True
                 return False
             db = connect(self.path)
             try:
                 db.execute("BEGIN")
                 previous = self._version
                 self._load(db)
-                return previous != self._version
+                changed = self._externally_changed or previous != self._version
+                self._externally_changed = False
+                return changed
             finally:
                 db.close()
 
@@ -279,10 +287,13 @@ class LabelStore:
                 db.commit()
                 self._version = version
             except BaseException:
-                db.rollback()
-                self._version = -1
-                db.execute("BEGIN")
-                self._load(db)
+                with suppress(Exception):
+                    db.rollback()
+                if self._depth:
+                    self._version = -1
+                    with suppress(Exception):
+                        db.execute("BEGIN")
+                        self._load(db)
                 raise
             finally:
                 self._db, self._depth, self._before = None, 0, None
@@ -302,6 +313,10 @@ class LabelStore:
     def remember_request(self, request_id: str, fingerprint: str, result: Any) -> None:
         self._db.execute(
             "INSERT INTO requests VALUES (?, ?, ?)", (request_id, fingerprint, json.dumps(result))
+        )
+        self._db.execute(
+            "DELETE FROM requests WHERE rowid NOT IN ("
+            "SELECT rowid FROM requests ORDER BY rowid DESC LIMIT 1000)"
         )
 
     # Reading

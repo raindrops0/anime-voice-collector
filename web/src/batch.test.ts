@@ -20,9 +20,9 @@ describe("batchRows", () => {
     const rows = batchRows(pairs, "usagi-s2-ep", none, new Set(["usagi-s2-ep01"]));
     expect(rows.map((r) => r.name)).toEqual(["usagi-s2-ep01", "usagi-s2-ep02", "usagi-s2-ep03"]);
     expect(rows.map((r) => r.problem)).toEqual([
-      "已经有这一集",
-      "有 2 个视频，用上面的筛选留下一个",
-      "没有字幕",
+      "该剧集已存在",
+      "匹配到 2 个视频，请使用上方筛选条件保留一个",
+      "缺少字幕",
     ]);
   });
 
@@ -33,7 +33,7 @@ describe("batchRows", () => {
   });
 
   test("refuses a name the folder rules do not allow", () => {
-    expect(batchRows(pairs, "my show ", none, new Set())[0].problem).toMatch(/只能用英文字母/);
+    expect(batchRows(pairs, "my show ", none, new Set())[0].problem).toMatch(/仅支持英文字母/);
   });
 });
 

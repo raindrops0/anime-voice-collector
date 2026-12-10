@@ -66,26 +66,26 @@ export function batchRows(
     const subtitles = narrow(e.subtitles, filters.subtitles);
     const display = narrow(e.display_subtitles ?? [], filters.display_subtitles);
     const problem = !videos.length
-      ? tr("没有视频", "no video")
+      ? tr("缺少视频", "no video")
       : videos.length > 1
         ? tr(
-            `有 ${videos.length} 个视频，用上面的筛选留下一个`,
+            `匹配到 ${videos.length} 个视频，请使用上方筛选条件保留一个`,
             `${videos.length} videos; narrow them with the filter above`,
           )
         : !subtitles.length
-          ? tr("没有字幕", "no subtitles")
+          ? tr("缺少字幕", "no subtitles")
           : subtitles.length > 1
             ? tr(
-                `有 ${subtitles.length} 个字幕，用上面的筛选留下一个`,
+                `匹配到 ${subtitles.length} 个字幕，请使用上方筛选条件保留一个`,
                 `${subtitles.length} subtitle files; narrow them with the filter above`,
               )
             : !NAME.test(name)
               ? tr(
-                  "集名只能用英文字母、数字、下划线和连字符",
+                  "集名仅支持英文字母、数字、下划线和连字符",
                   "use only letters, digits, _ and - in names",
                 )
               : taken.has(name)
-                ? tr("已经有这一集", "already added")
+                ? tr("该剧集已存在", "already added")
                 : null;
     return {
       number: e.number,

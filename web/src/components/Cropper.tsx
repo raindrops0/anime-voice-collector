@@ -30,9 +30,21 @@ interface CropperProps {
   taken: (typed: string) => string;
   onSave: (image: string | null, typed: string) => void;
   onClose: () => void;
+  minTime?: number;
+  maxTime?: number;
 }
 
-export function Cropper({ source, name, role, naming, taken, onSave, onClose }: CropperProps) {
+export function Cropper({
+  source,
+  name,
+  role,
+  naming,
+  taken,
+  onSave,
+  onClose,
+  minTime,
+  maxTime,
+}: CropperProps) {
   /* The dialog puts its content on the page one step after it opens, so the picture's canvas is kept as state:
      the frame is drawn once the canvas is there. */
   const [canvas, setCanvas] = useState<HTMLCanvasElement | null>(null);
@@ -51,7 +63,15 @@ export function Cropper({ source, name, role, naming, taken, onSave, onClose }: 
     const s = Math.round(H * 0.6);
     return { x: Math.round((W - s) / 2), y: Math.round((H - s) / 2), s };
   });
-  const [time, setTime] = useState(source?.currentTime || 0);
+  const sliderMin = minTime !== undefined ? Math.max(0, minTime) : 0;
+  const sliderMax =
+    maxTime !== undefined && source?.duration
+      ? Math.min(source.duration, Math.max(sliderMin + 0.04, maxTime))
+      : source?.duration || 0;
+  const [time, setTime] = useState(() => {
+    const cur = source?.currentTime || 0;
+    return Math.min(Math.max(cur, sliderMin), sliderMax || cur);
+  });
   const [frame, setFrame] = useState(0);
 
   /* Once, when the dialog opens: the video and its size do not change while it is open. The name box gets the
@@ -153,6 +173,7 @@ export function Cropper({ source, name, role, naming, taken, onSave, onClose }: 
       /* While an input method is still putting a word together, Enter and Escape belong to it. */
       if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Enter") {
+        if (e.target instanceof HTMLElement && e.target.closest("button, a")) return;
         e.preventDefault();
         save();
       }
@@ -219,6 +240,7 @@ export function Cropper({ source, name, role, naming, taken, onSave, onClose }: 
               onPointerDown={down}
               onPointerMove={moveTo}
               onPointerUp={up}
+              onPointerCancel={up}
             >
               <canvas ref={setCanvas} width={W} height={H} className="block h-auto w-full"></canvas>
               <div
@@ -242,8 +264,8 @@ export function Cropper({ source, name, role, naming, taken, onSave, onClose }: 
               </label>
               <Slider
                 className="flex-1"
-                min={0}
-                max={source.duration || 0}
+                min={sliderMin}
+                max={sliderMax}
                 step={0.04}
                 value={[time]}
                 onValueChange={(v) => {

@@ -95,8 +95,8 @@ export function WaveformTimeline({
   const textDirty = text.trim() !== baseText.trim();
   const dirty = boundsDirty || textDirty;
 
-  /* Load vocal waveform peaks around this clip (cached per clip + pad). */
-  const cacheKey = `${clip.id}-${winPad}`;
+  /* Load vocal waveform peaks around this clip (cached per clip bounds + pad). */
+  const cacheKey = `${clip.id}-${clip.start}-${clip.end}-${winPad}`;
   const [waveState, setWaveState] = useState<{
     key: string;
     data: WaveformData | null;
@@ -262,19 +262,21 @@ export function WaveformTimeline({
     playerRef.current?.seek(endPreviewStart(next), true);
   };
 
+  const clipIdRef = useRef(clip.id);
+  clipIdRef.current = clip.id;
+
   const save = async () => {
+    const targetId = clip.id;
     setSaving(true);
     try {
       const payload: { clip: string; start: number; end: number; text?: string } = {
-        clip: clip.id,
+        clip: targetId,
         start,
         end,
       };
       if (textDirty) payload.text = text.trim();
       const res = await call<EditClipResponse>("/api/clip/edit", payload);
-      WAVE_CACHE.delete(`${clip.id}-2`);
-      WAVE_CACHE.delete(`${clip.id}-5`);
-      onDraftRange(null);
+      if (clipIdRef.current === targetId) onDraftRange(null);
       onSaved(res.clip, res.state);
     } catch (e) {
       onError(
@@ -294,16 +296,17 @@ export function WaveformTimeline({
   };
 
   const reset = async () => {
+    const targetId = clip.id;
     setSaving(true);
     try {
       const res = await call<EditClipResponse>("/api/clip/edit", {
-        clip: clip.id,
+        clip: targetId,
         reset: true,
       });
-      WAVE_CACHE.delete(`${clip.id}-2`);
-      WAVE_CACHE.delete(`${clip.id}-5`);
-      onDraftRange(null);
-      setExpanded(false);
+      if (clipIdRef.current === targetId) {
+        onDraftRange(null);
+        setExpanded(false);
+      }
       onSaved(res.clip, res.state);
     } catch (e) {
       onError(

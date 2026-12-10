@@ -133,7 +133,7 @@ class Adding:
         self.ended = threading.Event()
         self.program = [sys.executable, "-m", "avoc"]
         """How to run avoc. Tests swap in a small script."""
-        self._records_lock = threading.Lock()
+        self._records_lock = threading.RLock()
         self.waiting: list[str] = []
         """Queued episodes not started yet, in order. Each is in the record already."""
         self.queue: dict[str, str] = {}
@@ -153,8 +153,9 @@ class Adding:
     def _records(self) -> dict[str, dict[str, Any]]:
         from avoc.project import read_json
 
-        path = self.workspace / RECORD
-        return read_json(path) if path.is_file() else {}
+        with self._records_lock:
+            path = self.workspace / RECORD
+            return read_json(path) if path.is_file() else {}
 
     def _change_records(self, change: Callable[[dict[str, dict[str, Any]]], None]) -> None:
         from avoc.project import write_json
@@ -417,7 +418,7 @@ class Adding:
             STOP_WITH_INTERFACE: str(os.getpid()),
         }
         record = self._records()[name]
-        self.job_id = record["job"]
+        job_id_val = record["job"]
         (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
         db = connect(self.workspace / "labels" / "workspace.sqlite3")
         try:
@@ -427,43 +428,47 @@ class Adding:
             running = db.execute(
                 "SELECT pid FROM jobs WHERE kind='add' "
                 "AND state IN ('running','cancelling') AND id!=?",
-                (self.job_id,),
+                (job_id_val,),
             ).fetchall()
             if any(alive(pid) for (pid,) in running):
                 raise ValueError("Another process is adding an episode to this workspace")
             db.execute(
                 "INSERT OR IGNORE INTO jobs(id,kind,state,body) VALUES (?,'add','queued',?)",
-                (self.job_id, json.dumps({"name": name, **record})),
+                (job_id_val, json.dumps({"name": name, **record})),
             )
             db.execute(
-                "UPDATE jobs SET state='running',pid=? WHERE id=?", (os.getpid(), self.job_id)
+                "UPDATE jobs SET state='running',pid=?,error=NULL WHERE id=?",
+                (os.getpid(), job_id_val),
             )
             db.commit()
         finally:
             db.close()
-        process = subprocess.Popen(
-            command,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=environment,
-            # Its own process group, so stopping it also stops the FFmpeg it started.
-            start_new_session=sys.platform != "win32",
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
-        )
-        (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
-        db = connect(self.workspace / "labels" / "workspace.sqlite3")
         try:
-            db.execute(
-                "UPDATE jobs SET state='running',pid=?,error=NULL WHERE id=?",
-                (os.getpid(), self.job_id),
+            process = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=environment,
+                # Its own process group, so stopping it also stops the FFmpeg it started.
+                start_new_session=sys.platform != "win32",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
             )
-        finally:
-            db.close()
+        except OSError as exc:
+            db = connect(self.workspace / "labels" / "workspace.sqlite3")
+            try:
+                db.execute(
+                    "UPDATE jobs SET state='failed',pid=NULL,error=? WHERE id=?",
+                    (str(exc), job_id_val),
+                )
+            finally:
+                db.close()
+            raise
         with self.lock:
+            self.job_id = job_id_val
             self.process, self.episode, self.lines, self.errors = process, name, [], []
             self.bar = ""
             self.state, self.started, self.finished = "running", time.time(), 0.0
@@ -471,10 +476,8 @@ class Adding:
             self.all_ended.clear()
             if name in self.queue:
                 self.queue[name] = "running"
-        threading.Thread(
-            target=self._watch_cancel, args=(process, self.job_id), daemon=True
-        ).start()
-        threading.Thread(target=self._follow, args=(process, name), daemon=True).start()
+        threading.Thread(target=self._watch_cancel, args=(process, job_id_val), daemon=True).start()
+        threading.Thread(target=self._follow, args=(process, name, job_id_val), daemon=True).start()
         return self.status()
 
     def _watch_cancel(self, process: subprocess.Popen[str], job: str) -> None:
@@ -489,7 +492,7 @@ class Adding:
         finally:
             db.close()
 
-    def _follow(self, process: subprocess.Popen[str], name: str) -> None:
+    def _follow(self, process: subprocess.Popen[str], name: str, job_id: str) -> None:
         """Collect the output until the command ends. Then reload the workspace whenever the
         episode got as far as cutting clips, even if it failed or was stopped later, so an
         unfinished episode shows up in the list of episodes not loaded, with a button to carry
@@ -521,9 +524,11 @@ class Adding:
         with self.lock:
             if self.state == "running":
                 self.state = "done" if code == 0 else "failed"
+            final_state = self.state
+            final_errors = "\n".join(self.errors) if code else None
             self.finished = time.time()
             if name in self.queue:
-                self.queue[name] = self.state
+                self.queue[name] = final_state
         (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
         db = connect(self.workspace / "labels" / "workspace.sqlite3")
         try:
@@ -532,10 +537,10 @@ class Adding:
             db.execute(
                 "UPDATE jobs SET state=?,result=?,error=? WHERE id=?",
                 (
-                    self.state,
+                    final_state,
                     json.dumps({"episode": name}),
-                    "\n".join(self.errors) if code else None,
-                    self.job_id,
+                    final_errors,
+                    job_id,
                 ),
             )
         finally:
@@ -624,6 +629,21 @@ class Adding:
 
     @serial
     def _queue(self, names: list[str]) -> dict[str, Any]:
+        # Reset previously stopped/failed/interrupted jobs back to queued so carry_on_all() and
+        # re-enqueue() do not immediately skip them in _next().
+        records = self._records()
+        job_ids = [(records[n]["job"],) for n in names if n in records and records[n].get("job")]
+        if job_ids:
+            (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
+            db = connect(self.workspace / "labels" / "workspace.sqlite3")
+            try:
+                db.executemany(
+                    "UPDATE jobs SET state='queued',error=NULL,pid=NULL WHERE id=? "
+                    "AND state IN ('stopped','failed','interrupted')",
+                    job_ids,
+                )
+            finally:
+                db.close()
         with self.lock:
             fresh = self.state != "running" and not self.waiting
             if fresh:
@@ -688,23 +708,28 @@ class Adding:
         there."""
         with self.lock:
             process = self.process
-            if self.state != "running" or process is None:
-                return self.status()
-            self.state = "stopped"
-            # The rest of the queue stops too; each stays listed to be carried on.
+            running = self.state == "running" and process is not None
+            # Always clear waiting episodes even if stop() arrives between queued items.
             waiting = list(self.waiting)
             for name in self.waiting:
                 self.queue[name] = "stopped"
             self.waiting = []
+            if running:
+                self.state = "stopped"
+            elif not waiting:
+                return self.status()
         records = self._records()
-        db = connect(self.workspace / "labels" / "workspace.sqlite3")
-        try:
-            db.executemany(
-                "UPDATE jobs SET state='stopped' WHERE id=? AND state='queued'",
-                [(records.get(n, {}).get("job"),) for n in waiting],
-            )
-        finally:
-            db.close()
+        if waiting:
+            db = connect(self.workspace / "labels" / "workspace.sqlite3")
+            try:
+                db.executemany(
+                    "UPDATE jobs SET state='stopped' WHERE id=? AND state='queued'",
+                    [(records.get(n, {}).get("job"),) for n in waiting],
+                )
+            finally:
+                db.close()
+        if not running or process is None:
+            return self.status()
         if sys.platform == "win32":
             # /T also ends the FFmpeg it started.
             subprocess.run(
@@ -713,9 +738,11 @@ class Adding:
                 check=False,
             )
         else:
+            import contextlib
             import signal
 
-            os.killpg(process.pid, signal.SIGTERM)
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGTERM)
         self.ended.wait(timeout=30)
         return self.status()
 
@@ -762,7 +789,7 @@ class Adding:
 
         validate_name(name)
         with self.lock:
-            if self.state == "running" and self.episode == name:
+            if (self.state == "running" and self.episode == name) or name in self.waiting:
                 raise ValueError(
                     say(f"{name} 正在加，先停下", f"{name} is being added. Stop it first")
                 )

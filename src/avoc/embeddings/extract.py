@@ -198,7 +198,7 @@ def embed_segments(
         chunk = mono[int(start * sample_rate) : int(end * sample_rate)]
         vector = np.asarray(extract(chunk), dtype=np.float32).reshape(-1)
         norm = float(np.linalg.norm(vector))
-        if norm == 0.0:
+        if not np.isfinite(norm) or norm == 0.0 or not np.isfinite(vector).all():
             continue
         meta.append(Embedded(speaker=str(seg.get("speaker", "")), start=start, end=end))
         vectors.append(vector / norm)

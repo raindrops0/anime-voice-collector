@@ -74,7 +74,7 @@ def track_note(tracks: list[Any], number: int, spoken: str, how: str) -> str:
 
     def described(track: Any) -> str:
         code = from_tag(track.tag)
-        what = name_of(code) if code else (track.tag or say("没标语言", "no language tag"))
+        what = name_of(code) if code else (track.tag or say("未标注语言", "no language tag"))
         title = say(f"，{track.title}", f", {track.title}") if track.title else ""
         return say(
             f"第 {track.number + 1} 条（{what}{title}）",
@@ -83,24 +83,24 @@ def track_note(tracks: list[Any], number: int, spoken: str, how: str) -> str:
 
     used = tracks[number]
     line = say(
-        f"视频里有 {len(tracks)} 条音轨，用{described(used)}；角色说的是{name_of(spoken)}",
+        f"共 {len(tracks)} 条音轨，使用{described(used)}；说话语言：{name_of(spoken)}",
         f"{len(tracks)} audio track(s); using {described(used)}; the characters speak "
         f"{name_of(spoken)}",
     )
     if how == "assumed":
         line += say(
-            "（音轨没标语言，按日语算；不对就加 --spoken）",
+            "（音轨未标注语言，默认按日语处理；如需更改请指定 --spoken）",
             " (the track has no language tag, so Japanese is assumed; if wrong, give --spoken)",
         )
     elif how == "person" and from_tag(used.tag) not in (None, spoken):
         line += say(
-            f"。没有标成{name_of(spoken)}的音轨，先用这一条",
+            f"。未找到标注为{name_of(spoken)}的音轨，暂使用该音轨",
             f". No track is tagged {name_of(spoken)}, so this one is used",
         )
     others = [described(t) for t in tracks if t.number != number]
     if others:
         line += say(
-            f"。其他音轨：{'、'.join(others)}；要换就用 --spoken",
+            f"。其他音轨：{'、'.join(others)}；如需切换请指定 --spoken",
             f". Other tracks: {', '.join(others)}; to use another, give --spoken",
         )
     return line
@@ -349,6 +349,8 @@ def video_seconds(video: Path) -> float:
         [probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     try:
@@ -403,6 +405,8 @@ def attach_subtitles(directory: Path, subtitles: Path) -> dict[str, Any]:
     dialogue = load_dialogue(subtitles, styles)
     if not dialogue:
         raise ValueError(say("字幕里没有台词", "There are no dialogue lines in the subtitles"))
+    if not rows:
+        raise ValueError(say("这一集没有片段", "This episode has no clips"))
     starts = {round(r["start"], 2) for r in rows}
     votes: Counter[float] = Counter()
     for line in dialogue:
@@ -410,6 +414,14 @@ def attach_subtitles(directory: Path, subtitles: Path) -> dict[str, Any]:
             gap = round(row_start - line["start"], 2)
             if abs(gap) <= 30:
                 votes[gap] += 1
+    if not votes:
+        raise ValueError(
+            say(
+                "字幕和片段的时间完全对不上，检查一下是不是这一集的字幕",
+                "No subtitle lines align with the clips; check that these subtitles belong to "
+                "this episode",
+            )
+        )
     offset = votes.most_common(1)[0][0]
     lines = [(d["start"] + offset, d["end"] + offset, d["text"]) for d in dialogue]
     begins = [line[0] for line in lines]
@@ -607,7 +619,7 @@ def add_episode(
     device = resolve_device(device)
     report(
         say(
-            f"{name}：用{'显卡' if device == 'cuda' else ' CPU '}计算，存到 {out}",
+            f"{name}：使用{'显卡' if device == 'cuda' else 'CPU'}处理，输出目录：{out}",
             f"{name}: computing on the {'GPU' if device == 'cuda' else 'CPU'}, saved in {out}",
         )
     )
@@ -635,7 +647,7 @@ def add_episode(
             )
         report(
             say(
-                f"已经切好 {len(rows)} 个片段，从这里接着做",
+                f"已完成 {len(rows)} 个片段切分，继续后续处理",
                 f"Already cut {len(rows)} clips, continuing from here",
             )
         )
@@ -676,7 +688,7 @@ def add_episode(
         if skip_separation or vocals is not None:
             report(
                 say(
-                    "提取音轨、按字幕切片段（跳过人声分离）",
+                    "正在提取音轨并按字幕切分片段（跳过人声分离）",
                     "Extracting audio, cutting clips by subtitles (skipping voice separation)",
                 )
             )
@@ -686,7 +698,7 @@ def add_episode(
             download_separation_model(report)
             report(
                 say(
-                    "提取音轨、分离人声、按字幕切片段（这一步最慢）",
+                    "正在提取音轨、分离人声并按字幕切分片段",
                     "Extracting audio, separating vocals, cutting clips by subtitles (this step "
                     "is the slowest)",
                 )

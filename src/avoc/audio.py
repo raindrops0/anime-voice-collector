@@ -19,6 +19,9 @@ ANALYSIS_SAMPLE_RATE = 16000
 VAD_THRESHOLD = 0.3
 VAD_MIN_SILENCE_MS = 300
 VAD_SPEECH_PAD_MS = 120
+VAD_END_BIAS = 0.08
+"""Silero VAD's causal hysteresis extends detected ends ~80 ms farther past the voice than it
+precedes onsets; trimming that tail keeps speech intervals centered for subtitle alignment."""
 
 
 @dataclass(frozen=True)
@@ -45,7 +48,12 @@ def _ffmpeg(args: list[str]) -> None:
     if exe is None:
         raise RuntimeError("ffmpeg not found. Install it first and add it to PATH")
     proc = subprocess.run(
-        [exe, "-v", "error", "-y", *args], capture_output=True, text=True, check=False
+        [exe, "-v", "error", "-nostdin", "-y", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
     )
     if proc.returncode != 0:
         raise RuntimeError(f"ffmpeg failed: {proc.stderr.strip()[:500]}")
@@ -128,36 +136,46 @@ def download_separation_model(
             target = Path(output_path)
             if target.is_file():
                 return
-            response = requests.get(url, stream=True, timeout=300)
-            if response.status_code != 200:
-                # audio-separator tries the next place on this error.
-                raise RuntimeError(f"Failed to download {url}: {response.status_code}")
-            size = int(response.headers.get("content-length", 0))
-            if size >= 2**20:
-                where = target.parent.resolve()
-                report(
-                    say(
-                        f"第一次用：下载人声分离模型 {target.name}（{size / 2**20:.0f} MB），"
-                        f"存到 {where}，以后不用再下",
-                        f"First time: downloading the voice separation model {target.name} "
-                        f"({size / 2**20:.0f} MB) to {where}; it is only downloaded once",
+            with requests.get(url, stream=True, timeout=300) as response:
+                if response.status_code != 200:
+                    # audio-separator tries the next place on this error.
+                    raise RuntimeError(f"Failed to download {url}: {response.status_code}")
+                size = int(response.headers.get("content-length", 0))
+                if size >= 2**20:
+                    where = target.parent.resolve()
+                    report(
+                        say(
+                            f"第一次用：下载人声分离模型 {target.name}（{size / 2**20:.0f} MB），"
+                            f"存到 {where}，以后不用再下",
+                            f"First time: downloading the voice separation model {target.name} "
+                            f"({size / 2**20:.0f} MB) to {where}; it is only downloaded once",
+                        )
                     )
-                )
-            part = target.with_name(target.name + ".part")
-            with (
-                part.open("wb") as file,
-                tqdm(
-                    total=size,
-                    unit="B",
-                    unit_scale=True,
-                    unit_divisor=1024,
-                    disable=size < 2**20,
-                ) as bar,
-            ):
-                for chunk in response.iter_content(chunk_size=1 << 16):
-                    file.write(chunk)
-                    bar.update(len(chunk))
-            part.replace(target)
+                part = target.with_name(target.name + ".part")
+                written = 0
+                try:
+                    with (
+                        part.open("wb") as file,
+                        tqdm(
+                            total=size,
+                            unit="B",
+                            unit_scale=True,
+                            unit_divisor=1024,
+                            disable=size < 2**20,
+                        ) as bar,
+                    ):
+                        for chunk in response.iter_content(chunk_size=1 << 16):
+                            file.write(chunk)
+                            written += len(chunk)
+                            bar.update(len(chunk))
+                    if size > 0 and written != size:
+                        raise RuntimeError(
+                            f"Incomplete download of {target.name}: got {written} of {size} bytes"
+                        )
+                    part.replace(target)
+                except BaseException:
+                    part.unlink(missing_ok=True)
+                    raise
 
     models_dir.mkdir(parents=True, exist_ok=True)
     Reporting(log_level=logging.WARNING, model_file_dir=str(models_dir)).download_model_files(model)
@@ -254,4 +272,7 @@ def detect_speech(wav: Path) -> list[tuple[float, float]]:
         speech_pad_ms=VAD_SPEECH_PAD_MS,
         return_seconds=True,
     )
-    return [(float(s["start"]), float(s["end"])) for s in timestamps]
+    return [
+        (float(s["start"]), max(float(s["start"]) + 0.05, float(s["end"]) - VAD_END_BIAS))
+        for s in timestamps
+    ]

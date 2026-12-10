@@ -37,7 +37,13 @@ from avoc.contracts import (
     RoleBody,
     SnapshotView,
     SpokenBody,
+    SubtitleDownloadBody,
+    SubtitleExtractBody,
+    SubtitleKeysBody,
+    SubtitleLocalBody,
+    SubtitleSearchBody,
     SubtitleStylesBody,
+    SubtitleWorksBody,
     SummaryView,
 )
 from avoc.contracts import (
@@ -81,6 +87,7 @@ DEMO_OFF = (
     "/api/install-ffmpeg",
     "/api/audio-tracks",
     "/api/subtitle-styles",
+    "/api/subtitles",
     "/api/export",
 )
 """What the online demo turns off: everything that reads or writes files on the server's disk
@@ -177,7 +184,13 @@ def create_app(state: AppState) -> Any:
                 },
             )
         response = await call_next(request)
-        if path == "/" or path.startswith(("/static/", "/media/", "/episode-media/")):
+        if (
+            path.startswith("/media/")
+            and request.query_params.get("v")
+            and not request.query_params.get("fresh")
+        ):
+            response.headers["Cache-Control"] = "private, max-age=3600"
+        elif path == "/" or path.startswith(("/static/", "/media/", "/episode-media/")):
             response.headers["Cache-Control"] = "no-cache"
         return response
 
@@ -252,11 +265,13 @@ def create_app(state: AppState) -> Any:
     @app.get("/api/groups")
     def read_groups(episode: str | None = None) -> list[dict[str, Any]]:
         with state.lock:
+            state.retrain_if_changed()
             return state.groups(episode)
 
     @app.get("/api/references")
     def read_references(name: str) -> list[dict[str, Any]]:
         with state.lock:
+            state.retrain_if_changed()
             return state.references(name)
 
     @app.post("/api/label", response_model=ChangeView, response_model_exclude_unset=True)
@@ -292,6 +307,7 @@ def create_app(state: AppState) -> Any:
     def read_history(before: int | None = None, limit: int = 50) -> dict[str, Any]:
         """The newest steps first. Each names its first line's text, so it can be recognized."""
         with state.lock:
+            state.retrain_if_changed()
             entries = state.store.history(limit + 1, before)
             for entry in entries:
                 clip = state.workspace.by_id.get(entry["first"] or "")
@@ -306,11 +322,11 @@ def create_app(state: AppState) -> Any:
     @app.post("/api/roles/avatar")
     def post_avatar(body: AvatarBody) -> dict[str, Any]:
         try:
-            state.save_avatar(body.name, body.image)
+            with state.lock:
+                state.save_avatar(body.name, body.image)
+                return state.summary()
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        with state.lock:
-            return state.summary()
 
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:
@@ -497,6 +513,92 @@ def create_app(state: AppState) -> Any:
             "style_languages": by_style,
         }
 
+    @app.post("/api/subtitles/local")
+    def post_subtitles_local(body: SubtitleLocalBody) -> dict[str, Any]:
+        """Inspect a video path for filename/folder title clues, sibling subtitle files and
+        embedded subtitle tracks, plus the workspace's remembered show and saved API key status."""
+        from dataclasses import asdict
+
+        from avoc.subtitle_finder import (
+            embedded_subtitle_tracks,
+            key_status,
+            parse_video_clues,
+            read_remembered_work,
+            sibling_subtitles,
+        )
+
+        raw = body.path.strip()
+        clues = asdict(parse_video_clues(raw))
+        path = clean_path(raw) if raw else None
+        is_file = path is not None and path.is_file()
+        return {
+            "clues": clues,
+            "siblings": sibling_subtitles(path) if is_file else [],
+            "embedded": embedded_subtitle_tracks(path) if is_file else [],
+            "remembered_work": read_remembered_work(state.workspace.labels_dir),
+            "keys": key_status(),
+        }
+
+    @app.post("/api/subtitles/extract")
+    def post_subtitles_extract(body: SubtitleExtractBody) -> dict[str, Any]:
+        """Extract one embedded text subtitle track from a video into workspace/subtitles."""
+        from avoc.subtitle_finder import extract_embedded_subtitle
+
+        try:
+            out = extract_embedded_subtitle(
+                clean_path(body.video), body.track, state.workspace.root / "subtitles"
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"path": str(out)}
+
+    @app.post("/api/subtitles/works")
+    def post_subtitles_works(body: SubtitleWorksBody) -> dict[str, Any]:
+        """Look up official anime / show titles on Bangumi and AniList."""
+        from avoc.subtitle_finder import search_works
+
+        works = search_works(body.query, extra_queries=body.extra_queries, season=body.season)
+        return {"works": works}
+
+    @app.post("/api/subtitles/search")
+    def post_subtitles_search(body: SubtitleSearchBody) -> dict[str, Any]:
+        """Search configured online subtitle providers and return pre-filled site links."""
+        from avoc.subtitle_finder import save_remembered_work, search_online_subtitles
+
+        if body.remember and body.work:
+            save_remembered_work(state.workspace.labels_dir, body.work)
+        return search_online_subtitles(
+            work=body.work,
+            queries=body.queries,
+            episode=body.episode,
+            role=body.role,
+        )
+
+    @app.post("/api/subtitles/download")
+    def post_subtitles_download(body: SubtitleDownloadBody) -> dict[str, Any]:
+        """Download one subtitle file (or unpack a zip) into workspace/subtitles."""
+        from avoc.subtitle_finder import download_subtitle, save_remembered_work
+
+        try:
+            out = download_subtitle(
+                url=body.url,
+                name=body.name,
+                dest_dir=state.workspace.root / "subtitles",
+                episode=body.episode,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if body.work:
+            save_remembered_work(state.workspace.labels_dir, body.work)
+        return {"path": str(out)}
+
+    @app.post("/api/subtitles/keys")
+    def post_subtitles_keys(body: SubtitleKeysBody) -> dict[str, Any]:
+        """Save or clear personal subtitle provider API keys in the user's config folder."""
+        from avoc.subtitle_finder import save_keys
+
+        return {"keys": save_keys(jimaku=body.jimaku, assrt=body.assrt)}
+
     @app.post("/api/pick")
     def post_pick(body: PickBody) -> dict[str, Any]:
         """Open the system's file window on this machine and wait for the person (see picker)."""
@@ -528,7 +630,8 @@ def create_app(state: AppState) -> Any:
             state.adding.forget(body.episode)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return state.summary()
+        with state.lock:
+            return state.summary()
 
     # The avatar route must come before /media/{kind}/{clip_id}, or "avatar" would be
     # taken as a kind.

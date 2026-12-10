@@ -44,12 +44,22 @@ MAYBE_LIMIT = 100
 """The "possibly missed" list shows at most this many clips, most likely first."""
 
 
+_CODE_STAMP_CACHE: tuple[float, float] | None = None
+_CODE_STAMP_TTL = 5.0
+
+
 def _code_stamp() -> float:
     """When the program's own Python files last changed. The page files are read from disk on
     every request, so after an update (git pull) a running server would serve the new page with
     its old code; comparing this stamp with the one at start tells the page to ask for a
     restart."""
-    return max(p.stat().st_mtime for p in Path(__file__).parent.rglob("*.py"))
+    global _CODE_STAMP_CACHE
+    now = time.monotonic()
+    if _CODE_STAMP_CACHE is not None and now - _CODE_STAMP_CACHE[0] < _CODE_STAMP_TTL:
+        return _CODE_STAMP_CACHE[1]
+    stamp = max(p.stat().st_mtime for p in Path(__file__).parent.rglob("*.py"))
+    _CODE_STAMP_CACHE = (now, stamp)
+    return stamp
 
 
 class WorkspaceService:
@@ -282,7 +292,10 @@ class WorkspaceService:
         if clip is None:
             raise ValueError(say(f"找不到片段：{clip_id}", f"clip not found: {clip_id}"))
         if reset:
+            was_trained = self._trained_revision == self.store.revision
             self.store.set_clip_edit(clip_id, None, None, None)
+            if was_trained:
+                self._trained_revision = self.store.revision
             self.playback.invalidate(clip_id)
             return {"clip": self.view(clip), "state": self.summary()}
         existing = self.store.edits.get(clip_id) or {"start": None, "end": None, "text": None}
@@ -329,7 +342,10 @@ class WorkspaceService:
                 save_text = None
             else:
                 save_text = cleaned
+        was_trained = self._trained_revision == self.store.revision
         self.store.set_clip_edit(clip_id, save_start, save_end, save_text)
+        if was_trained:
+            self._trained_revision = self.store.revision
         self.playback.invalidate(clip_id)
         return {"clip": self.view(clip), "state": self.summary()}
 
@@ -416,7 +432,7 @@ class WorkspaceService:
             unfinished.setdefault(
                 name,
                 say(
-                    "上次没加完，片段还没切好。接着做要从头切，这一步最慢",
+                    "上次导入未完成，片段尚未切分；继续处理将重新开始切分",
                     "not finished last time, and its clips were never cut. Carrying on starts "
                     "the cutting over, the slowest step",
                 ),
@@ -581,11 +597,10 @@ class WorkspaceService:
             return {
                 "batch": batch["batch"],
                 "undo": batch.get("undo_of") is not None,
-                "updated": [self.view(self.workspace.by_id[i]) for i in [*touched, *moved]
-                            if i in self.workspace.by_id],
+                "updated": [after[i] for i in [*touched, *moved] if i in after],
                 "ripple": len(moved),
                 "state": self.summary(),
-            }  # fmt: skip
+            }
 
     # Groups view
 
@@ -722,9 +737,13 @@ class WorkspaceService:
         head, _, body = data_url.partition(",")
         if head not in ("data:image/jpeg;base64", "data:image/png;base64"):
             raise ValueError(say("头像只收 JPEG 或 PNG", "the picture must be JPEG or PNG"))
+        if len(body) > 2_800_000:
+            raise ValueError(say("头像太大", "the picture is too large"))
         raw = base64.b64decode(body, validate=True)
         if len(raw) > 2_000_000:
             raise ValueError(say("头像太大", "the picture is too large"))
+        if self.store.role(name) is None:
+            raise ValueError(say(f"没有 {name} 这个角色", f"there is no character named {name}"))
         file = hashlib.sha256(raw).hexdigest()[:16] + (".jpg" if "jpeg" in head else ".png")
         folder = self.workspace.labels_dir / "avatars"
         folder.mkdir(parents=True, exist_ok=True)

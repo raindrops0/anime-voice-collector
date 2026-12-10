@@ -21,7 +21,7 @@ NUMBER_RULES = [
     re.compile(r"第\s*(\d{1,3})\s*[話话集回]"),
     re.compile(r"\[(\d{1,3})(?:v\d)?\]", re.IGNORECASE),
     re.compile(r"\s-\s(\d{1,3})(?:v\d)?(?=[\s\[(.]|$)", re.IGNORECASE),
-    re.compile(r"(?:EP?|#)\s?(\d{1,3})(?!\d)", re.IGNORECASE),
+    re.compile(r"(?<![A-Za-z])(?:EP?|#)\s?(\d{1,3})(?!\d)", re.IGNORECASE),
 ]
 """Tried in order; the first that matches gives the number."""
 LOOSE_NUMBER = re.compile(r"(?<![\dA-Za-z])(\d{1,3})(?![\dA-Za-z])")

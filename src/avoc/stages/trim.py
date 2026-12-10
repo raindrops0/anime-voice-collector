@@ -58,6 +58,11 @@ BLEED_GAP = 0.08
 BLEED_MAX = 0.35
 """Maximum duration of a leading or trailing run that can be dropped as neighbor bleed."""
 
+SHORT_BLEED_MAX = 0.10
+SHORT_BLEED_GAP = 0.02
+"""A very short edge run (a clipped syllable at most `SHORT_BLEED_MAX` seconds) only needs a
+`SHORT_BLEED_GAP` silence valley when it continues directly into an adjacent line."""
+
 BLEED_CONT = 0.10
 """Window outside the boundary checked to confirm the bleed run continues into the neighbor."""
 
@@ -123,34 +128,45 @@ def voice_span(
         runs.pop()
 
     # Drop short leading/trailing bleed that continues seamlessly into an adjacent subtitle line.
+    def is_bleed_shape(run_dur: float, gap_dur: float) -> bool:
+        return (run_dur <= BLEED_MAX and gap_dur >= BLEED_GAP) or (
+            run_dur <= SHORT_BLEED_MAX and gap_dur >= SHORT_BLEED_GAP
+        )
+
+    bleed_floor: float | None = None
     if (
         len(runs) > 1
         and prev_end is not None
         and -0.05 <= start - prev_end <= BLEED_ADJACENT
         and runs[0][0] <= 2
-        and (runs[0][1] - runs[0][0]) * FRAME <= BLEED_MAX
-        and (runs[1][0] - runs[0][1]) * FRAME >= BLEED_GAP
+        and is_bleed_shape((runs[0][1] - runs[0][0]) * FRAME, (runs[1][0] - runs[0][1]) * FRAME)
     ):
         before_lvl = _frame_levels(audio, sample_rate, max(0.0, start - BLEED_CONT), start)
         if len(before_lvl) >= 3 and float((before_lvl > bar).mean()) >= 0.6:
-            runs.pop(0)
+            dropped = runs.pop(0)
+            bleed_floor = start + dropped[1] * hop / sample_rate
 
+    bleed_ceil: float | None = None
     if (
         len(runs) > 1
         and next_start is not None
         and -0.05 <= next_start - end <= BLEED_ADJACENT
         and runs[-1][1] >= frames - 2
-        and (runs[-1][1] - runs[-1][0]) * FRAME <= BLEED_MAX
-        and (runs[-1][0] - runs[-2][1]) * FRAME >= BLEED_GAP
+        and is_bleed_shape((runs[-1][1] - runs[-1][0]) * FRAME, (runs[-1][0] - runs[-2][1]) * FRAME)
     ):
         after_lvl = _frame_levels(audio, sample_rate, end, min(duration, end + BLEED_CONT))
         if len(after_lvl) >= 3 and float((after_lvl > bar).mean()) >= 0.6:
-            runs.pop()
+            dropped = runs.pop()
+            bleed_ceil = start + dropped[0] * hop / sample_rate
 
     first = start + runs[0][0] * hop / sample_rate
     last = start + runs[-1][1] * hop / sample_rate
     out_start = max(start, first - KEEP_BEFORE)
+    if bleed_floor is not None:
+        out_start = max(out_start, bleed_floor)
     out_end = min(end, last + KEEP_AFTER)
+    if bleed_ceil is not None:
+        out_end = min(out_end, bleed_ceil)
 
     # Bounded outward snap when strong speech is cut off right at a boundary and reaches a real
     # silence onset/offset within MAX_EXPAND (ignoring continuous background noise or tones).

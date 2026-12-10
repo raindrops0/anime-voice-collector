@@ -211,10 +211,31 @@ class Jobs:
     def all(self) -> list[dict[str, Any]]:
         db = connect(self.path)
         try:
-            ids = [r[0] for r in db.execute("SELECT id FROM jobs ORDER BY rowid DESC LIMIT 100")]
+            rows = db.execute(
+                "SELECT id,kind,state,result,error,pid FROM jobs ORDER BY rowid DESC LIMIT 100"
+            ).fetchall()
+            out: list[dict[str, Any]] = []
+            for job_id, kind, state, result, error, pid in rows:
+                if state in ("running", "cancelling") and (not pid or not alive(pid)):
+                    error = "The worker stopped before finishing"
+                    state = "interrupted"
+                    db.execute(
+                        "UPDATE jobs SET state='interrupted',error=? WHERE id=? "
+                        "AND state IN ('running','cancelling')",
+                        (error, job_id),
+                    )
+                out.append(
+                    {
+                        "id": job_id,
+                        "kind": kind,
+                        "state": state,
+                        "result": json.loads(result) if result else None,
+                        "error": error,
+                    }
+                )
+            return out
         finally:
             db.close()
-        return [self.get(job) for job in ids]
 
 
 def work(path: Path, job: str) -> None:
@@ -284,12 +305,20 @@ def work(path: Path, job: str) -> None:
                 vocals=Path(body["vocals"]) if body.get("vocals") else None,
                 skip_separation=bool(body.get("skip_separation")),
             )
+            db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE state SET revision=revision+1 WHERE singleton=1")
+            db.execute(
+                "UPDATE jobs SET state='done',result=?,error=NULL WHERE id=?",
+                (json.dumps(result), job),
+            )
+            db.commit()
         else:
             raise ValueError(f"Unknown job kind: {kind}")
-        db.execute(
-            "UPDATE jobs SET state='done',result=?,error=NULL WHERE id=?", (json.dumps(result), job)
-        )
+        if kind != "add":
+            db.execute(
+                "UPDATE jobs SET state='done',result=?,error=NULL WHERE id=?",
+                (json.dumps(result), job),
+            )
     except BaseException as exc:
         db.rollback()
         state = "stopped" if isinstance(exc, InterruptedError) else "failed"

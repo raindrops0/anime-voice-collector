@@ -19,33 +19,34 @@ def connect(path: Path) -> sqlite3.Connection:
     if version > VERSION:
         db.close()
         raise ValueError("This workspace database was made by a newer program")
-    db.execute("PRAGMA journal_mode = WAL")
     db.execute("PRAGMA synchronous = NORMAL")
-    db.executescript("""
-        CREATE TABLE IF NOT EXISTS state (
-            singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-            revision INTEGER NOT NULL,
-            roles TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS batches (number INTEGER PRIMARY KEY, body TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS requests (
-            id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS suggestions (
-            id TEXT PRIMARY KEY, actor TEXT NOT NULL, body TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending'
-        );
-        CREATE TABLE IF NOT EXISTS jobs (
-            id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
-            body TEXT NOT NULL, result TEXT, error TEXT, pid INTEGER
-        );
-        CREATE TABLE IF NOT EXISTS clip_edits (
-            clip TEXT PRIMARY KEY, start REAL, end REAL, text TEXT
-        );
-    """)
-    if version < 2:
-        _shrink_requests(db)
-    db.execute(f"PRAGMA user_version = {VERSION}")
+    if version < VERSION:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS state (
+                singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                revision INTEGER NOT NULL,
+                roles TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS batches (number INTEGER PRIMARY KEY, body TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS requests (
+                id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, result TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS suggestions (
+                id TEXT PRIMARY KEY, actor TEXT NOT NULL, body TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending'
+            );
+            CREATE TABLE IF NOT EXISTS jobs (
+                id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+                body TEXT NOT NULL, result TEXT, error TEXT, pid INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS clip_edits (
+                clip TEXT PRIMARY KEY, start REAL, end REAL, text TEXT
+            );
+        """)
+        if version < 2:
+            _shrink_requests(db)
+        db.execute(f"PRAGMA user_version = {VERSION}")
     return db
 
 
@@ -53,11 +54,13 @@ def retry_form(result: dict[str, Any]) -> dict[str, Any]:
     """What is kept for a retry. A change's answer holds every changed line and the whole overview,
     about 2 MB on a large workspace, so only the IDs of the lines it changed itself are kept (not
     the lines whose guesses moved, often thousands) and the rest is read again."""
-    if "updated" not in result:
-        return result
-    rest = {k: v for k, v in result.items() if k not in ("state", "updated")}
-    own = result["updated"][: len(result["updated"]) - result.get("ripple", 0)]
-    return {**rest, "updated_ids": [c["id"] for c in own]}
+    if "updated" in result:
+        rest = {k: v for k, v in result.items() if k not in ("state", "updated")}
+        own = result["updated"][: len(result["updated"]) - result.get("ripple", 0)]
+        return {**rest, "updated_ids": [c["id"] for c in own]}
+    if "clip" in result and "state" in result and isinstance(result["clip"], dict):
+        return {"clip_id": result["clip"]["id"]}
+    return result
 
 
 def _shrink_requests(db: sqlite3.Connection) -> None:

@@ -90,6 +90,84 @@ export interface SubtitleStyle {
   samples: string[];
 }
 
+export interface VideoClues {
+  raw_name: string;
+  primary_query: string;
+  queries: string[];
+  season: number | null;
+  episode: number | null;
+}
+
+export interface SiblingSubtitle {
+  path: string;
+  name: string;
+  format: string;
+  language: string;
+  exact: boolean;
+}
+
+export interface EmbeddedSubtitleTrack {
+  number: number;
+  codec: string;
+  tag: string;
+  language: string;
+  title: string;
+  default: boolean;
+  extractable: boolean;
+}
+
+export interface WorkCandidate {
+  key: string;
+  title: string;
+  native: string;
+  romaji: string;
+  english: string;
+  aliases: string[];
+  year: number | null;
+  episodes: number | null;
+  kind: "anime" | "live";
+  anilist_id: number | null;
+  bangumi_id: number | null;
+}
+
+export interface SubtitleKeyStatus {
+  jimaku: boolean;
+  assrt: boolean;
+}
+
+export interface LocalSubtitlesResult {
+  clues: VideoClues;
+  siblings: SiblingSubtitle[];
+  embedded: EmbeddedSubtitleTrack[];
+  remembered_work: WorkCandidate | null;
+  keys: SubtitleKeyStatus;
+}
+
+export interface OnlineSubtitleItem {
+  id: string;
+  source: string;
+  name: string;
+  url: string;
+  format: string;
+  language: string;
+  size: number | null;
+  episode: number | null;
+  note: string;
+}
+
+export interface ExternalSubtitleLink {
+  site: string;
+  language: string;
+  url: string;
+}
+
+export interface OnlineSubtitlesResult {
+  items: OnlineSubtitleItem[];
+  links: ExternalSubtitleLink[];
+  warnings: string[];
+  keys: SubtitleKeyStatus;
+}
+
 /* What the server read from a subtitle file: /api/subtitle-styles. */
 export interface SubtitleStyles {
   format: string;

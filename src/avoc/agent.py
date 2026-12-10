@@ -92,12 +92,24 @@ def query(workspace: Any, name: str, **options: Any) -> Any:
         role = options.get("role")
         if role:
             role = next((r["name"] for r in workspace.store.roles if r["id"] == role), role)
+        targets = set(workspace.store.targets()) if role else set()
         found = []
         for c in sorted(workspace.workspace.clips, key=lambda c: c.id):
             if c.id <= after or (options.get("episode") and c.episode != options["episode"]):
                 continue
-            if role and workspace.role_of(c) != role:
-                continue
+            if role:
+                if role in targets:
+                    if workspace.role_of(c) != role:
+                        continue
+                else:
+                    label = workspace.store.labels.get(c.id)
+                    if label is not None:
+                        if label != role:
+                            continue
+                    else:
+                        guess = workspace.guesses.get(c.row) if c.row is not None else None
+                        if not guess or guess.names[0] != role:
+                            continue
             if options.get("status") and workspace.status(c) != options["status"]:
                 continue
             found.append(workspace.view(c))
