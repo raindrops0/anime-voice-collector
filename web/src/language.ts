@@ -53,7 +53,7 @@ export const languageName = (code: string | null | undefined) =>
     en: tr("英语", "English"),
     ko: tr("韩语", "Korean"),
   })[code ?? ""] ??
-  (code || tr("认不出", "unknown"));
+  (code || tr("未知", "unknown"));
 
 /* The styles ticked at first. Reading text aloud cuts clips from the lines in the language spoken, so of a bilingual
    file that keeps each language in its own style, the other language's style is left unticked; it would cut every
@@ -85,4 +85,4 @@ export function translationStyles(
 export const languageNames = (codes: string[]) =>
   codes.length
     ? codes.map(languageName).join(tr("和", " and "))
-    : tr("认不出语言", "language not recognized");
+    : tr("未识别语言", "language not recognized");

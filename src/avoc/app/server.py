@@ -184,7 +184,13 @@ def create_app(state: AppState) -> Any:
                 },
             )
         response = await call_next(request)
-        if path == "/" or path.startswith(("/static/", "/media/", "/episode-media/")):
+        if (
+            path.startswith("/media/")
+            and request.query_params.get("v")
+            and not request.query_params.get("fresh")
+        ):
+            response.headers["Cache-Control"] = "private, max-age=3600"
+        elif path == "/" or path.startswith(("/static/", "/media/", "/episode-media/")):
             response.headers["Cache-Control"] = "no-cache"
         return response
 

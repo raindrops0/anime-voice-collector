@@ -48,7 +48,7 @@ export function PathInput({
         placeholder={placeholder}
       />
       <Button type="button" variant="outline" disabled={open} onClick={browse}>
-        {open ? tr("在选择窗口里选…", "Choose in the window…") : tr("浏览…", "Browse…")}
+        {open ? tr("请在窗口中选择…", "Choose in the window…") : tr("浏览…", "Browse…")}
       </Button>
     </span>
   );

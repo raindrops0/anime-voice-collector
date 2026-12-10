@@ -255,3 +255,20 @@ def test_skip_separation_and_vocals_conflict(tmp_path: Path, monkeypatch: Any) -
         job2.start(video, subs, offset=0.0, name="ep02", vocals=vocals)
     assert "--vocals" in launched[-1]
     assert str(vocals) in launched[-1]
+
+
+def test_versioned_media_cut_allows_private_caching(tmp_path: Path) -> None:
+    _, state, clip_id = _workspace_with_audio(tmp_path)
+    client = TestClient(create_app(state))
+
+    versioned = client.get(f"/media/audio/{clip_id}.wav?v=1-2.5")
+    assert versioned.status_code == 200
+    assert "max-age=" in versioned.headers.get("cache-control", "")
+
+    unversioned = client.get(f"/media/audio/{clip_id}.wav")
+    assert unversioned.status_code == 200
+    assert unversioned.headers.get("cache-control") == "no-cache"
+
+    fresh = client.get(f"/media/audio/{clip_id}.wav?v=1-2.5&fresh=1")
+    assert fresh.status_code == 200
+    assert fresh.headers.get("cache-control") == "no-cache"

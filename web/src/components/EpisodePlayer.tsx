@@ -73,6 +73,10 @@ export function EpisodePlayer({
   /* When the user clicks outside the clip's own cut on the waveform, temporarily switch to the whole-episode
      vocals copy so scrubbing/preview works anywhere in the waveform window. */
   const [forceWhole, setForceWhole] = useState<string | null>(null);
+  /* Replaying a short WAV cut at a non-1x speed in Chromium can leave WSOLA's overlap buffer in a
+     corrupted state (crackling or swallowing the opening syllables) when the same <audio> element
+     is rewound to 0. Bumping this key remounts a clean <audio> element from cache on replay. */
+  const [replayCount, setReplayCount] = useState(0);
   /* The vocals come from the line's own cut, which the server makes in a few hundredths of a second: it holds
      exactly the line (with any extra context), so nothing before or after it is heard, however late the speakers
      are, and it ends by itself. The picture still comes from the copy and follows it. With the padded picture,
@@ -81,7 +85,9 @@ export function EpisodePlayer({
   const ownCut = track === "vocals" && extra === 0 && !customRange && forceWhole !== place;
   const shift = ownCut ? heardFrom : 0;
   const cutVersion = `${clip.start}-${clip.end}`;
-  const soundKey = ownCut ? `${clip.id}-${context}-${cutVersion}` : `${clip.episode}-${track}`;
+  const soundKey = ownCut
+    ? `${clip.id}-${context}-${cutVersion}-${replayCount}`
+    : `${clip.episode}-${track}`;
   /* What the event handlers below read: the line now, and whether both players should start once there. */
   const now = useRef({
     place,
@@ -93,6 +99,7 @@ export function EpisodePlayer({
     muteOutside,
     ownCut,
     shift,
+    speed,
     onEnded,
     onReady,
     onPlaying,
@@ -146,7 +153,12 @@ export function EpisodePlayer({
       if (!moved.current.has(m)) {
         moved.current.add(m);
         const startAt = pendingSeek.current?.time ?? now.current.from;
-        m.currentTime = Math.max(0, startAt - (m === a ? now.current.shift : 0));
+        const target = Math.max(0, startAt - (m === a ? now.current.shift : 0));
+        if (Math.abs(m.currentTime - target) > 0.005 || m.ended) {
+          /* Reset playback rate to 1 before seeking audio so Chromium flushes WSOLA cleanly. */
+          if (m === a && m.playbackRate !== 1) m.playbackRate = 1;
+          m.currentTime = target;
+        }
       }
       if (m.seeking || m.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) there = false;
     }
@@ -154,6 +166,10 @@ export function EpisodePlayer({
     const wantPlay = pendingSeek.current ? pendingSeek.current.play : true;
     startWhenThere.current = false;
     pendingSeek.current = null;
+    if (a.playbackRate !== now.current.speed) {
+      a.defaultPlaybackRate = now.current.speed;
+      a.playbackRate = now.current.speed;
+    }
     a.muted = !heard(a.currentTime + now.current.shift);
     playLog(
       a.muted ? "start, muted," : "start",
@@ -173,10 +189,15 @@ export function EpisodePlayer({
     freeSeek.current = false;
     pendingSeek.current = null;
     recentSeek.current = null;
-    audio.current?.pause();
+    const a = audio.current;
+    a?.pause();
     picture()?.pause();
     startWhenThere.current = true;
     moved.current = new WeakSet();
+    if (now.current.ownCut && a && (a.currentTime > 0 || a.ended)) {
+      setReplayCount((n) => n + 1);
+      return;
+    }
     tryStart();
   };
 
@@ -191,6 +212,7 @@ export function EpisodePlayer({
       muteOutside,
       ownCut,
       shift,
+      speed,
       onEnded,
       onReady,
       onPlaying,
@@ -206,16 +228,19 @@ export function EpisodePlayer({
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- only when the line itself changes
   }, [clip.id, clip.start, clip.end, context, track, pad]);
 
-  /* If <audio> just remounted right after a seek (e.g. the first trim nudge switched ownCut to false),
-     carry that seek onto the newly mounted audio element so preview plays cleanly. */
+  /* If <audio> just remounted right after a seek (e.g. the first trim nudge switched ownCut to false)
+     or after a replay remount, carry that start onto the newly mounted audio element cleanly. */
   useEffect(() => {
     const recent = recentSeek.current;
-    if (!recent || recent.clipId !== clip.id || performance.now() - recent.at > 150) return;
-    recentSeek.current = null;
-    pendingSeek.current = { time: recent.time, play: recent.play };
-    startWhenThere.current = true;
-    moved.current = new WeakSet();
-    tryStart();
+    if (recent && recent.clipId === clip.id && performance.now() - recent.at <= 150) {
+      recentSeek.current = null;
+      pendingSeek.current = { time: recent.time, play: recent.play };
+      startWhenThere.current = true;
+      moved.current = new WeakSet();
+      tryStart();
+      return;
+    }
+    if (startWhenThere.current) tryStart();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- only on audio element swap
   }, [soundKey]);
 
@@ -267,9 +292,14 @@ export function EpisodePlayer({
         if (a && a.readyState >= HTMLMediaElement.HAVE_METADATA) {
           a.pause();
           const rel = Math.max(0, target - n.shift);
+          if (a.playbackRate !== 1) a.playbackRate = 1;
           a.currentTime = Number.isFinite(a.duration)
             ? Math.min(rel, Math.max(0, a.duration - 0.01))
             : rel;
+          if (a.playbackRate !== n.speed) {
+            a.defaultPlaybackRate = n.speed;
+            a.playbackRate = n.speed;
+          }
           if (play) {
             a.muted = !heard(target);
             a.play().catch(() => {});

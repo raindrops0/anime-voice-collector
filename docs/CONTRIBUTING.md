@@ -85,7 +85,15 @@ The README comes in English (`README.md`) and Simplified Chinese (`README.zh.md`
 
 ## Releases
 
-A release is the Windows download described in [Install](guide/install.md). To make one, set `version` in `pyproject.toml`, commit, and push a tag with the same version, such as `v0.2.0`. The [release workflow](../.github/workflows/release.yml) builds the zip with [make_zip.ps1](../scripts/release/make_zip.ps1), installs it once to check it, and puts it on a draft release; read the draft's notes, then publish it. A push to `dev` or a pull request that changes `scripts/release/`, the workflow, `pyproject.toml` or `uv.lock` runs the same build and check, and keeps the zip for 7 days under the run's artifacts. To try the zip first, run `pwsh scripts/release/make_zip.ps1`, which packages the last commit (`-Ref (git write-tree)` packages what is staged), unzip it to an empty folder and double-click `start.bat`. The uv inside the zip is the version set in the workflow, and the uv on `PATH` when run by hand.
+A release is the Windows download described in [Install](guide/install.md). Day-to-day work happens on `dev`; `main` receives one squashed commit per release. To make a release:
+
+1. Finish the changes on `dev` and run the Python, web (`check` and `build`) and doc checks.
+2. Set `version` in `pyproject.toml` and `__version__` in `src/avoc/__init__.py`, run `uv lock` to update `uv.lock`, and commit and push `dev`.
+3. Squash `dev` into `main` as a single release commit (`git checkout main`, `git merge --squash dev`, commit with a `Version X.Y.Z: ...` message), create a matching tag such as `v0.2.1` on `main`, and push `main` and the tag.
+4. Wait for the [release workflow](../.github/workflows/release.yml) to build the zip with [make_zip.ps1](../scripts/release/make_zip.ps1), install it once to check it, and attach it to a draft release.
+5. Update the draft release with bilingual (English and Simplified Chinese) release notes, review it, and publish it.
+
+A push to `dev` or a pull request that changes `scripts/release/`, the workflow, `pyproject.toml` or `uv.lock` runs the same build and check, and keeps the zip for 7 days under the run's artifacts. To try the zip first, run `pwsh scripts/release/make_zip.ps1`, which packages the last commit (`-Ref (git write-tree)` packages what is staged), unzip it to an empty folder and double-click `start.bat`. The uv inside the zip is the version set in the workflow, and the uv on `PATH` when run by hand.
 
 ## Text in the web app
 

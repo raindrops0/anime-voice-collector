@@ -19,6 +19,9 @@ ANALYSIS_SAMPLE_RATE = 16000
 VAD_THRESHOLD = 0.3
 VAD_MIN_SILENCE_MS = 300
 VAD_SPEECH_PAD_MS = 120
+VAD_END_BIAS = 0.08
+"""Silero VAD's causal hysteresis extends detected ends ~80 ms farther past the voice than it
+precedes onsets; trimming that tail keeps speech intervals centered for subtitle alignment."""
 
 
 @dataclass(frozen=True)
@@ -269,4 +272,7 @@ def detect_speech(wav: Path) -> list[tuple[float, float]]:
         speech_pad_ms=VAD_SPEECH_PAD_MS,
         return_seconds=True,
     )
-    return [(float(s["start"]), float(s["end"])) for s in timestamps]
+    return [
+        (float(s["start"]), max(float(s["start"]) + 0.05, float(s["end"]) - VAD_END_BIAS))
+        for s in timestamps
+    ]

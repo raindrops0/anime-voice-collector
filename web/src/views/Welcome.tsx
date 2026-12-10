@@ -48,7 +48,7 @@ export function Welcome({
         </h2>
         <p className="text-muted-foreground">
           {tr(
-            "这个工具把一个动画角色说的每一句台词收集成干净的单人音频，带上台词文字，可以直接拿去训练语音模型。",
+            "将动画角色的每句台词整理为干净的单人音频与对应文本，用于训练语音模型。",
             "This tool collects every line one anime character speaks as clean single-speaker audio with its text, ready for training a voice model.",
           )}
         </p>

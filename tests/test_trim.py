@@ -53,10 +53,18 @@ def test_outward_snap_rescues_clipped_speech_without_crossing_neighbors() -> Non
 
 def test_trailing_bleed_continuous_with_next_line_is_trimmed() -> None:
     # Main line 0.30..0.95, silence valley 0.95..1.10, next speaker starts at 1.10 and continues
-    # past the 1.25 subtitle boundary into 1.60.
+    # past the 1.25 subtitle boundary into 1.60. KEEP_AFTER must not re-enter the dropped bleed.
     audio = track((0.30, 0.95, 0.1), (1.10, 1.60, 0.1))
     _, end = voice_span(audio, RATE, 0.20, 1.25, next_start=1.30)
-    assert end == pytest.approx(0.95 + KEEP_AFTER)
+    assert end == pytest.approx(1.10)
+
+
+def test_short_trailing_bleed_with_narrow_valley_is_trimmed() -> None:
+    # Main line 0.30..1.17, narrow 30 ms valley 1.17..1.20, next speaker starts at 1.20 (50 ms
+    # inside the 1.25 boundary) and continues past it into 1.50.
+    audio = track((0.30, 1.17, 0.1), (1.20, 1.50, 0.1))
+    _, end = voice_span(audio, RATE, 0.20, 1.25, next_start=1.25)
+    assert end == pytest.approx(1.20)
 
 
 def test_leading_bleed_continuous_with_prev_line_is_trimmed() -> None:

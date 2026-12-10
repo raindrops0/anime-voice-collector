@@ -432,7 +432,7 @@ class WorkspaceService:
             unfinished.setdefault(
                 name,
                 say(
-                    "上次没加完，片段还没切好。接着做要从头切，这一步最慢",
+                    "上次导入未完成，片段尚未切分；继续处理将重新开始切分",
                     "not finished last time, and its clips were never cut. Carrying on starts "
                     "the cutting over, the slowest step",
                 ),

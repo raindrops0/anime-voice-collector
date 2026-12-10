@@ -251,16 +251,14 @@ def styles_note(path: Path, styles: list[str] | None = None, automatic: bool | N
     named = [counted(s) for s in found["styles"] if s["name"] in chosen]
     rest = [counted(s) for s in found["styles"] if s["name"] not in chosen]
     if not rest:
-        return say(
-            f"台词取自字幕样式 {'、'.join(named)}", f"Dialogue taken from {', '.join(named)}"
-        )
+        return say(f"已选字幕样式：{'、'.join(named)}", f"Dialogue taken from {', '.join(named)}")
     if not automatic:
         return say(
-            f"台词取自字幕样式 {'、'.join(named)}；没用：{'、'.join(rest)}",
+            f"已选字幕样式：{'、'.join(named)}；已忽略：{'、'.join(rest)}",
             f"Dialogue taken from {', '.join(named)}; left out: {', '.join(rest)}",
         )
     return say(
-        f"台词取自字幕样式 {'、'.join(named)}；没用：{'、'.join(rest)}。要改就用 --styles",
+        f"已选字幕样式：{'、'.join(named)}；已忽略：{'、'.join(rest)}（如需调整请指定 --styles）",
         f"Dialogue taken from {', '.join(named)}; left out: {', '.join(rest)}. "
         "To change this, use --styles",
     )

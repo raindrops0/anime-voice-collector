@@ -147,7 +147,7 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
       if (done.ok) onDone();
       else
         setFailed(
-          done.output || tr("没装上，原因不明。", "It did not install, for no clear reason."),
+          done.output || tr("安装失败，原因未知。", "It did not install, for no clear reason."),
         );
     } catch (error) {
       setFailed((error as Error).message);
@@ -158,7 +158,10 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3.5 py-3 text-[13px] text-foreground">
       <div className="font-semibold">
-        {tr("avoc 靠它读视频、切音频，必须装。", "avoc needs it to read videos and cut audio.")}
+        {tr(
+          "avoc 需要 FFmpeg 读取视频与切分音频，请先安装。",
+          "avoc needs it to read videos and cut audio.",
+        )}
       </div>
       {canInstall && (
         <div className="flex flex-col items-start gap-1.5">
@@ -166,11 +169,11 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
             {installing && <Spinner />}
             {installing
               ? tr("正在安装…（约 1–3 分钟）", "Installing… (about 1–3 minutes)")
-              : tr("一键帮我装好", "Install it for me in one click")}
+              : tr("一键安装", "Install it for me in one click")}
           </Button>
           <span className="text-muted-foreground">
             {tr(
-              "会用 Scoop 装 FFmpeg；没有 Scoop 就先装上它。都装在你的用户文件夹里，不用管理员权限，装好不用重启 avoc。",
+              "将通过 Scoop 安装 FFmpeg（若未安装 Scoop 会自动一并安装）。文件保存在用户目录中，无需管理员权限，安装后无需重启 avoc。",
               "It installs FFmpeg with Scoop, installing Scoop first if you have none. Both go in your user folder, need no administrator rights, and avoc needs no restart.",
             )}
           </span>
@@ -178,7 +181,7 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
             <>
               <span className="text-destructive">
                 {tr(
-                  "没装上，下面是安装时的输出。也可以照下面的步骤自己装：",
+                  "安装失败，输出信息如下。也可按以下步骤手动安装：",
                   "It did not install; here is what it printed. You can also install it yourself with the steps below:",
                 )}
               </span>
@@ -191,16 +194,13 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
       )}
       <div className={cn(canInstall && "mt-1 font-semibold")}>
         {canInstall
-          ? tr(
-              "想自己装的话，最简单的是用 Scoop：",
-              "To install it yourself, Scoop is the easiest:",
-            )
-          : tr("最简单的是用 Scoop：", "The easiest way is Scoop:")}
+          ? tr("手动安装（推荐通过 Scoop）：", "To install it yourself, Scoop is the easiest:")
+          : tr("推荐通过 Scoop 安装：", "The easiest way is Scoop:")}
       </div>
       <ol className="m-0 flex list-decimal flex-col gap-1 pl-5">
         <li>
           {tr(
-            "还没有 Scoop 的话，在 PowerShell 里运行这两行装上它（",
+            "若未安装 Scoop，在 PowerShell 中运行以下命令（",
             "If you have no Scoop yet, install it by running these two lines in PowerShell (",
           )}
           {link("https://scoop.sh", tr("Scoop 官网", "the Scoop site"))}
@@ -210,21 +210,21 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
           )}
         </li>
         <li>
-          {tr("再运行：", "Then run:")}
+          {tr("安装 FFmpeg：", "Then run:")}
           {shell("scoop install ffmpeg")}
         </li>
         <li>
           {tr(
-            "关掉终端、新开一个，再启动 avoc，然后点下面的「再检查一次」。",
+            "重新打开终端并启动 avoc，然后点击下方「重新检查」。",
             'Close the terminal, open a new one, start avoc again, then click "check again" below.',
           )}
         </li>
       </ol>
       <div className="text-muted-foreground">
-        {tr("不想用 Scoop 的话，也可以从 ", "Or, without Scoop, download the Windows build from ")}
+        {tr("也可从 ", "Or, without Scoop, download the Windows build from ")}
         {link("https://ffmpeg.org/download.html", tr("FFmpeg 官网", "the FFmpeg site"))}
         {tr(
-          " 下载 Windows 版，解压后把里面的 bin 文件夹加进 PATH 环境变量，再同样重启终端和 avoc。",
+          " 下载 Windows 版本，解压后将其 bin 目录添加到 PATH 环境变量，再重启终端与 avoc。",
           ", unzip it and add its bin folder to the PATH environment variable, then restart the terminal and avoc the same way.",
         )}
       </div>
@@ -295,14 +295,17 @@ function SubtitleStyles({
      few biggest are shown at first. */
   const [all, setAll] = useState(false);
   if (found.error) return <Note warn>{found.error}</Note>;
-  if (!found.styles) return <Note>{tr("正在读字幕…", "Reading the subtitles…")}</Note>;
+  if (!found.styles) return <Note>{tr("正在读取字幕…", "Reading the subtitles…")}</Note>;
   const format = (found.format ?? "").toUpperCase();
   const said = languageNames(found.languages ?? []);
   const read = tr(`${format}，${found.encoding}，${said}`, `${format}, ${found.encoding}, ${said}`);
   if (found.styles.length === 0)
     return (
       <Note warn>
-        {tr(`字幕里没有台词（${read}）`, `There are no dialogue lines in the subtitles (${read})`)}
+        {tr(
+          `字幕中未检测到台词（${read}）`,
+          `There are no dialogue lines in the subtitles (${read})`,
+        )}
       </Note>
     );
   /* Marks such as speaker names that the text cleaning does not know, found in the picked styles. */
@@ -312,7 +315,7 @@ function SubtitleStyles({
       <>
         <Note>
           {tr(
-            `读到 ${found.styles[0].lines} 句台词（${read}）`,
+            `已读取 ${found.styles[0].lines} 句台词（${read}）`,
             `Read ${lines(found.styles[0].lines)} of dialogue (${read})`,
           )}
         </Note>
@@ -338,7 +341,7 @@ function SubtitleStyles({
     <div className="mt-1.5 flex flex-col gap-1.5">
       <Note>
         {tr(
-          `字幕（${read}）里的台词分几种样式。勾上的切成片段；歌词、招牌字之类的不用勾。已经自动选好，一般不用改，看看例句对不对就行。`,
+          `已读取字幕（${read}），系统已自动勾选对话样式（排除歌词、屏幕字等），请核对下方例句。`,
           `The lines in these subtitles (${read}) come in several styles. Ticked styles are cut into clips; leave out song lyrics, signs and such. They are already picked automatically and rarely need changing; just check the sample lines.`,
         )}
       </Note>
@@ -367,13 +370,13 @@ function SubtitleStyles({
         <div>
           <Button type="button" variant="ghost" size="sm" onClick={() => setAll(true)}>
             {tr(
-              `还有 ${hidden.length} 种样式，共 ${hiddenLines} 句`,
+              `展开其余 ${hidden.length} 种样式（共 ${hiddenLines} 句）`,
               `${many(hidden.length, "more style")}, ${lines(hiddenLines)} in all`,
             )}
           </Button>
         </div>
       )}
-      {chosen.size === 0 && <Note warn>{tr("至少勾一种", "Tick at least one")}</Note>}
+      {chosen.size === 0 && <Note warn>{tr("请至少勾选一种样式", "Tick at least one")}</Note>}
       {marked}
     </div>
   );
@@ -413,7 +416,7 @@ function DisplayNote({ path, spoken }: { path: string; spoken: string }) {
   const found = useAnswer<Styles>("/api/subtitle-styles", path);
   if (!found) return null;
   if (found.error) return <Note warn>{found.error}</Note>;
-  if (!found.styles) return <Note>{tr("正在读字幕…", "Reading the subtitles…")}</Note>;
+  if (!found.styles) return <Note>{tr("正在读取字幕…", "Reading the subtitles…")}</Note>;
   const shown = translationStyles(found.picked ?? [], found.style_languages ?? {}, spoken);
   const count = found.styles.filter((s) => shown.includes(s.name)).reduce((n, s) => n + s.lines, 0);
   const format = (found.format ?? "").toUpperCase();
@@ -421,11 +424,14 @@ function DisplayNote({ path, spoken }: { path: string; spoken: string }) {
   const read = tr(`${format}，${found.encoding}，${said}`, `${format}, ${found.encoding}, ${said}`);
   return count ? (
     <Note>
-      {tr(`读到 ${count} 句台词（${read}）`, `Read ${lines(count)} of dialogue (${read})`)}
+      {tr(`已读取 ${count} 句台词（${read}）`, `Read ${lines(count)} of dialogue (${read})`)}
     </Note>
   ) : (
     <Note warn>
-      {tr(`字幕里没有台词（${read}）`, `There are no dialogue lines in the subtitles (${read})`)}
+      {tr(
+        `字幕中未检测到台词（${read}）`,
+        `There are no dialogue lines in the subtitles (${read})`,
+      )}
     </Note>
   );
 }
@@ -433,11 +439,11 @@ function DisplayNote({ path, spoken }: { path: string; spoken: string }) {
 /* Which audio track the voices are taken from, and the language it speaks. */
 function TrackNote({ tracks, spoken }: { tracks: AudioTracks; spoken: string }) {
   if (!tracks.tracks.length)
-    return <Note warn>{tr("视频里没有音轨", "The video has no audio track")}</Note>;
+    return <Note warn>{tr("视频中未检测到音轨", "The video has no audio track")}</Note>;
   const tagged = tracks.tracks.find((t) => t.language === spoken);
   const used = tagged ?? tracks.tracks.find((t) => t.default) ?? tracks.tracks[0];
   const what = [
-    used.language ? languageName(used.language) : used.tag || tr("没标语言", "no language tag"),
+    used.language ? languageName(used.language) : used.tag || tr("未标注语言", "no language tag"),
     used.title,
   ]
     .filter(Boolean)
@@ -445,13 +451,13 @@ function TrackNote({ tracks, spoken }: { tracks: AudioTracks; spoken: string }) 
   return (
     <Note warn={!(tagged || tracks.tracks.length === 1)}>
       {tr(
-        `视频里有 ${tracks.tracks.length} 条音轨，用第 ${used.number + 1} 条（${what}）`,
+        `共 ${tracks.tracks.length} 条音轨，使用第 ${used.number + 1} 条（${what}）`,
         `${many(tracks.tracks.length, "audio track")}; the voices are taken from track ${used.number + 1} (${what})`,
       )}
       {!tagged &&
         tracks.tracks.length > 1 &&
         tr(
-          `。没有标成${languageName(spoken)}的音轨，确认一下`,
+          `。未找到标注为${languageName(spoken)}的音轨，请确认`,
           `. No track is tagged ${languageName(spoken)}; check it`,
         )}
     </Note>
@@ -523,7 +529,7 @@ function NarrowBox({
     <div className="mt-1.5 flex items-center gap-2 text-[13px]">
       <span className="text-muted-foreground">
         {tr(
-          `有的集不止一个${what}，只用文件名里有`,
+          `部分剧集匹配到多个${what}，仅保留文件名包含`,
           `Some episodes have more than one ${what}; use only names with`,
         )}
       </span>
@@ -531,9 +537,9 @@ function NarrowBox({
         className="h-7 max-w-[140px]"
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        placeholder={tr("比如 x265", "such as x265")}
+        placeholder={tr("例如 x265", "such as x265")}
       />
-      <span className="text-muted-foreground">{tr("的", "")}</span>
+      <span className="text-muted-foreground">{tr("的文件", "")}</span>
     </div>
   );
 }
@@ -541,17 +547,20 @@ function NarrowBox({
 /* Where each episode of a queue stands. */
 function QueueList({ queue }: { queue: NonNullable<Adding["queue"]> }) {
   const marks = {
-    waiting: ["·", "text-muted-foreground", tr("等着", "waiting")],
-    running: ["▸", "text-primary", tr("正在加", "adding")],
-    done: ["✓", "text-success", tr("加好了", "added")],
-    failed: ["✗", "text-destructive", tr("没加成", "failed")],
-    stopped: ["■", "text-muted-foreground", tr("停下了", "stopped")],
+    waiting: ["·", "text-muted-foreground", tr("等待中", "waiting")],
+    running: ["▸", "text-primary", tr("导入中", "adding")],
+    done: ["✓", "text-success", tr("已完成", "added")],
+    failed: ["✗", "text-destructive", tr("失败", "failed")],
+    stopped: ["■", "text-muted-foreground", tr("已停止", "stopped")],
   } as const;
   const done = queue.filter((q) => q.state === "done").length;
   return (
     <div className="flex flex-col gap-0.5 text-[13px]">
       <span className="text-xs text-muted-foreground">
-        {tr(`共 ${queue.length} 集，加好 ${done} 集`, `${done} of ${queue.length} episodes added`)}
+        {tr(
+          `共 ${queue.length} 集，已完成 ${done} 集`,
+          `${done} of ${queue.length} episodes added`,
+        )}
       </span>
       <div className="flex flex-wrap gap-x-3.5 gap-y-0.5">
         {queue.map((q) => {
@@ -582,7 +591,7 @@ export interface AddEpisodeProps {
 
 const purposeNames = () => ({
   tts: tr("朗读文字（GPT-SoVITS 等）", "Read text aloud (GPT-SoVITS and such)"),
-  audio: tr("只要声音（RVC 等）", "Sound only (RVC and such)"),
+  audio: tr("仅音频（RVC 等）", "Sound only (RVC and such)"),
 });
 
 /* The form for one episode, and the progress of the `avoc add` the server runs for it. `adding` is the server's job
@@ -774,7 +783,7 @@ export function AddEpisode({
     const seconds = offset.trim() === "" ? null : Number(offset);
     if (seconds !== null && !Number.isFinite(seconds)) {
       toast(
-        tr("字幕偏移要填一个数，比如 -0.95", "The subtitle offset must be a number, such as -0.95"),
+        tr("字幕偏移须为数字，例如 -0.95", "The subtitle offset must be a number, such as -0.95"),
         true,
       );
       return;
@@ -889,10 +898,14 @@ export function AddEpisode({
     if (!adding || !running) return "";
     if (adding.cut) return tr("当前阶段：计算声纹与质量特征", "Stage: computing voiceprints");
     const recent = adding.lines.slice(-6).join("\n").toLowerCase();
-    if (recent.includes("separat") || recent.includes("分离"))
-      return tr("当前阶段：分离人声（最耗时）", "Stage: separating vocals (slowest step)");
+    const skippedSep =
+      recent.includes("跳过人声分离") || recent.includes("skipping voice separation");
     if (recent.includes("align") || recent.includes("offset") || recent.includes("对齐"))
       return tr("当前阶段：对齐字幕时间轴", "Stage: aligning subtitles");
+    if (!skippedSep && (recent.includes("separat") || recent.includes("分离")))
+      return tr("当前阶段：分离人声", "Stage: separating vocals");
+    if (skippedSep)
+      return tr("当前阶段：提取音轨并切分片段", "Stage: extracting audio and cutting clips");
     if (recent.includes("extract") || recent.includes("ffmpeg") || recent.includes("提取"))
       return tr("当前阶段：提取音频轨道", "Stage: extracting audio");
     return tr("当前阶段：准备处理剧集", "Stage: preparing episode");
@@ -904,25 +917,25 @@ export function AddEpisode({
   const skipSep = separation !== "separate";
   const countToAdd = several ? ticked.length : 1;
   const estimateNote =
-    countToAdd > 0
+    countToAdd > 0 && (several || !running)
       ? skipSep
         ? several
           ? tr(
-              `预计耗时：已跳过内置人声分离，共 ${countToAdd} 集，总计约 ${countToAdd}–${countToAdd * 3} 分钟。`,
+              `预计耗时：已跳过人声分离，共 ${countToAdd} 集，约 ${countToAdd}–${countToAdd * 3} 分钟。`,
               `Estimated time: built-in separation skipped; ~${countToAdd}–${countToAdd * 3} min for ${many(countToAdd, "episode")}.`,
             )
           : tr(
-              "预计耗时：已跳过内置人声分离，单集约 1–3 分钟。",
+              "预计耗时：已跳过人声分离，约 1–3 分钟。",
               "Estimated time: built-in separation skipped; ~1–3 min for one episode.",
             )
         : several
           ? tr(
-              `预计耗时：使用独立显卡每集约 10–15 分钟，共 ${countToAdd} 集预计 ${countToAdd * 10}–${countToAdd * 15} 分钟（仅 CPU 会更慢）。首次使用建议先导入 1 集确认效果。`,
+              `预计耗时：独立显卡每集约 10–15 分钟，共 ${countToAdd} 集约 ${countToAdd * 10}–${countToAdd * 15} 分钟（仅 CPU 会更慢）；首次使用建议先导入 1 集确认效果。`,
               `Estimated time: ~10–15 min per episode on GPU (~${countToAdd * 10}–${countToAdd * 15} min for ${many(countToAdd, "episode")}; slower on CPU). First-time users are advised to start with 1 episode.`,
             )
           : tr(
-              "预计耗时：使用独立显卡约 10–15 分钟（仅 CPU 会更慢）；若视频已完成外部人声分离，可在上方选择「已是纯人声（跳过）」大幅提速。",
-              "Estimated time: ~10–15 min on GPU (slower on CPU). If vocals were already separated externally, choose “Already vocals (skip)” above to speed this up.",
+              "预计耗时：独立显卡约 10–15 分钟（仅 CPU 会更慢）。",
+              "Estimated time: ~10–15 min on GPU (slower on CPU).",
             )
       : null;
   return (
@@ -978,27 +991,23 @@ export function AddEpisode({
           )}
           {running && (
             <Note>
-              {tr(
-                "有显卡时一集要 10 到 15 分钟，只用 CPU 会慢很多。",
-                "With a GPU one episode takes 10 to 15 minutes; on the CPU it takes much longer.",
-              )}{" "}
               {state.episodes.length > 0
                 ? tr(
-                    "可以关掉这个窗口接着标别的集，做完会提示。",
+                    "可关闭此窗口继续标注其他剧集，完成后会收到提示。",
                     "You can close this and keep labeling other episodes; you will be told when it is done.",
                   )
                 : tr(
-                    "做完后从这里打开这一集。",
+                    "完成后可直接在此打开该剧集。",
                     "When it is done, open the episode from here.",
                   )}{" "}
               {adding.cut
                 ? tr(
-                    "片段切分已完成，此时停止可在下次从断点继续。",
+                    "片段切分已完成，此时停止可从断点继续。",
                     "The clips are cut; if it stops now, the next run goes on from here.",
                   )
                 : tr(
-                    "切片段是最慢的一步，在这一步停下的话，下次要从头切。",
-                    "Cutting the clips is the slowest step; if it stops during this step, the next run cuts them again from the start.",
+                    "人声分离与片段切分期间停止，下次需重新开始。",
+                    "If stopped during vocal separation or clip cutting, the next run starts over.",
                   )}
             </Note>
           )}
@@ -1006,7 +1015,7 @@ export function AddEpisode({
         </div>
       )}
       {unfinished.length > 0 && (
-        <Section title={tr("没做完的集", "Unfinished episodes")}>
+        <Section title={tr("未完成的剧集", "Unfinished episodes")}>
           {unfinished.length > 1 && (
             <div>
               <Button
@@ -1034,7 +1043,7 @@ export function AddEpisode({
               {state.not_cut?.includes(name) && (
                 <Tip
                   text={tr(
-                    "删掉这一集的记录和做了一半的文件",
+                    "删除该剧集的记录与未完成的文件",
                     "Delete its record and half-built files",
                   )}
                 >
@@ -1044,7 +1053,7 @@ export function AddEpisode({
                     disabled={busy || running}
                     onClick={() => forget(name)}
                   >
-                    {tr("不要了", "Give up")}
+                    {tr("移除", "Give up")}
                   </Button>
                 </Tip>
               )}
@@ -1061,7 +1070,7 @@ export function AddEpisode({
               <div className="text-sm font-medium">{purposeNames()[state.purpose]}</div>
               <Note>
                 {tr(
-                  "开始时选定的，这个工作区的每一集都按它收集。中途换用途还不支持。",
+                  "创建工作区时已选定，当前工作区的所有剧集均按此用途收集，暂不支持中途更改。",
                   "Chosen at the start; every episode in this workspace is collected this way. Switching midway is not supported yet.",
                 )}
               </Note>
@@ -1080,14 +1089,14 @@ export function AddEpisode({
                 <li>
                   <b className="font-semibold text-foreground">{purposeNames().audio}</b>
                   {tr(
-                    "：只收集角色的声音，用来训练变声模型，也就是把别人说的话换成这个角色的音色。字幕用什么语言都行。",
+                    "：仅收集角色音频，用于训练变声模型（将他人声音转换为该角色音色）。主字幕语言不限。",
                     ": collects only the character's voice, to train a voice-changing model, which turns someone else's speech into this character's voice. Subtitles in any language will do.",
                   )}
                 </li>
                 <li>
                   <b className="font-semibold text-foreground">{purposeNames().tts}</b>
                   {tr(
-                    "：连同每句台词的原话一起收集，用来训练朗读模型，让这个角色念出你给的任何文字。主字幕必须是视频原来的语言：日语动画就要日语字幕。",
+                    "：同时收集角色音频与对应台词文本，用于训练语音合成模型。主字幕须为视频原声语言（如日语动画需使用日语字幕）。",
                     ": collects each line together with the words actually said, to train a text-to-speech model that has this character read any text you give it. The main subtitles must be in the video's original language: Japanese subtitles for a Japanese anime.",
                   )}
                 </li>
@@ -1096,12 +1105,12 @@ export function AddEpisode({
               <Note warn={!text}>
                 <b className="mb-1 block text-base">
                   {tr(
-                    "请确认用途：不确定时建议选择「朗读文字」。",
+                    "请先确认用途（不确定时建议选择「朗读文字」）",
                     'Decide first: if unsure, choose "Read text aloud".',
                   )}
                 </b>
                 {tr(
-                  "选了「朗读文字」，导出时还能退回只导出声音，给 RVC 用；选了「只要声音」，导出时不能升级成朗读文字，因为没有收集原话。开始加第一集后就不能再改。",
+                  "选择「朗读文字」后，导出时仍可仅导出音频；选择「仅音频」则不会收集原声台词，后续无法转为朗读文字。导入第一集后将无法更改。",
                   'With "Read text aloud", Export can still fall back to sound only, for RVC. With "Sound only", Export cannot move up to reading text aloud, because the words were never collected. Once the first episode starts, this cannot be changed.',
                 )}
               </Note>
@@ -1131,7 +1140,7 @@ export function AddEpisode({
               kind="video"
               value={video}
               onChange={setVideo}
-              placeholder={tr("视频文件的路径", "Path to the video file")}
+              placeholder={tr("视频文件路径", "Path to the video file")}
               toast={toast}
             />
             {trackNote}
@@ -1144,7 +1153,7 @@ export function AddEpisode({
                 kind="folder"
                 value={folders.videos}
                 onChange={(v) => setFolders({ ...folders, videos: v })}
-                placeholder={tr("视频所在的文件夹", "Folder with the videos")}
+                placeholder={tr("视频所在文件夹", "Folder with the videos")}
                 toast={toast}
               />
               {foundPairs && repeats(foundPairs, "videos") && (
@@ -1158,7 +1167,7 @@ export function AddEpisode({
                 kind="folder"
                 value={folders.subtitles}
                 onChange={(v) => setFolders({ ...folders, subtitles: v })}
-                placeholder={tr("主字幕所在的文件夹", "Folder with the main subtitles")}
+                placeholder={tr("主字幕所在文件夹", "Folder with the main subtitles")}
                 toast={toast}
               />
               {foundPairs && repeats(foundPairs, "subtitles") && (
@@ -1173,7 +1182,7 @@ export function AddEpisode({
                 value={folders.display_subtitles}
                 onChange={(v) => setFolders({ ...folders, display_subtitles: v })}
                 placeholder={tr(
-                  "辅助字幕所在的文件夹（可以不填）",
+                  "辅助字幕所在文件夹（可选）",
                   "Folder with the secondary subtitles (optional)",
                 )}
                 toast={toast}
@@ -1187,21 +1196,21 @@ export function AddEpisode({
               )}
               <Note>
                 {tr(
-                  "按文件名里的集数配对，比如 S02E03、[03]、- 03。视频和字幕可以在同一个文件夹。辅助字幕见下面的说明。",
-                  "Files are paired by the episode number in their names, such as S02E03, [03] or - 03. The videos and subtitles may share a folder. Secondary subtitles are explained below.",
+                  "按文件名中的集数自动配对（如 S02E03、[03]、- 03），视频与字幕可位于同一文件夹。",
+                  "Files are paired by the episode number in their names, such as S02E03, [03] or - 03. The videos and subtitles may share a folder.",
                 )}
               </Note>
             </Section>
-            <Section title={tr("要加的集", "Episodes to add")}>
+            <Section title={tr("待导入剧集", "Episodes to add")}>
               <div className="flex items-center gap-2 text-[13px]">
-                <span className="text-muted-foreground">{tr("集名：", "Names:")}</span>
+                <span className="text-muted-foreground">{tr("集名前缀：", "Names:")}</span>
                 <Input
                   className="h-7 max-w-[160px]"
                   value={prefix}
                   onChange={(e) => setPrefix(e.target.value)}
                 />
                 <span className="text-muted-foreground">
-                  {tr("后面接集数，比如 ", "then the number, such as ")}
+                  {tr("后接集数，例如 ", "then the number, such as ")}
                   {`${prefix.trim()}01`}
                 </span>
               </div>
@@ -1209,7 +1218,7 @@ export function AddEpisode({
               {foundPairs && rows.length === 0 && (
                 <Note warn>
                   {tr(
-                    "文件夹里没找到带集数的视频或字幕",
+                    "未在文件夹中找到含集数的视频或字幕文件",
                     "No videos or subtitles with an episode number were found",
                   )}
                 </Note>
@@ -1218,7 +1227,7 @@ export function AddEpisode({
               {foundPairs && foundPairs.no_number.length > 0 && (
                 <Note>
                   {tr(
-                    `${foundPairs.no_number.length} 个文件名里没有集数，没用上：`,
+                    `已忽略 ${foundPairs.no_number.length} 个未包含集数的文件：`,
                     `${many(foundPairs.no_number.length, "file")} with no episode number left out: `,
                   )}
                   {foundPairs.no_number.slice(0, 3).map(fileName).join(" ／ ")}
@@ -1229,7 +1238,7 @@ export function AddEpisode({
             </Section>
           </>
         )}
-        <Section title={tr("角色说哪种语言", "Language the characters speak")}>
+        <Section title={tr("说话语言", "Language the characters speak")}>
           {/* Each language once. The one the audio track gives (Japanese when it has no tag) is marked, and
               picking it again goes back to letting the track decide. */}
           <NativeSelect
@@ -1242,14 +1251,14 @@ export function AddEpisode({
                 {languageName(code)}
                 {code === automatic &&
                   (tracks?.language
-                    ? tr("（音轨上标的）", " (as the audio track says)")
-                    : tr("（音轨没标语言时默认）", " (when the audio track doesn't say)"))}
+                    ? tr("（来自音轨标注）", " (as the audio track says)")
+                    : tr("（音轨未标注时默认）", " (when the audio track doesn't say)"))}
               </NativeSelectOption>
             ))}
           </NativeSelect>
           <Note>
             {tr(
-              "一般不用改。视频里有原声和配音两条音轨时，选你要收集的那种语言。",
+              "通常无需修改；若视频包含原声与配音多条音轨，请选择需要收集的语言。",
               "Usually leave it as is. If the video has both the original voices and a dub, pick the language of the voices you want.",
             )}
           </Note>
@@ -1277,7 +1286,7 @@ export function AddEpisode({
               value={vocals}
               onChange={setVocals}
               placeholder={tr(
-                "人声音频文件的路径（WAV / FLAC 等）",
+                "人声音频文件路径（WAV / FLAC 等）",
                 "Path to the vocal audio file (WAV / FLAC)",
               )}
               toast={toast}
@@ -1286,16 +1295,16 @@ export function AddEpisode({
           <Note>
             {separation === "skip"
               ? tr(
-                  "直接把视频里的音轨当纯人声使用，不再跑分离模型。适合已经在剪映或其他工具里分离过人声的视频，省时间也避免二次损伤音质。",
+                  "直接使用视频音轨作为人声，跳过内置分离。适用于已通过外部工具分离人声的视频，可节省时间并避免二次处理损伤音质。",
                   "Uses the video's audio track directly as vocals without running separation. Use this when the video's audio was already separated in another tool, to save time and avoid separating twice.",
                 )
               : separation === "file" && !several
                 ? tr(
-                    "跳过内置分离，直接用这份人声文件切片段和导出。采样率和时长需要与视频音轨一致。",
+                    "跳过内置分离，直接使用该人声文件切分片段并导出。其采样率与时长需与视频音轨一致。",
                     "Skips built-in separation and cuts clips from this vocal file instead. Its sample rate and duration must match the video's audio track.",
                   )
                 : tr(
-                    "用内置模型从视频音轨里分离人声。如果视频本身已经是分离好的人声，选「已是纯人声（跳过）」。",
+                    "使用内置模型从视频音轨分离人声；若视频音轨已是纯人声，可选择「已是纯人声（跳过）」以加快处理。",
                     'Separates vocals from the video\'s audio with the built-in model. If the video already has separated vocals, choose "Already vocals (skip)".',
                   )}
           </Note>
@@ -1305,7 +1314,7 @@ export function AddEpisode({
             first && (
               <Note>
                 {tr(
-                  `下面读的是 ${first.name} 的字幕。样式没改的话，每集自己挑；改了的话，每集都用勾上的样式。`,
+                  `以下预览取自 ${first.name}。保持默认勾选时，每集将各自自动选择样式；若手动调整，则所有剧集统一使用所选样式。`,
                   `Below is what was read from ${first.name}. Left as they are, each episode picks its own styles; once changed, every episode uses the ticked ones.`,
                 )}
               </Note>
@@ -1317,12 +1326,12 @@ export function AddEpisode({
                 kind="subtitles"
                 value={subtitles}
                 onChange={setSubtitles}
-                placeholder={tr("主字幕文件的路径", "Path to the main subtitles")}
+                placeholder={tr("主字幕文件路径", "Path to the main subtitles")}
                 toast={toast}
               />
               <Button type="button" variant="outline" onClick={() => setFinderRole("main")}>
                 <SearchIcon className="mr-1 size-4" />
-                {tr("自动找", "Auto-find")}
+                {tr("自动查找", "Auto-find")}
               </Button>
             </div>
           )}
@@ -1330,11 +1339,11 @@ export function AddEpisode({
             <Note>
               {text
                 ? tr(
-                    "台词按主字幕切：每句字幕按它的时间切成一段。最好用角色说的语言（一般是日语）的字幕，导出时文字才对得上。",
+                    "按主字幕时间轴切分片段。请使用与说话语言一致的字幕（如日语），以确保导出台词文本准确。",
                     "Lines are cut by the main subtitles: each entry becomes one clip, at its times. Best in the language the characters speak (usually Japanese), so the text matches on export.",
                   )
                 : tr(
-                    "台词按主字幕切：每句字幕按它的时间切成一段。",
+                    "按主字幕时间轴切分片段。",
                     "Lines are cut by the main subtitles: each entry becomes one clip, at its times.",
                   )}
             </Note>
@@ -1351,11 +1360,11 @@ export function AddEpisode({
             <Note>
               {text
                 ? tr(
-                    "主字幕和角色说的是同一种语言，所以每段的文字就是它自己那句台词。一条字幕里有两个人说话（用「－」或名字标出）的，会按人分开切。",
+                    "主字幕与说话语言一致，将直接作为导出台词；含双人对话标记（如「－」或说话人名称）的条目会自动拆分。",
                     "The main subtitles are in the language spoken, so each clip's text is its own line. An entry where two people speak (marked with a dash or a name) is cut into one clip per person.",
                   )
                 : tr(
-                    "主字幕和角色说的是同一种语言。一条字幕里有两个人说话（用「－」或名字标出）的，会按人分开切。",
+                    "主字幕与说话语言一致；含双人对话标记（如「－」或说话人名称）的条目会自动拆分。",
                     "The main subtitles are in the language spoken: an entry where two people speak (marked with a dash or a name) is cut into one clip per person.",
                   )}
             </Note>
@@ -1363,7 +1372,7 @@ export function AddEpisode({
           {wrongLanguage && found?.languages && (
             <Note warn>
               {tr(
-                `朗读文字要用角色说的语言做主字幕：这份是${languageNames(found.languages)}，这一集说的是${languageName(heard)}。换一份${languageName(heard)}字幕填在这里；这份可以填到下面的「辅助字幕」，标注时给你看。${state.purpose ? "" : "只要声音的话，在最上面选「只要声音」。"}`,
+                `「朗读文字」用途要求主字幕与说话语言一致：当前字幕为${languageNames(found.languages)}，本集说话语言为${languageName(heard)}。请更换为${languageName(heard)}字幕，可将当前文件填入下方「辅助字幕」供标注参考。${state.purpose ? "" : "若仅需音频，请在上方选择「仅音频」。"}`,
                 `Reading text aloud needs main subtitles in the language spoken: these are in ${languageNames(found.languages)}, and this episode speaks ${languageName(heard)}. Put ${languageName(heard)} subtitles here; these can go under "Secondary subtitles" below, to be shown while labeling.${state.purpose ? "" : ' If you only want the sound, choose "Sound only" at the top.'}`,
               )}
             </Note>
@@ -1372,13 +1381,13 @@ export function AddEpisode({
           {!text && !!found?.languages?.length && !found.languages.includes(heard) && (
             <Note warn>
               {tr(
-                `这份主字幕是${languageNames(found.languages)}，这一集说的是${languageName(heard)}：用它切，这一集永远导不出台词文字。有${languageName(heard)}字幕的话，用它当主字幕，这份填到下面的「辅助字幕」。`,
+                `当前主字幕为${languageNames(found.languages)}，与本集说话语言（${languageName(heard)}）不一致，使用该字幕切分将无法导出台词文本。如有${languageName(heard)}字幕，建议作为主字幕使用，并将当前文件填入下方「辅助字幕」。`,
                 `These main subtitles are in ${languageNames(found.languages)}, and this episode speaks ${languageName(heard)}: cut from them, this episode can never give the text. If you have ${languageName(heard)} subtitles, use them as the main subtitles and put these under "Secondary subtitles" below.`,
               )}
             </Note>
           )}
         </Section>
-        <Section title={tr("辅助字幕", "Secondary subtitles")} aside={tr("可以不填", "optional")}>
+        <Section title={tr("辅助字幕", "Secondary subtitles")} aside={tr("可选", "optional")}>
           {!several && (
             <div className="flex flex-wrap items-center gap-1.5">
               <PathInput
@@ -1386,25 +1395,25 @@ export function AddEpisode({
                 kind="subtitles"
                 value={displaySubtitles}
                 onChange={setDisplaySubtitles}
-                placeholder={tr("辅助字幕文件的路径", "Path to the secondary subtitles")}
+                placeholder={tr("辅助字幕文件路径", "Path to the secondary subtitles")}
                 toast={toast}
               />
               <Button type="button" variant="outline" onClick={() => setFinderRole("display")}>
                 <SearchIcon className="mr-1 size-4" />
-                {tr("自动找", "Auto-find")}
+                {tr("自动查找", "Auto-find")}
               </Button>
             </div>
           )}
           <Note>
             {tr(
-              "辅助字幕是另一份便于阅读的字幕（通常为译文）。标注时会以浅色小字显示在台词下方辅助理解，不影响切分与模型识别，也不会被导出。",
+              "通常为译文字幕，标注时显示在台词下方辅助理解，不影响切分与识别，也不会导出。",
               "Secondary subtitles are another subtitle file you can read, usually a translation. While labeling they are shown in small gray type under each line, so you know what is being said. They are only for you: they change nothing in how lines are cut or who the machine thinks is speaking, and they are not exported.",
             )}
           </Note>
           {several ? (
             <Note>
               {tr(
-                "加多集时，在上面填它们所在的文件夹。",
+                "批量导入时请在上方填写辅助字幕所在文件夹。",
                 "When adding several episodes, give their folder above.",
               )}
             </Note>
@@ -1414,33 +1423,33 @@ export function AddEpisode({
         </Section>
         <Section
           title={tr("字幕偏移（秒）", "Subtitle offset (seconds)")}
-          aside={tr("留空则自动检测偏移", "leave empty to measure automatically")}
+          aside={tr("可选", "optional")}
         >
           <Input
-            className="max-w-[120px]"
+            className="max-w-[140px]"
             value={offset}
             onChange={(e) => setOffset(e.target.value)}
-            placeholder={tr("自动检测", "Auto-measure")}
+            placeholder={tr("留空自动检测", "Auto-measure")}
           />
           <Note>
             {several
               ? tr(
-                  "字幕时间需要加减多少秒才能与声音对齐。留空则按每集分别自动检测（同一片源与字幕组的不同集也可能相差半秒以上）；手动填写则所有剧集统一使用该值。",
+                  "字幕与音频的时间差（秒）。留空则逐集自动检测；手动填写则应用于本次所有剧集。",
                   "How many seconds to add to the subtitle times so they line up with the sound. Left empty, each episode is measured on its own: episodes from the same source and subtitle group can differ by half a second or more. Filled in, every episode uses this value.",
                 )
               : last
                 ? tr(
-                    "字幕时间要加几秒才和声音对上。同一片源、同一字幕组的每一集都一样，所以默认填上一集的值。换了片源或字幕组的话，清空让它重新测。",
+                    "字幕与音频的时间差（秒），已默认沿用上一集的数值。若更换了片源或字幕组，请清空以重新检测。",
                     "How many seconds to add to the subtitle times so they line up with the sound. It is the same for every episode from the same source and subtitle group, so the last episode's value is filled in. For another source or subtitle group, empty it to measure again.",
                   )
                 : tr(
-                    "字幕时间要加几秒才和声音对上。测出来的值，之后同一片源、同一字幕组的集会默认填上。",
+                    "字幕与音频的时间差（秒）。留空将自动检测，并供后续同片源剧集沿用。",
                     "How many seconds to add to the subtitle times so they line up with the sound. Later episodes from the same source and subtitle group get the measured value filled in.",
                   )}
           </Note>
         </Section>
         {!several && (
-          <Section title={tr("集名", "Episode name")} aside={tr("可以不填", "optional")}>
+          <Section title={tr("集名", "Episode name")} aside={tr("可选", "optional")}>
             <Input
               className="max-w-[240px]"
               value={name}
@@ -1450,16 +1459,16 @@ export function AddEpisode({
             {badName ? (
               <Note warn>
                 {tr(
-                  "只能用英文字母、数字、下划线和连字符，开头要是字母或数字。",
+                  "仅支持英文字母、数字、下划线和连字符，且须以字母或数字开头。",
                   "Use only English letters, digits, underscores and hyphens, starting with a letter or digit.",
                 )}
               </Note>
             ) : takenName ? (
-              <Note warn>{tr("已经有一集叫这个名字", "An episode already has this name")}</Note>
+              <Note warn>{tr("该集名已存在。", "An episode already has this name")}</Note>
             ) : (
               <Note>
                 {tr(
-                  "列表里和导出文件名里用这个名字。一个工作区放几部动画或几季时，起成 usagi-s1-ep01 这样好分。",
+                  "用于剧集列表与导出文件名。同一工作区包含多部动画或多季时，建议命名为如 usagi-s1-ep01 以便区分。",
                   "Shown in the list and used in exported file names. When one workspace holds several anime or seasons, a name like usagi-s1-ep01 keeps them apart.",
                 )}
               </Note>
@@ -1469,7 +1478,7 @@ export function AddEpisode({
         <Note>
           {withKeys(
             tr(
-              "按「浏览…」选文件，或者把整段路径粘贴进框里。Windows 上按住 [Shift] 右键文件，选「复制文件地址」。",
+              "点击「浏览…」选择文件，或直接粘贴完整路径（Windows 可按住 [Shift] 右键文件并选择「复制文件地址」）。",
               'Press "Browse…" to pick each file, or paste its full path into the box. On Windows, hold [Shift], right-click the file, and choose "Copy as path".',
             ),
           )}
@@ -1495,15 +1504,15 @@ export function AddEpisode({
             {several
               ? running
                 ? tr(
-                    `排到后面，再加 ${ticked.length} 集`,
+                    `加入队列（${ticked.length} 集）`,
                     `Queue ${many(ticked.length, "more episode")}`,
                   )
-                : tr(`开始，加 ${ticked.length} 集`, `Start, ${many(ticked.length, "episode")}`)
-              : tr("开始", "Start")}
+                : tr(`开始导入（${ticked.length} 集）`, `Start, ${many(ticked.length, "episode")}`)
+              : tr("开始导入", "Start")}
           </Button>
         </div>
         <Note>
-          {tr("也可以在命令行里加：", "You can also add one in a terminal:")}
+          {tr("也可通过命令行导入：", "You can also add one in a terminal:")}
           <AddCommand workspace={state.workspace} />
         </Note>
       </form>
