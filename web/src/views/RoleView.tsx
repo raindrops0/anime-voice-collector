@@ -397,7 +397,7 @@ export function RoleView({
                 margin takes back the space above it), so it never moves a little before it stays. */}
             <div
               ref={head}
-              className="pb-2@max-xl:top-[calc(var(--pick)-0.5rem)] sticky -top-2 z-[3] -mt-2 border-b bg-background pt-[18px] @max-xl:-mt-[18px]"
+              className="sticky -top-2 z-[3] -mt-2 border-b bg-background pt-[18px] pb-2 @max-xl:top-[calc(var(--pick)-0.5rem)] @max-xl:-mt-[18px]"
             >
               {/* Beside the avatar: the name and length on one row, and under them the buttons that manage the
                   character, so they read as being about it. Playing is about the list, so it is in the bar above it. */}

@@ -19,6 +19,7 @@ export function useExportJob(
   const [pending, setPending] = useState<string | null>(() => localStorage.getItem(requestKey));
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(!!id || !!pending);
+  const cancelledByUser = useRef(false);
   const callbacks = useRef({ done, error });
   callbacks.current = { done, error };
   useEffect(() => {
@@ -50,6 +51,7 @@ export function useExportJob(
     waitForJob<ExportResult>(id, controller.signal)
       .then((result) => {
         if (controller.signal.aborted) return;
+        cancelledByUser.current = false;
         localStorage.removeItem(key);
         setBusy(false);
         setId(null);
@@ -58,7 +60,13 @@ export function useExportJob(
       .catch((e: Error) => {
         if (!controller.signal.aborted) {
           setBusy(false);
-          callbacks.current.error(e.message);
+          const wasCancelled = cancelledByUser.current;
+          cancelledByUser.current = false;
+          if (wasCancelled || e.message.includes("stopped") || e.message.includes("not found")) {
+            localStorage.removeItem(key);
+            setId(null);
+          }
+          if (!wasCancelled) callbacks.current.error(e.message);
         }
       });
     return () => controller.abort();
@@ -70,6 +78,7 @@ export function useExportJob(
     async start(payload: object, revision: number) {
       if (pending)
         throw new Error(tr("先接着处理上次的导出请求", "Resume the previous export request first"));
+      cancelledByUser.current = false;
       const saved = JSON.stringify({ payload, revision, requestId: crypto.randomUUID() });
       localStorage.removeItem(key);
       localStorage.setItem(requestKey, saved);
@@ -78,10 +87,12 @@ export function useExportJob(
       setPending(saved);
     },
     async resume() {
+      cancelledByUser.current = false;
       if (id) await call(`/api/jobs/${id}/resume`, {});
       setAttempt((n) => n + 1);
     },
     async cancel() {
+      cancelledByUser.current = true;
       let target = id;
       if (!target && pending) {
         const saved = JSON.parse(pending) as PendingExport;

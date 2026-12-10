@@ -189,7 +189,10 @@ def checks(where: Path) -> list[Check]:
             ),
         )
     )
-    free = shutil.disk_usage(where).free / 2**30
+    disk_target = where
+    while not disk_target.exists() and disk_target.parent != disk_target:
+        disk_target = disk_target.parent
+    free = shutil.disk_usage(disk_target).free / 2**30
     found.append(
         Check(
             free >= FREE_GB,

@@ -206,7 +206,10 @@ def display_lines(episode: dict[str, Any]) -> list[tuple[float, float, str]]:
     if not path.is_file():
         return []
     parts = episode_parts(episode, "display_subtitle_offset")
-    lines = load_dialogue(path, episode.get("display_subtitle_styles"))
+    try:
+        lines = load_dialogue(path, episode.get("display_subtitle_styles"))
+    except ValueError:
+        return []
     return [
         (
             d["start"] + offset_at(parts, d["start"]),
@@ -276,7 +279,7 @@ def load_workspace(
             continue
         episodes[episode["name"]] = {**episode, "directory": str(directory)}
         joined = np.concatenate(parts[: len(models)], axis=1)
-        joined /= np.linalg.norm(joined, axis=1, keepdims=True)
+        joined /= np.maximum(np.linalg.norm(joined, axis=1, keepdims=True), 1e-12)
         position = {clip_id: len(feature_rows) + k for k, clip_id in enumerate(ids)}
         feature_rows.extend(joined)
         grouping_rows.extend(parts[-1])

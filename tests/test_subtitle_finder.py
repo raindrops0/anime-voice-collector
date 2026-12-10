@@ -397,3 +397,131 @@ def test_server_subtitle_routes_and_demo_guard(
     r_again = client.post("/api/subtitles/local", json={"path": ""})
     assert r_again.status_code == 200
     assert r_again.json()["remembered_work"]["key"] == "anilist:154587"
+
+
+def test_guess_language_from_name_avoids_title_false_positives() -> None:
+    assert sf._guess_language_from_name("日常 - 01.chs.ass") == "zh"
+    assert sf._guess_language_from_name("日常 - 01.ass") == ""
+    assert sf._guess_language_from_name("中二病でも恋がしたい 01.srt") == ""
+    assert sf._guess_language_from_name("[简日] 日常 - 01.ass") == "ja+zh"
+    assert sf._guess_language_from_name("Show.[日].ass") == "ja"
+    assert sf._guess_language_from_name("Show.中日双语.ass") == "ja+zh"
+
+
+def test_kitsunekko_does_not_double_encode_href(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sf,
+        "_load_kitsunekko_index",
+        lambda: [
+            (
+                "Spice & Wolf",
+                "/dirlist.php?dir=subtitles%2Fjapanese%2FSpice+%26+Wolf%2F",
+            )
+        ],
+    )
+    html_body = (
+        b'<a href="subtitles/japanese/Spice%20%26%20Wolf/Spice%20%26amp%3B%20Wolf%2001.srt">'
+        b"Spice &amp; Wolf 01.srt</a>"
+        b'<a href="subtitles/japanese/Spice%20&amp;%20Wolf/Ep%2002.srt">'
+        b"Ep 02.srt</a>"
+    )
+
+    class FakeResp:
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return html_body
+
+    monkeypatch.setattr(sf.urllib.request, "urlopen", lambda req, timeout=8: FakeResp())
+    items, _ = sf._search_kitsunekko(queries=["Spice & Wolf"], episode=2)
+    assert len(items) == 1
+    assert (
+        items[0].url == "https://kitsunekko.net/subtitles/japanese/Spice%20%26%20Wolf/Ep%2002.srt"
+    )
+    assert "%2520" not in items[0].url
+
+
+def test_zip_skips_macosx_and_handles_corrupt_and_name_collisions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("__MACOSX/._01.ass", b"\x00\x05\x16\x07junk")
+        zf.writestr("01.ass", "real-subtitle-1")
+    name, data = sf._pick_from_zip(buf.getvalue(), episode=1)
+    assert name == "01.ass"
+    assert data == b"real-subtitle-1"
+
+    with pytest.raises(ValueError):
+        sf._pick_from_zip(b"not-a-zip", episode=1)
+    with pytest.raises(ValueError):
+        sf._decompress_gzip(b"not-a-gzip")
+
+    class FakeResp:
+        def __init__(self, payload: bytes) -> None:
+            self.payload = payload
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return self.payload
+
+    monkeypatch.setattr(
+        sf.urllib.request, "urlopen", lambda req, timeout=20: FakeResp(b"first-version")
+    )
+    first = sf.download_subtitle(
+        url="https://jimaku.cc/files/1/download", name="01.ass", dest_dir=tmp_path
+    )
+    same = sf.download_subtitle(
+        url="https://jimaku.cc/files/1/download", name="01.ass", dest_dir=tmp_path
+    )
+    assert same == first
+
+    monkeypatch.setattr(
+        sf.urllib.request, "urlopen", lambda req, timeout=20: FakeResp(b"second-version")
+    )
+    second = sf.download_subtitle(
+        url="https://jimaku.cc/files/2/download", name="01.ass", dest_dir=tmp_path
+    )
+    assert second != first
+    assert second.name == "01-2.ass"
+    assert first.read_bytes() == b"first-version"
+    assert second.read_bytes() == b"second-version"
+
+
+def test_safe_redirect_handler_blocks_internal_and_strips_auth() -> None:
+    handler = sf._SafeRedirectHandler()
+    req = sf.urllib.request.Request(
+        "https://jimaku.cc/files/1/download",
+        headers={"Authorization": "secret-key", "User-Agent": "test"},
+    )
+    with pytest.raises(sf.urllib.error.URLError):
+        handler.redirect_request(req, None, 302, "Found", {}, "http://127.0.0.1:8000/secret")
+    with pytest.raises(sf.urllib.error.URLError):
+        handler.redirect_request(req, None, 302, "Found", {}, "https://localhost/secret")
+
+    cdn_req = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://cdn.example.com/file.ass"
+    )
+    assert cdn_req is not None
+    assert cdn_req.get_header("Authorization") is None
+
+    same_host_req = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://files.jimaku.cc/file.ass"
+    )
+    assert same_host_req is not None
+    assert same_host_req.get_header("Authorization") == "secret-key"
+
+
+def test_extract_season_supports_chinese_numerals() -> None:
+    clues = sf.parse_video_clues(r"D:\Anime\请问您今天要来点兔子吗\第二季\01.mkv")
+    assert clues.season == 2
+    assert clues.episode == 1

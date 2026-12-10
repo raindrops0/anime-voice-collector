@@ -99,7 +99,12 @@ export function EpisodePlayer({
   });
   const startWhenThere = useRef(false);
   const pendingSeek = useRef<{ time: number; play: boolean } | null>(null);
-  const recentSeek = useRef<{ time: number; play: boolean; at: number } | null>(null);
+  const recentSeek = useRef<{ clipId: string; time: number; play: boolean; at: number } | null>(
+    null,
+  );
+  /* When the user explicitly seeks outside [from, to] on the waveform, allow auditioning past
+     `to` and unmuted before `from` until the next clip change or replay. */
+  const freeSeek = useRef(false);
   const endedAt = useRef<number | null>(null);
   /* The players already sent to the line's start; a player made anew (another sound) is sent again. */
   const moved = useRef(new WeakSet<HTMLMediaElement>());
@@ -110,6 +115,7 @@ export function EpisodePlayer({
     a.currentTime + now.current.shift + outputLag() * a.playbackRate;
   /* Whether the sound at this time is heard: always, unless the vocals are muted outside the line. */
   const heard = (t: number) => {
+    if (freeSeek.current) return true;
     const n = now.current;
     return !n.muteOutside || (t >= n.heardFrom - EARLY && t < n.heardTo - EARLY);
   };
@@ -164,6 +170,9 @@ export function EpisodePlayer({
 
   const jump = () => {
     endedAt.current = null;
+    freeSeek.current = false;
+    pendingSeek.current = null;
+    recentSeek.current = null;
     audio.current?.pause();
     picture()?.pause();
     startWhenThere.current = true;
@@ -201,7 +210,7 @@ export function EpisodePlayer({
      carry that seek onto the newly mounted audio element so preview plays cleanly. */
   useEffect(() => {
     const recent = recentSeek.current;
-    if (!recent || performance.now() - recent.at > 150) return;
+    if (!recent || recent.clipId !== clip.id || performance.now() - recent.at > 150) return;
     recentSeek.current = null;
     pendingSeek.current = { time: recent.time, play: recent.play };
     startWhenThere.current = true;
@@ -239,6 +248,7 @@ export function EpisodePlayer({
         const target = Math.max(0, episodeTime);
         endedAt.current = null;
         startWhenThere.current = false;
+        freeSeek.current = target < n.heardFrom - 1e-3 || target > n.to - EARLY;
         /* Seeking outside the clip's own cut needs the whole-episode vocal track. */
         if (n.ownCut && (target < n.heardFrom - 1e-3 || target > n.heardTo + 1e-3)) {
           pendingSeek.current = { time: target, play };
@@ -248,7 +258,7 @@ export function EpisodePlayer({
           setForceWhole(n.place);
           return;
         }
-        recentSeek.current = { time: target, play, at: performance.now() };
+        recentSeek.current = { clipId: clip.id, time: target, play, at: performance.now() };
         if (v && v.readyState >= HTMLMediaElement.HAVE_METADATA) {
           v.pause();
           v.currentTime = target;
@@ -288,7 +298,7 @@ export function EpisodePlayer({
     const n = now.current;
     const t = sent(a);
     /* The line's own cut ends by itself, exactly at the line's end. */
-    if (!n.ownCut && t >= n.to - EARLY) {
+    if (!n.ownCut && !freeSeek.current && t >= n.to - EARLY) {
       endedAt.current = n.to;
       a.pause();
       playLog(`stop, heard now ${a.currentTime.toFixed(3)}, sent`, t, n.to);

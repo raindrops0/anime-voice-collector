@@ -83,8 +83,9 @@ def is_free(port: int) -> bool:
 def server_on(port: int, timeout: float = 1.0) -> dict[str, Any] | None:
     """What an avoc app on `port` says about itself, or None if the port has no avoc app."""
     url = f"http://127.0.0.1:{port}{WORKSPACE_PATH}"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as response:
+        with opener.open(url, timeout=timeout) as response:
             answer = json.loads(response.read())
     except (OSError, ValueError):
         return None

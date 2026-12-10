@@ -28,6 +28,8 @@ describe("extractFansubGroup", () => {
     expect(extractFansubGroup("[01] Show.srt")).toBeNull();
     expect(extractFansubGroup("[1080p] Show.srt")).toBeNull();
     expect(extractFansubGroup("Is the Order a Rabbit II.S01E01.WEBRip.ja[cc].srt")).toBeNull();
+    expect(extractFansubGroup("[1080p][VCB-Studio] Show - 01.ass")).toBe("VCB-Studio");
+    expect(extractFansubGroup("[JP][kamigami] Show - 01.ass")).toBe("kamigami");
   });
 });
 

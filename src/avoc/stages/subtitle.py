@@ -12,7 +12,6 @@ from __future__ import annotations
 import codecs
 import re
 from collections import Counter
-from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -188,7 +187,8 @@ def pick_styles(subs: Any) -> list[str]:
     for e in events:
         parts.setdefault(e.style, set()).add(min(PARTS - 1, int((e.start - first) / width)))
     spread = [s for s in counts if len(parts[s]) >= SPREAD * PARTS]
-    if any(placed[s] <= PLAIN_STYLE * counts[s] for s in spread):
+    has_plain = any(placed[s] <= PLAIN_STYLE * counts[s] for s in spread)
+    if has_plain:
         spread = [s for s in spread if placed[s] < SIGN_STYLE * counts[s]]
     main = max(spread or counts, key=lambda s: counts[s])
     bases = [s for s in spread if s == main or counts[s] >= SIDE_STYLE * counts[main]] or [main]
@@ -196,6 +196,7 @@ def pick_styles(subs: Any) -> list[str]:
         s
         for s, _ in counts.most_common()
         if any(s.casefold().startswith(base.casefold()) for base in bases)
+        and (not has_plain or placed[s] < SIGN_STYLE * counts[s])
     ]
 
 
@@ -346,20 +347,29 @@ def find_offset(
     import numpy as np
 
     length = int((duration + SEARCH_SECONDS) / STEP)
+    if length <= 0:
+        return 0.0, 0.0
     subtitle = _mask(lines, length)
     spoken = _mask(speech, length)
 
-    # Shift by whole cells, so the offset reported is exactly the shift used for scoring. A rounding
-    # difference of one cell cannot creep in.
-    best_offset, best_score = 0.0, -1.0
-    reach = round(SEARCH_SECONDS / STEP)
-    for steps in range(-reach, reach):
-        moved = np.roll(subtitle, steps)
-        union = float(((moved + spoken) > 0).sum())
-        score = float((moved * spoken).sum()) / union if union else 0.0
-        if score > best_score:
-            best_offset, best_score = steps * STEP, score
-    return round(best_offset, 3), round(best_score, 4)
+    # Linear cross-correlation via FFT: avoids circular wrap-around and scans all shifts in ms.
+    reach = min(round(SEARCH_SECONDS / STEP), length - 1)
+    n = 1 << (2 * length - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(spoken, n) * np.conj(np.fft.rfft(subtitle, n)), n)
+    sub_prefix = np.concatenate([[0.0], np.cumsum(subtitle)])
+    spoken_sum = float(spoken.sum())
+
+    shifts = np.arange(-reach, reach + 1)
+    inter = np.round(corr[shifts % n]).clip(min=0.0)
+    moved_sum = np.where(
+        shifts >= 0,
+        sub_prefix[length - np.maximum(shifts, 0)],
+        sub_prefix[length] - sub_prefix[np.maximum(-shifts, 0)],
+    )
+    union = moved_sum + spoken_sum - inter
+    scores = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
+    best_idx = int(np.argmax(scores))
+    return round(int(shifts[best_idx]) * STEP, 3), round(float(scores[best_idx]), 4)
 
 
 Parts = list[tuple[float, float]]
@@ -436,21 +446,27 @@ def find_offsets(
     import numpy as np
 
     lines = sorted(lines)
+    if not lines:
+        return [(0.0, 0.0)], 0.0
     centre, score = find_offset(lines, speech, duration)
     length = int((duration + SEARCH_SECONDS) / STEP)
     spoken = _mask(speech, length)
     reach = round(PART_REACH / STEP)
     blocks: list[list[tuple[float, float]]] = [[lines[0]]]
-    for before, line in pairwise(lines):
-        if line[0] - before[1] >= PART_GAP:
-            blocks.append([])
-        blocks[-1].append(line)
+    block_ends: list[float] = [lines[0][1]]
+    for line in lines[1:]:
+        if line[0] - block_ends[-1] >= PART_GAP:
+            blocks.append([line])
+            block_ends.append(line[1])
+        else:
+            blocks[-1].append(line)
+            block_ends[-1] = max(block_ends[-1], line[1])
     # table[i, j]: cells where block i, moved by centre + (j - reach) cells, meets speech.
     table = np.zeros((len(blocks), 2 * reach + 1))
     padded = np.concatenate([np.zeros(reach), spoken, np.zeros(reach)])
     for i, block in enumerate(blocks):
         low = max(0, int((block[0][0] + centre) / STEP))
-        high = min(length, int((block[-1][1] + centre) / STEP) + 1)
+        high = min(length, int((block_ends[i] + centre) / STEP) + 1)
         if high <= low:
             continue
         cells = _mask([(a + centre, b + centre) for a, b in block], length)[low:high]
@@ -471,8 +487,7 @@ def find_offsets(
             choices = [
                 (found[(p - 1, first)][0] + best(first, end)[0], [*found[(p - 1, first)][1], first])
                 for first in range(1, end)
-                if (p - 1, first) in found
-                and blocks[end - 1][-1][1] - blocks[first][0][0] >= MIN_PART
+                if (p - 1, first) in found and block_ends[end - 1] - blocks[first][0][0] >= MIN_PART
             ]
             if choices:
                 found[(p, end)] = max(choices, key=lambda c: c[0])

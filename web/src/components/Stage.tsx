@@ -230,13 +230,21 @@ export function Stage({
   const playStart = activeRange ? activeRange.start : clip ? Math.max(0, clip.start - context) : 0;
   const playEnd = activeRange ? activeRange.end : clip ? clip.end + context : 0;
   const pendingCutSeek = useRef<{ time: number; play: boolean } | null>(null);
-  const recentCutSeek = useRef<{ time: number; play: boolean; at: number } | null>(null);
+  const recentCutSeek = useRef<{
+    clipId: string;
+    time: number;
+    play: boolean;
+    at: number;
+  } | null>(null);
   /* If cutKey just changed right after seek() (e.g. first nudge widened mediaContext), carry the seek over. */
   useEffect(() => {
     const recent = recentCutSeek.current;
-    if (!recent || performance.now() - recent.at > 150) return;
+    if (!recent || !clip || recent.clipId !== clip.id || performance.now() - recent.at > 150) {
+      return;
+    }
     recentCutSeek.current = null;
     pendingCutSeek.current = { time: recent.time, play: recent.play };
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- only on cut element swap
   }, [cutKey]);
   const handleDraftRange = useCallback(
     (range: { start: number; end: number } | null) => {
@@ -268,7 +276,14 @@ export function Stage({
       },
       seek: (episodeTime: number, play = false) => {
         cutEndedAt.current = null;
-        recentCutSeek.current = { time: episodeTime, play, at: performance.now() };
+        if (clip) {
+          recentCutSeek.current = {
+            clipId: clip.id,
+            time: episodeTime,
+            play,
+            at: performance.now(),
+          };
+        }
         const p = mediaRef.current;
         if (!p || p.readyState < HTMLMediaElement.HAVE_METADATA) {
           pendingCutSeek.current = { time: episodeTime, play };
@@ -282,7 +297,7 @@ export function Stage({
         else p.pause();
       },
     };
-  }, [fromCopy, playerRef, clipOrigin, playStart]);
+  }, [fromCopy, playerRef, clipOrigin, playStart, clip]);
   const hasDraftRange = !!activeRange;
   const cutEndedAt = useRef<number | null>(null);
   /* In per-clip mode with an active draft range (e.g. using the ±5s context cut), stop cleanly at playEnd. */
@@ -398,8 +413,21 @@ export function Stage({
               onCanPlay={ready}
               onError={() => fail("video")}
               onClick={(e) => {
-                if (e.currentTarget.paused) e.currentTarget.play().catch(() => {});
-                else e.currentTarget.pause();
+                const el = e.currentTarget;
+                if (el.paused) {
+                  if (
+                    hasDraftRange &&
+                    (el.ended || clipOrigin + el.currentTime >= playEnd - 0.05)
+                  ) {
+                    const target = Math.max(0, playStart - clipOrigin);
+                    el.currentTime = Number.isFinite(el.duration)
+                      ? Math.min(target, Math.max(0, el.duration - 0.01))
+                      : target;
+                  }
+                  el.play().catch(() => {});
+                } else {
+                  el.pause();
+                }
               }}
               onPlay={(e) => {
                 cutEndedAt.current = null;
@@ -419,6 +447,12 @@ export function Stage({
                 key={`v-${cutKey}`}
                 src={media("audio", clip.id, mediaContext, fresh, cutVersion)}
                 preload="auto"
+                onCanPlay={() => {
+                  const picture = mediaRef.current;
+                  if (picture instanceof HTMLVideoElement && !picture.paused) {
+                    follow({ currentTarget: picture } as SyntheticEvent<HTMLVideoElement>);
+                  }
+                }}
                 onError={() => fail("audio")}
               ></audio>
             )}

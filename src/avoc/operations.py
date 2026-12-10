@@ -66,13 +66,21 @@ class Operations:
         """A retried change answers with the step it made, and its lines and the overview as they
         are now: newer than when it ran, which is what the page needs anyway. Lines whose guesses
         moved are not listed again; `ripple` is 0 so the page does not wait for them."""
-        if "updated_ids" not in saved:
-            return saved
         ws = self.workspace
-        rest = {k: v for k, v in saved.items() if k != "updated_ids"}
-        by_id = ws.workspace.by_id
-        updated = [ws.view(by_id[i]) for i in saved["updated_ids"] if i in by_id]
-        return {**rest, "updated": updated, "ripple": 0, "state": ws.summary()}
+        if "updated_ids" in saved:
+            rest = {k: v for k, v in saved.items() if k != "updated_ids"}
+            by_id = ws.workspace.by_id
+            updated = [ws.view(by_id[i]) for i in saved["updated_ids"] if i in by_id]
+            return {**rest, "updated": updated, "ripple": 0, "state": ws.summary()}
+        if "clip_id" in saved and saved["clip_id"] in ws.workspace.by_id:
+            clip = ws.workspace.by_id[saved["clip_id"]]
+            return {"clip": ws.view(clip), "state": ws.summary()}
+        if "id" in saved and "kind" in saved and "state" in saved:
+            try:
+                return ws.jobs.get(saved["id"])
+            except ValueError:
+                return saved
+        return saved
 
     def _clips(self, ids: list[str]) -> None:
         if not ids or any(i not in self.workspace.workspace.by_id for i in ids):
@@ -82,7 +90,8 @@ class Operations:
         ws = self.workspace
         if operation == "label":
             label_body = LabelBody.model_validate(payload)
-            self._clips(label_body.clips)
+            unique_clips = list(dict.fromkeys(label_body.clips))
+            self._clips(unique_clips)
 
             def make() -> Any:
                 label = (
@@ -98,8 +107,8 @@ class Operations:
                     and label not in (OTHER, IGNORED)
                     and (role is None or bool(role.get("target")))
                 )
-                changes = [{"clip": c, "label": label} for c in label_body.clips]
-                changes += [{"clip": c, "unusable": low} for c in label_body.clips]
+                changes = [{"clip": c, "label": label} for c in unique_clips]
+                changes += [{"clip": c, "unusable": low} for c in unique_clips]
                 batch = ws.store.apply(changes, cast=cast)
                 chosen["role"] = label
                 return batch

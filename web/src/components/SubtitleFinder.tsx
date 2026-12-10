@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { cn } from "cn";
 import {
   ChevronDownIcon,
@@ -54,6 +54,7 @@ interface SubtitleFinderDialogProps {
   video: string;
   initialLocal: LocalSubtitlesResult | null;
   onPicked: (path: string) => void;
+  onKeysChanged?: (keys: SubtitleKeyStatus) => void;
   toast: Toast;
 }
 
@@ -64,6 +65,7 @@ export function SubtitleFinderDialog({
   video,
   initialLocal,
   onPicked,
+  onKeysChanged,
   toast,
 }: SubtitleFinderDialogProps) {
   const [local, setLocal] = useState<LocalSubtitlesResult | null>(initialLocal);
@@ -84,6 +86,7 @@ export function SubtitleFinderDialog({
   const [keys, setKeys] = useState<SubtitleKeyStatus>(
     initialLocal?.keys ?? { jimaku: false, assrt: false },
   );
+  const searchSeqRef = useRef(0);
 
   const parseEpisode = (raw: string): number | null => {
     const trimmed = raw.trim();
@@ -97,6 +100,7 @@ export function SubtitleFinderDialog({
     queries: string[],
     episode: number | null,
     remember = false,
+    seq = ++searchSeqRef.current,
   ) => {
     setSearchingSubs(true);
     try {
@@ -107,12 +111,15 @@ export function SubtitleFinderDialog({
         role,
         remember,
       });
+      if (seq !== searchSeqRef.current) return;
       setResult(res);
       setKeys(res.keys);
+      onKeysChanged?.(res.keys);
     } catch (e) {
+      if (seq !== searchSeqRef.current) return;
       toast((e as Error).message, true);
     }
-    setSearchingSubs(false);
+    if (seq === searchSeqRef.current) setSearchingSubs(false);
   };
 
   const runFullSearch = async (
@@ -121,6 +128,7 @@ export function SubtitleFinderDialog({
     season: number | null,
     episode: number | null,
     fallbackWork: WorkCandidate | null = null,
+    seq = ++searchSeqRef.current,
   ) => {
     const trimmed = q.trim();
     if (!trimmed && !fallbackWork) {
@@ -128,13 +136,15 @@ export function SubtitleFinderDialog({
       setSelectedWork(null);
       setLastWorkQuery("");
       setResult(null);
+      setSearchingWorks(false);
+      setSearchingSubs(false);
       return;
     }
     if (!trimmed && fallbackWork) {
       setWorks([fallbackWork]);
       setSelectedWork(fallbackWork);
       setLastWorkQuery(fallbackWork.title.trim());
-      await runSubSearch(fallbackWork, [], episode);
+      await runSubSearch(fallbackWork, [], episode, false, seq);
       return;
     }
     setSearchingWorks(true);
@@ -149,17 +159,27 @@ export function SubtitleFinderDialog({
     } catch {
       foundWorks = [];
     }
+    if (seq !== searchSeqRef.current) return;
     setSearchingWorks(false);
     setWorks(foundWorks);
     setLastWorkQuery(trimmed);
     const chosen = foundWorks[0] ?? null;
     setSelectedWork(chosen);
-    await runSubSearch(chosen, [trimmed, ...extraQueries], episode);
+    await runSubSearch(chosen, [trimmed, ...extraQueries], episode, false, seq);
   };
 
   useEffect(() => {
-    if (!open) return;
-    let alive = true;
+    if (!open) {
+      searchSeqRef.current += 1;
+      setSearchingWorks(false);
+      setSearchingSubs(false);
+      return;
+    }
+    const seq = ++searchSeqRef.current;
+    setWorks([]);
+    setSelectedWork(null);
+    setLastWorkQuery("");
+    setResult(null);
     const init = async () => {
       let info = initialLocal;
       if (!info) {
@@ -169,8 +189,9 @@ export function SubtitleFinderDialog({
           info = null;
         }
       }
-      if (!alive || !info) return;
+      if (seq !== searchSeqRef.current) return;
       setLocal(info);
+      if (!info) return;
       setKeys(info.keys);
       const clues = info.clues;
       const remembered = info.remembered_work;
@@ -187,13 +208,14 @@ export function SubtitleFinderDialog({
           clues.season,
           clues.episode,
           remembered,
+          seq,
         );
       } else if (remembered) {
         setQuery(remembered.title);
         setWorks([remembered]);
         setSelectedWork(remembered);
         setLastWorkQuery(remembered.title.trim());
-        await runSubSearch(remembered, [], clues.episode);
+        await runSubSearch(remembered, [], clues.episode, false, seq);
       } else {
         setQuery("");
         setWorks([]);
@@ -204,7 +226,7 @@ export function SubtitleFinderDialog({
     };
     void init();
     return () => {
-      alive = false;
+      searchSeqRef.current += 1;
     };
     // Intentionally runs when opening the dialog for a given video/role.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -213,7 +235,7 @@ export function SubtitleFinderDialog({
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = query.trim();
-    if (trimmed && trimmed === lastWorkQuery && selectedWork) {
+    if (trimmed && trimmed === lastWorkQuery) {
       void runSubSearch(selectedWork, [trimmed], parseEpisode(episodeText));
       return;
     }
@@ -267,6 +289,7 @@ export function SubtitleFinderDialog({
       if (assrtInput.trim()) payload.assrt = assrtInput.trim();
       const res = await call<{ keys: SubtitleKeyStatus }>("/api/subtitles/keys", payload);
       setKeys(res.keys);
+      onKeysChanged?.(res.keys);
       setJimakuInput("");
       setAssrtInput("");
       setShowKeys(false);
@@ -291,6 +314,7 @@ export function SubtitleFinderDialog({
         [which]: "",
       });
       setKeys(res.keys);
+      onKeysChanged?.(res.keys);
       toast(tr("已清除 Key", "Key cleared"));
     } catch (e) {
       toast((e as Error).message, true);

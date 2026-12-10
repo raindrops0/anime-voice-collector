@@ -349,6 +349,8 @@ def video_seconds(video: Path) -> float:
         [probe, "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     try:
@@ -403,6 +405,8 @@ def attach_subtitles(directory: Path, subtitles: Path) -> dict[str, Any]:
     dialogue = load_dialogue(subtitles, styles)
     if not dialogue:
         raise ValueError(say("字幕里没有台词", "There are no dialogue lines in the subtitles"))
+    if not rows:
+        raise ValueError(say("这一集没有片段", "This episode has no clips"))
     starts = {round(r["start"], 2) for r in rows}
     votes: Counter[float] = Counter()
     for line in dialogue:
@@ -410,6 +414,14 @@ def attach_subtitles(directory: Path, subtitles: Path) -> dict[str, Any]:
             gap = round(row_start - line["start"], 2)
             if abs(gap) <= 30:
                 votes[gap] += 1
+    if not votes:
+        raise ValueError(
+            say(
+                "字幕和片段的时间完全对不上，检查一下是不是这一集的字幕",
+                "No subtitle lines align with the clips; check that these subtitles belong to "
+                "this episode",
+            )
+        )
     offset = votes.most_common(1)[0][0]
     lines = [(d["start"] + offset, d["end"] + offset, d["text"]) for d in dialogue]
     begins = [line[0] for line in lines]

@@ -11,14 +11,19 @@ const LEADING_BRACKET = /^\s*(?:\[([^\]]{1,40})\]|【([^】]{1,40})】)/;
 const NON_GROUP_TAG =
   /^(?:\d{1,4}(?:v\d)?|s\d{1,2}e?\d{0,3}|ep?\d{1,3}|ova|oad|sp|ncop|nced|2160p|1080p|720p|480p|4k|bd|bdrip|webrip|web-?dl|dvdrip|raw|hevc|avc|x264|x265|10bit|ma10p|flac|aac|jp|ja|jpn|jap|zh|chs|cht|sc|tc|gb|big5|en|eng|cc|ass|srt|ssa)$/i;
 
-/** Pull a leading fansub/release group tag such as `[kamigami]` or `【澄空学园】` from a filename. */
+/** Pull a leading fansub/release group tag such as `[kamigami]` or `【澄空学园】` from a filename,
+ * skipping leading technical or language tags such as `[1080p]` or `[JP]`. */
 export function extractFansubGroup(name: string, note = ""): string | null {
   for (const text of [name, note]) {
     if (!text) continue;
-    const match = LEADING_BRACKET.exec(text);
-    const raw = (match?.[1] ?? match?.[2] ?? "").trim();
-    if (!raw || NON_GROUP_TAG.test(raw)) continue;
-    return raw;
+    let rest = text;
+    for (let i = 0; i < 4; i++) {
+      const match = LEADING_BRACKET.exec(rest);
+      if (!match) break;
+      const raw = (match[1] ?? match[2] ?? "").trim();
+      if (raw && !NON_GROUP_TAG.test(raw)) return raw;
+      rest = rest.slice(match[0].length);
+    }
   }
   return null;
 }

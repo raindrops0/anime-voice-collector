@@ -113,3 +113,39 @@ def test_summary_puts_unassigned_last(tmp_path: Path) -> None:
     )
     report = summarize(written)
     assert [r["speaker"] for r in report["speakers"]] == ["speaker_01", "_unassigned"]
+
+
+def test_duplicate_bounds_do_not_overwrite_wav_or_mix_text(tmp_path: Path) -> None:
+    from avoc.exporting import run_export
+
+    vocals = tmp_path / "vocals.flac"
+    _tone(vocals, 44_100)
+    out = tmp_path / "exported"
+    plan = {
+        "workspace": str(tmp_path),
+        "out": str(out),
+        "form": "gpt-sovits",
+        "revision": 1,
+        "folders": {"Mio": "Mio"},
+        "languages": {"ep01": "ja"},
+        "vocals": {"ep01": str(vocals)},
+        "assigned": {
+            "Mio": [
+                {"id": "clip-aaa", "episode": "ep01", "start": 0.5, "end": 1.5},
+                {"id": "clip-bbb", "episode": "ep01", "start": 0.5, "end": 1.5},
+            ]
+        },
+        "texts": {
+            "clip-aaa": "first\r\nline",
+            "clip-bbb": "second|line",
+        },
+        "rejected": [],
+    }
+    run_export(plan)
+    wavs = sorted((out / "Mio").glob("*.wav"))
+    assert len(wavs) == 2
+    lines = (out / "train.list").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 2
+    assert lines[0].endswith("|first line")
+    assert lines[1].endswith("|second line")
+    assert lines[0].split("|")[0] != lines[1].split("|")[0]

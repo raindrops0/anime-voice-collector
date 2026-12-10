@@ -7,8 +7,8 @@ A script or an AI agent can read a workspace, suggest labels, add episodes and s
 ## Revisions and request IDs
 
 - A **revision** is a number that changes when confirmed labels, characters or processed episodes change. Read it first, and pass it back with a change as `--expected-revision`; a change based on older data is refused.
-- A **request ID** names one action. Use a new one for each action, and keep it when retrying that same action after a lost response. Reusing an ID for different input is refused.
-- A successful retry does not repeat the action: it returns the same step, suggestion or job, with that step's lines and the workspace overview as they are now, even when the workspace has changed since.
+- A **request ID** names one action. Use a new one for each action, and keep it when retrying that same action after a lost response. Reusing an ID for different input is refused. The workspace keeps the newest 1,000 request IDs.
+- A successful retry does not repeat the action: it returns the same step, clip edit, suggestion or current job state, with the affected lines and workspace overview as they are now, even when the workspace has changed since.
 
 ## On the command line
 
@@ -57,6 +57,7 @@ These need `--confirmed`, like `accept`:
 | `label` | `clips`, `label`, optional `new_role` and `unusable` (low quality) |
 | `changes` | A list under `changes`. Each entry is `clip` with `label`; or `clip` with `reject` and boolean `on`; or `clip` with boolean `unusable` |
 | `role` | `name`, optional `new_name`, `color` and `target` |
+| `edit_clip` | `clip`, optional `start`, `end`, `text` and `reset` |
 | `undo` | none |
 | `revert` | `batches`: the step numbers to take back, as the history shows them |
 

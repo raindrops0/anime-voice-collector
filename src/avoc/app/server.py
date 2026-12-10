@@ -259,11 +259,13 @@ def create_app(state: AppState) -> Any:
     @app.get("/api/groups")
     def read_groups(episode: str | None = None) -> list[dict[str, Any]]:
         with state.lock:
+            state.retrain_if_changed()
             return state.groups(episode)
 
     @app.get("/api/references")
     def read_references(name: str) -> list[dict[str, Any]]:
         with state.lock:
+            state.retrain_if_changed()
             return state.references(name)
 
     @app.post("/api/label", response_model=ChangeView, response_model_exclude_unset=True)
@@ -299,6 +301,7 @@ def create_app(state: AppState) -> Any:
     def read_history(before: int | None = None, limit: int = 50) -> dict[str, Any]:
         """The newest steps first. Each names its first line's text, so it can be recognized."""
         with state.lock:
+            state.retrain_if_changed()
             entries = state.store.history(limit + 1, before)
             for entry in entries:
                 clip = state.workspace.by_id.get(entry["first"] or "")
@@ -313,11 +316,11 @@ def create_app(state: AppState) -> Any:
     @app.post("/api/roles/avatar")
     def post_avatar(body: AvatarBody) -> dict[str, Any]:
         try:
-            state.save_avatar(body.name, body.image)
+            with state.lock:
+                state.save_avatar(body.name, body.image)
+                return state.summary()
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        with state.lock:
-            return state.summary()
 
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:
@@ -621,7 +624,8 @@ def create_app(state: AppState) -> Any:
             state.adding.forget(body.episode)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
-        return state.summary()
+        with state.lock:
+            return state.summary()
 
     # The avatar route must come before /media/{kind}/{clip_id}, or "avatar" would be
     # taken as a kind.

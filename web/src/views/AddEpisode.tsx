@@ -648,6 +648,10 @@ export function AddEpisode({
   );
   const pairsKey = JSON.stringify([folders.videos, folders.subtitles, folders.display_subtitles]);
   useEffect(() => {
+    setUnticked(new Set());
+    setFilters({ videos: "", subtitles: "", display_subtitles: "" });
+  }, [pairsKey]);
+  useEffect(() => {
     if (!several || !folders.videos.trim() || !folders.subtitles.trim()) return;
     let current = true;
     const timer = setTimeout(
@@ -1512,6 +1516,11 @@ export function AddEpisode({
         onPicked={(path) => {
           if (finderRole === "display") setDisplaySubtitles(path);
           else setSubtitles(path);
+        }}
+        onKeysChanged={(nextKeys) => {
+          setLocalAnswer((prev) =>
+            prev ? { ...prev, found: { ...prev.found, keys: nextKeys } } : prev,
+          );
         }}
         toast={toast}
       />

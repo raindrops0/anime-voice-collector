@@ -23,8 +23,9 @@ app = typer.Typer(
 @app.callback()
 def main() -> None:
     # The default encoding of a Windows pipe may not be able to show every character.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    for stream in (sys.stdout, sys.stderr):
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 DEVICE_HELP = "cuda, cpu, or auto (uses cuda if there is an NVIDIA GPU)"
