@@ -1,15 +1,13 @@
-"""Tighten each clip to the voice inside its subtitle line.
+"""Tighten each clip to the voice around its subtitle line.
 
-Subtitles come on a little before the speech and stay a little after it. Measured on the 13
-episodes cut from Netflix subtitles (6,201 clips), the silence at the two ends of a clip was 0.18
-seconds at the median, more than 0.5 seconds in 22% of clips, and 13.8% of all clip time. Played one
-after another, the lines sounded broken up, and the silence also went into voiceprints and exports.
+Subtitles often come on before the speech starts and stay after it ends, while speech-to-text
+subtitles can also clip a word mid-utterance or pull in the opening syllable of the next speaker.
 
 **Only the loudness of the separated vocals is used, no model, and no clip is dropped or split.**
-Cutting by a speech detection model was ruled out. Here the subtitle line
-still decides that there is a clip; the loudness only moves its two ends inward.
-The voice ran past the subtitle line in only 1.3% of clips at the start and 2.3% at the end, so the
-ends are never moved outward.
+The subtitle line decides that there is a clip; loudness moves its ends inward to drop leading
+and trailing silence, trims short boundary bleed that is physically continuous with an adjacent
+line, and allows a bounded outward snap (up to `MAX_EXPAND` seconds, never crossing a neighbor)
+when strong speech is cut off right at a boundary.
 """
 
 from __future__ import annotations
@@ -38,27 +36,71 @@ BURST = 0.1
 BURST_BELOW = 10.0
 """A run of frames with voice at either end, shorter than `BURST` seconds and more than
 `BURST_BELOW` decibels quieter than the loud part of the clip, and further from the next run than
-`KEEP_BEFORE` (or `KEEP_AFTER`), is a click or a breath, not the line: it does not hold that end. A
-run closer than that may be a soft first or last sound, and falls inside the kept part anyway. Short
-runs as loud as the rest are kept, because they are mostly short
-words: of the short runs that stand apart at the ends of the 13 Amazon-cut episodes, those under
-0.05 seconds peaked 16 dB below the loud part at the median, those up to 0.1 seconds only 4 dB
-below. With both conditions, 77 of 5,927 clips get shorter, by 18 seconds in all."""
+`KEEP_BEFORE` (or `KEEP_AFTER`), is a click or a breath, not the line: it does not hold that end."""
+
+MAX_EXPAND = 0.35
+"""At most this many seconds may be added outside a subtitle boundary when speech is cut off
+mid-utterance right at the edge."""
+
+EXPAND_BELOW_PEAK = 18.0
+"""Outward expansion triggers only when the edge itself carries strong voice (within this many
+decibels of the 95th percentile frame), avoiding expansion on faint reverb tails."""
+
+EXPAND_PAD = 0.08
+"""Extra margin kept past the detected onset or offset when expanding outward."""
+
+BLEED_ADJACENT = 0.25
+"""A neighboring subtitle line must be within this many seconds for boundary-bleed trimming."""
+
+BLEED_GAP = 0.08
+"""Minimum silence valley inside the clip separating a bleed run from the main dialogue."""
+
+BLEED_MAX = 0.35
+"""Maximum duration of a leading or trailing run that can be dropped as neighbor bleed."""
+
+BLEED_CONT = 0.10
+"""Window outside the boundary checked to confirm the bleed run continues into the neighbor."""
 
 
-def voice_span(audio: Any, sample_rate: int, start: float, end: float) -> tuple[float, float]:
-    """The part of `start`..`end` that has voice, with `KEEP_BEFORE` and `KEEP_AFTER` around it,
-    never outside `start`..`end`. Unchanged when no frame has voice or the clip is too short to
-    measure. `audio` is the mono vocal track."""
+def _frame_levels(audio: Any, sample_rate: int, start: float, end: float) -> Any:
     import numpy as np
 
     hop = max(1, int(FRAME * sample_rate))
-    chunk = audio[int(start * sample_rate) : int(end * sample_rate)]
+    i0 = max(0, int(start * sample_rate))
+    i1 = min(len(audio), int(end * sample_rate))
+    chunk = audio[i0:i1]
     frames = len(chunk) // hop
+    if frames <= 0:
+        return np.empty(0, dtype=np.float64)
+    energy = (chunk[: frames * hop].reshape(frames, hop).astype(np.float64) ** 2).mean(axis=1)
+    return 10.0 * np.log10(energy + 1e-18)
+
+
+def voice_span(
+    audio: Any,
+    sample_rate: int,
+    start: float,
+    end: float,
+    *,
+    prev_end: float | None = None,
+    next_start: float | None = None,
+) -> tuple[float, float]:
+    """The part of `start`..`end` that has voice, with `KEEP_BEFORE` and `KEEP_AFTER` around it.
+
+    When `prev_end` or `next_start` is provided, short edge runs separated by a silence valley and
+    physically continuous with the adjacent line are trimmed as neighbor bleed, and boundaries
+    cutting through strong speech may snap outward up to `MAX_EXPAND` seconds without crossing
+    the neighbor. Unchanged when no frame has voice or the clip is too short to measure.
+    `audio` is the mono vocal track.
+    """
+    import numpy as np
+
+    duration = len(audio) / sample_rate
+    hop = max(1, int(FRAME * sample_rate))
+    level = _frame_levels(audio, sample_rate, start, end)
+    frames = len(level)
     if frames < 10:
         return start, end
-    energy = (chunk[: frames * hop].reshape(frames, hop).astype(np.float64) ** 2).mean(axis=1)
-    level = 10 * np.log10(energy + 1e-18)
     loud = float(np.percentile(level, 95))
     bar = max(loud - BELOW_PEAK, FLOOR)
     voiced = level > bar
@@ -71,7 +113,7 @@ def voice_span(audio: Any, sample_rate: int, start: float, end: float) -> tuple[
         low, high = run
         return (
             (high - low) * FRAME < BURST
-            and level[low:high].max() < loud - BURST_BELOW
+            and float(level[low:high].max()) < loud - BURST_BELOW
             and gap * FRAME > keep
         )
 
@@ -79,6 +121,66 @@ def voice_span(audio: Any, sample_rate: int, start: float, end: float) -> tuple[
         runs.pop(0)
     while len(runs) > 1 and burst(runs[-1], runs[-1][0] - runs[-2][1], KEEP_AFTER):
         runs.pop()
+
+    # Drop short leading/trailing bleed that continues seamlessly into an adjacent subtitle line.
+    if (
+        len(runs) > 1
+        and prev_end is not None
+        and -0.05 <= start - prev_end <= BLEED_ADJACENT
+        and runs[0][0] <= 2
+        and (runs[0][1] - runs[0][0]) * FRAME <= BLEED_MAX
+        and (runs[1][0] - runs[0][1]) * FRAME >= BLEED_GAP
+    ):
+        before_lvl = _frame_levels(audio, sample_rate, max(0.0, start - BLEED_CONT), start)
+        if len(before_lvl) >= 3 and float((before_lvl > bar).mean()) >= 0.6:
+            runs.pop(0)
+
+    if (
+        len(runs) > 1
+        and next_start is not None
+        and -0.05 <= next_start - end <= BLEED_ADJACENT
+        and runs[-1][1] >= frames - 2
+        and (runs[-1][1] - runs[-1][0]) * FRAME <= BLEED_MAX
+        and (runs[-1][0] - runs[-2][1]) * FRAME >= BLEED_GAP
+    ):
+        after_lvl = _frame_levels(audio, sample_rate, end, min(duration, end + BLEED_CONT))
+        if len(after_lvl) >= 3 and float((after_lvl > bar).mean()) >= 0.6:
+            runs.pop()
+
     first = start + runs[0][0] * hop / sample_rate
     last = start + runs[-1][1] * hop / sample_rate
-    return max(start, first - KEEP_BEFORE), min(end, last + KEEP_AFTER)
+    out_start = max(start, first - KEEP_BEFORE)
+    out_end = min(end, last + KEEP_AFTER)
+
+    # Bounded outward snap when strong speech is cut off right at a boundary and reaches a real
+    # silence onset/offset within MAX_EXPAND (ignoring continuous background noise or tones).
+    expand_bar = max(loud - EXPAND_BELOW_PEAK, FLOOR)
+    if runs[0][0] == 0 and frames >= 2 and level[0] > expand_bar and level[1] > expand_bar:
+        full_min = max(0.0, start - MAX_EXPAND)
+        min_start = full_min
+        if prev_end is not None:
+            min_start = max(min_start, prev_end) if prev_end <= start else start
+        if min_start < start - FRAME:
+            ext = _frame_levels(audio, sample_rate, full_min, start)
+            k = len(ext)
+            while k > 0 and ext[k - 1] > bar:
+                k -= 1
+            if 0 < k < len(ext):
+                onset = full_min + k * hop / sample_rate
+                out_start = max(min_start, onset - EXPAND_PAD)
+
+    if runs[-1][1] == frames and frames >= 2 and level[-1] > expand_bar and level[-2] > expand_bar:
+        full_max = min(duration, end + MAX_EXPAND)
+        max_end = full_max
+        if next_start is not None:
+            max_end = min(max_end, next_start) if next_start >= end else end
+        if max_end > end + FRAME:
+            ext = _frame_levels(audio, sample_rate, end, full_max)
+            k = 0
+            while k < len(ext) and ext[k] > bar:
+                k += 1
+            if 0 < k < len(ext):
+                offset_t = end + k * hop / sample_rate
+                out_end = min(max_end, offset_t + EXPAND_PAD)
+
+    return out_start, out_end

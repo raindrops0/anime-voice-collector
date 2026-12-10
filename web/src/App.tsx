@@ -207,6 +207,7 @@ export function App() {
   const [crop, setCrop] = useState<Crop | null>(null);
   /* The Name / Rename or merge dialog for the open character is showing. */
   const [renaming, setRenaming] = useState(false);
+  const [trimSignal, setTrimSignal] = useState(0);
   const [theme, setTheme] = useState(() => localStorage.getItem("theme") || "light");
   const [stageWidth, setStageWidth] = useState(savedStageWidth);
   /* Only here to re-render everything when the language changes; the strings read the module's language. */
@@ -409,11 +410,11 @@ export function App() {
         .then(setState)
         .catch(() => {});
       const ended = adding?.queue?.find((q) => q.episode === previous)?.state;
-      if (ended === "done") showToast(tr(`${previous} 加好了`, `${previous} is added`));
+      if (ended === "done") showToast(tr(`${previous} 导入完成`, `${previous} is added`));
       else if (ended === "failed")
         showToast(
           tr(
-            `${previous} 没加成，接着加下一集`,
+            `${previous} 导入失败，继续处理下一集`,
             `${previous} failed; going on with the next episode`,
           ),
           true,
@@ -425,11 +426,11 @@ export function App() {
       .then(setState)
       .catch(() => {});
     if (addingState === "done")
-      showToast(tr(`${adding.episode} 加好了`, `${adding.episode} is added`));
+      showToast(tr(`${adding.episode} 导入完成`, `${adding.episode} is added`));
     else if (addingState === "failed")
       showToast(
         tr(
-          `${adding.episode} 没加成，点「加一集」看原因`,
+          `${adding.episode} 导入失败，请点击「导入剧集」查看详情`,
           `${adding.episode} failed; open "Add an episode" to see why`,
         ),
         true,
@@ -950,7 +951,7 @@ export function App() {
       send(
         "/api/label",
         { clips: [clip.id], label: null },
-        tr("已清掉这句的标签", "Label cleared"),
+        tr("已清除当前片段标签", "Label cleared"),
       );
   };
   /* A save still on its way can be undone too, though the overview doesn't know of it yet. Afterwards go back to
@@ -982,7 +983,7 @@ export function App() {
       if (!refs.length) {
         showToast(
           tr(
-            `${name} 还没有确认过的台词可以当参考`,
+            `${name} 还没有已确认的片段可作为参考`,
             `${name} has no confirmed lines to use as a reference yet`,
           ),
         );
@@ -1075,9 +1076,9 @@ export function App() {
     if (!hasFrame() || !name) {
       showToast(
         episodeInfo?.video
-          ? tr("画面还没出来", "The picture hasn't loaded yet")
+          ? tr("视频画面尚未加载", "The picture hasn't loaded yet")
           : tr(
-              "这一集没有视频，截不了头像",
+              "本集未关联视频，无法截取头像",
               "This episode has no video, so there is nothing to crop",
             ),
         true,
@@ -1297,6 +1298,9 @@ export function App() {
       } else if (k === "l" && current) {
         handled();
         nextContext();
+      } else if (k === "t" && clip && view !== "export") {
+        handled();
+        setTrimSignal((n) => n + 1);
       } else if (k === "f" && view === "scene") {
         handled();
         toggleOnlyWork();
@@ -1360,7 +1364,7 @@ export function App() {
     return (
       <>
         {corner}
-        <Empty title={tr("连不上本地服务", "Can't reach the local server")}>
+        <Empty title={tr("无法连接本地服务", "Can't reach the local server")}>
           <p>{error}</p>
         </Empty>
       </>
@@ -1487,6 +1491,30 @@ export function App() {
             onAvatar={(name) => openCrop(name)}
             onNewRole={() => newRole()}
             onClear={clear}
+            trimSignal={trimSignal}
+            onClipEdited={(updatedClip, nextState) => {
+              revisionNow.current = nextState.revision;
+              setState(nextState);
+              setClips((list) =>
+                list.map((c) => (c.id === updatedClip.id ? { ...updatedClip, maybe: c.maybe } : c)),
+              );
+              setGroups((gs) =>
+                gs.map((g) => {
+                  const nextClips = g.clips.map((c) => (c.id === updatedClip.id ? updatedClip : c));
+                  return {
+                    ...g,
+                    clips: nextClips,
+                    seconds: Math.round(nextClips.reduce((s, x) => s + x.duration, 0) * 10) / 10,
+                  };
+                }),
+              );
+              showToast(
+                updatedClip.edited
+                  ? tr("已保存精修", "Clip trim saved")
+                  : tr("已还原原字幕切分", "Clip reset to original"),
+              );
+            }}
+            onError={(msg) => showToast(msg, true)}
             context={context}
             setContext={setContext}
             pad={state.picture_pad ?? 0}

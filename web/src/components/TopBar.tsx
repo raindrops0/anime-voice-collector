@@ -29,7 +29,7 @@ const allHint = () =>
 /* The tab says "Groups"; its hint says who made them. */
 const groupsHint = () =>
   tr(
-    "机器按声音自动分的组，可能把几个人混在一组。",
+    "按声纹自动聚类，同组中仍可能混入其他说话人。",
     "Groups the machine made by itself, by voice; a group may mix people. ",
   );
 
@@ -92,14 +92,14 @@ export function TopBar(p: TopBarProps) {
   const workHint =
     p.work > 0
       ? tr(
-          `。${p.episode} 还有 ${p.work} 句要你处理：机器不自信，或还没有猜测。「只看要处理的」列的就是这些`,
+          `。${p.episode} 还有 ${p.work} 条待处理：模型低置信度或未预测。「仅看待处理」筛选的正是这些片段`,
           `. ${lines(p.work)} in ${p.episode} still to do: the machine isn't sure, or has no guess yet. "Only to do" lists them`,
         )
       : "";
   const checkHint =
     p.toCheck > 0
       ? tr(
-          `。机器把 ${p.toCheck} 句归给了目标角色，还没人核对（全部集数）`,
+          `。模型将 ${p.toCheck} 条片段归属给了目标角色，尚未人工核对（全部剧集）`,
           `. ${lines(p.toCheck)} the machine gave the target characters, not checked yet (all episodes)`,
         )
       : "";
@@ -180,10 +180,10 @@ export function TopBar(p: TopBarProps) {
               <>
                 <DropdownMenuItem onClick={p.onAdd}>
                   <PlusIcon />
-                  {tr("加一集…", "Add an episode…")}
+                  {tr("导入剧集…", "Add an episode…")}
                   {p.unfinished > 0 && (
                     <span className="text-xs text-warning">
-                      {tr(`（${p.unfinished} 集没做完）`, `(${p.unfinished} unfinished)`)}
+                      {tr(`（${p.unfinished} 集未完成）`, `(${p.unfinished} unfinished)`)}
                     </span>
                   )}
                 </DropdownMenuItem>
@@ -209,11 +209,11 @@ export function TopBar(p: TopBarProps) {
       {p.adding && (
         <Button variant="ghost" size="sm" className="flex-none" onClick={p.onShowAdding}>
           <Spinner />
-          {tr(`正在加 ${p.adding}`, `Adding ${p.adding}`)}
+          {tr(`正在导入 ${p.adding}`, `Adding ${p.adding}`)}
         </Button>
       )}
       <span className="flex-1"></span>
-      <Tip text={tr("机器每次标注后都会重新学一次", "The machine retrains after every label")}>
+      <Tip text={tr("每次标注后模型会自动更新", "The machine retrains after every label")}>
         <span
           className={cn(
             "min-w-0 flex-[0_1_auto] truncate rounded-full border bg-muted px-2.5 py-0.5 text-xs text-muted-foreground",
@@ -221,19 +221,19 @@ export function TopBar(p: TopBarProps) {
           )}
         >
           {p.busy
-            ? tr("正在重新学习…", "Retraining…")
+            ? tr("模型更新中…", "Retraining…")
             : p.trainedOn
               ? tr(
-                  `机器学过 ${p.trainedOn} 句 · ${p.targets} 个目标角色`,
+                  `已训练 ${p.trainedOn} 条 · ${p.targets} 个目标角色`,
                   `Trained on ${lines(p.trainedOn)} · ${many(p.targets, "target")}`,
                 )
-              : tr("机器还没学过", "Not trained yet")}
+              : tr("模型未训练", "Not trained yet")}
         </span>
       </Tip>
       <Tip
         text={withKeys(
           tr(
-            "把确认过的台词按角色导出，包括全部集数。快捷键 [E]",
+            "按角色导出已确认的片段（包含全部剧集）。快捷键 [E]",
             "Export the confirmed lines per character, from all episodes. Shortcut [E]",
           ),
         )}
@@ -263,7 +263,7 @@ export function TopBar(p: TopBarProps) {
       </Tip>
       <Tip
         text={tr(
-          "带你走一遍：主要界面和基础操作",
+          "快速了解主要界面与基本操作",
           "A walk-through of the main parts and the basic steps",
         )}
       >

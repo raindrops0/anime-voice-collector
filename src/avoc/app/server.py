@@ -23,6 +23,7 @@ from avoc.contracts import (
     ChangeView,
     ClipView,
     CommandBody,
+    EditClipBody,
     ExportBody,
     ForgetBody,
     JobView,
@@ -274,6 +275,19 @@ def create_app(state: AppState) -> Any:
     def post_revert(body: RevertBody) -> dict[str, Any]:
         return state.operations.execute("revert", body.model_dump())
 
+    @app.post("/api/clip/edit")
+    def post_clip_edit(body: EditClipBody) -> dict[str, Any]:
+        return state.operations.execute("edit_clip", body.model_dump())
+
+    @app.get("/api/clip/{clip_id}/waveform")
+    def read_clip_waveform(clip_id: str, pad: float = 2.0, bins: int = 200) -> dict[str, Any]:
+        try:
+            return state.playback.waveform(clip_id, pad=pad, bins=bins)
+        except KeyError as exc:
+            raise HTTPException(404, say("找不到片段", "clip not found")) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
     @app.get("/api/history")
     def read_history(before: int | None = None, limit: int = 50) -> dict[str, Any]:
         """The newest steps first. Each names its first line's text, so it can be recognized."""
@@ -392,6 +406,7 @@ def create_app(state: AppState) -> Any:
                     say("视频和字幕都要填", "both the video and the subtitles are needed")
                 )
             shown = clean_path(body.display_subtitles) if body.display_subtitles.strip() else None
+            vocals = clean_path(body.vocals) if body.vocals.strip() else None
             name = body.name.strip() or None
             if name and name in state.workspace.episodes:
                 raise ValueError(
@@ -408,6 +423,8 @@ def create_app(state: AppState) -> Any:
                 styles=body.styles,
                 spoken=body.spoken or None,
                 display_subtitles=shown,
+                vocals=vocals,
+                skip_separation=body.skip_separation,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -440,6 +457,7 @@ def create_app(state: AppState) -> Any:
                 body.offset,
                 body.styles,
                 body.spoken or None,
+                skip_separation=body.skip_separation,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -525,13 +543,20 @@ def create_app(state: AppState) -> Any:
     def read_media(kind: str, clip_id: str, context: int = 0, fresh: int = 0) -> Any:
         clip_id = clip_id.rsplit(".", 1)[0]
         if kind not in ("audio", "video"):
-            raise HTTPException(404)
+            raise HTTPException(404, say("不支持的媒体类型", "unsupported media type"))
         try:
             return FileResponse(state.media(kind, clip_id, context, fresh=bool(fresh)))
         except KeyError as exc:
-            raise HTTPException(404) from exc
+            raise HTTPException(
+                404,
+                say(
+                    "找不到该片段，请刷新页面重试。", "clip not found; refresh the page and retry."
+                ),
+            ) from exc
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(404, str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(500, str(exc)) from exc
 
     @app.post("/api/prefetch")
     def post_prefetch(body: PrefetchBody) -> dict[str, Any]:
@@ -551,15 +576,28 @@ def create_app(state: AppState) -> Any:
         """The whole-episode copy: `video` (picture only), `vocals` or `original` (sound)."""
         meta = state.workspace.episodes.get(episode)
         if meta is None or kind not in ("video", "vocals", "original"):
-            raise HTTPException(404)
+            raise HTTPException(
+                404, say("找不到该剧集或请求的媒体轨道。", "episode or media track not found.")
+            )
         if not state.player(episode)["ready"]:
             raise HTTPException(
-                404, say("这一集的整集副本还没做好", "this episode's copy is not ready")
+                404,
+                say(
+                    "该集的整集播放副本尚未生成，暂时使用单句切片播放。",
+                    "this episode's whole-episode copy is not ready yet; using per-clip playback.",
+                ),
             )
         name = "video.mp4" if kind == "video" else f"{kind}.m4a"
         path = Path(meta["directory"]) / "app_media" / COPY_FOLDER / name
         if not path.is_file():
-            raise HTTPException(404)
+            raise HTTPException(
+                404,
+                say(
+                    f"缺少整集播放文件（{name}），可能该集未关联对应音视频轨道。",
+                    f"whole-episode media file ({name}) is missing; "
+                    "the episode may lack that track.",
+                ),
+            )
         return FileResponse(path)
 
     @app.get("/favicon.ico")

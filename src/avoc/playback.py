@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import contextlib
+import itertools
+import math
 import os
 import re
 import threading
@@ -98,16 +100,119 @@ class Playback:
                     )
                 )
             target.parent.mkdir(parents=True, exist_ok=True)
-            start = max(0.0, clip.start - context)
+            clip_start, clip_end = self.owner.clip_bounds(clip)
+            start = max(0.0, clip_start - context)
             if kind == "audio":
-                _cut_audio(Path(episode["vocals"]), start, clip.end + context, target)
+                vocals_path = Path(episode["vocals"])
+                if not vocals_path.is_file():
+                    raise FileNotFoundError(
+                        say(
+                            f"找不到人声音频文件：{vocals_path}。文件可能已被移动或删除，请确认路径或重新导入该集。",
+                            f"Vocal audio file not found: {vocals_path}. It may have been moved or "
+                            "deleted; verify the path or re-import this episode.",
+                        )
+                    )
+                _cut_audio(vocals_path, start, clip_end + context, target)
             else:
                 video = episode.get("video")
                 if not video:
-                    raise FileNotFoundError(say("这一集没有视频", "this episode has no video"))
-                end = clip.end + context + PICTURE_PAD
-                cut_video(Path(video), max(0.0, start - PICTURE_PAD), end, target)
+                    raise FileNotFoundError(
+                        say(
+                            "本集未关联视频文件，仅可播放人声音频。",
+                            "This episode has no video file linked.",
+                        )
+                    )
+                video_path = Path(video)
+                if not video_path.is_file():
+                    raise FileNotFoundError(
+                        say(
+                            f"找不到原始视频文件：{video_path}。"
+                            "视频可能已被移动或重命名，请运行 avoc set-video 更新路径。",
+                            f"Source video file not found: {video_path}. It may have been moved or "
+                            "renamed; run `avoc set-video` to update its path.",
+                        )
+                    )
+                end = clip_end + context + PICTURE_PAD
+                cut_video(video_path, max(0.0, start - PICTURE_PAD), end, target)
         return target
+
+    def invalidate(self, clip_id: str) -> None:
+        """Delete cached per-line media cuts for a clip after its boundaries change."""
+        clip = self.workspace.by_id.get(clip_id)
+        if clip is None or not SAFE_ID.fullmatch(clip_id):
+            return
+        episode = self.workspace.episodes.get(clip.episode)
+        if episode is None:
+            return
+        folder = Path(episode["directory"]) / "app_media"
+        if not folder.is_dir():
+            return
+        for kind in ("audio", "video"):
+            for context in (0, *CONTEXT_SECONDS):
+                name = media_name(kind, clip_id, context, PICTURE_PAD)
+                path = folder / name
+                lock = self._cutting.get(name)
+                if lock is not None:
+                    with lock, contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
+                else:
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
+
+    def waveform(self, clip_id: str, pad: float = 2.0, bins: int = 200) -> dict[str, Any]:
+        """Peak amplitude envelope of the separated vocals around a clip, for the trim editor."""
+        import numpy as np
+        import soundfile as sf
+
+        with self.lock:
+            clip = self.workspace.by_id.get(clip_id)
+            if clip is None:
+                raise KeyError(clip_id)
+            episode = self.workspace.episodes[clip.episode]
+            clip_start, clip_end = self.owner.clip_bounds(clip)
+            orig_start, orig_end = clip.start, clip.end
+            analysis_path = Path(episode["analysis"])
+            vocals_path = Path(episode["vocals"])
+
+        audio_path = analysis_path if analysis_path.is_file() else vocals_path
+        if not audio_path.is_file():
+            raise FileNotFoundError(
+                say(
+                    f"找不到该集的人声音频文件（{audio_path}），无法生成波形。"
+                    "文件可能已被移动或删除。",
+                    f"Episode vocal audio file not found ({audio_path}), "
+                    "so the waveform cannot be loaded. "
+                    "The file may have been moved or deleted.",
+                )
+            )
+        info = sf.info(str(audio_path))
+        rate = int(info.samplerate)
+        duration = float(info.frames) / float(rate) if rate > 0 else 0.0
+        pad_val = float(pad) if math.isfinite(pad) else 2.0
+        pad_val = max(0.5, min(pad_val, 10.0))
+        bins = max(40, min(int(bins), 400))
+        win_start = max(0.0, min(orig_start, clip_start) - pad_val)
+        win_end = min(duration, max(orig_end, clip_end) + pad_val)
+        first = max(0, min(int(info.frames), int(win_start * rate)))
+        last = max(first, min(int(info.frames), int(win_end * rate)))
+        if last > first:
+            data, _ = sf.read(
+                str(audio_path), start=first, stop=last, dtype="float32", always_2d=True
+            )
+            mono = np.abs(data).max(axis=1) if len(data) else np.zeros(1, dtype="float32")
+        else:
+            mono = np.zeros(1, dtype="float32")
+        edges = np.linspace(0, len(mono), bins + 1, dtype=int)
+        raw = [float(mono[a:b].max()) if b > a else 0.0 for a, b in itertools.pairwise(edges)]
+        peak = max(raw) or 1.0
+        peaks = [round(v / peak, 3) for v in raw]
+        return {
+            "clip": clip_id,
+            "window_start": round(win_start, 3),
+            "window_end": round(win_end, 3),
+            "episode_duration": round(duration, 3),
+            "peaks": peaks,
+        }
 
     def prefetch(self, clip_id: str, seconds: float = PREFETCH_SECONDS) -> int:
         """Queue the dialogue lines of the same episode for background cutting, both video and

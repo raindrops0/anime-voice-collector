@@ -9,6 +9,7 @@ Press `?` in the app to see the same list. What each label means is in [Labeling
 | J / ↓, K / ↑ | Next line, previous line |
 | Space | Replay this line from the start; clicking the selected line again does the same |
 | L | More context: step through none, 5 seconds on each side, and 15. It stays when you move to another line |
+| T | Trim the current line: adjust its start and end times on the waveform or edit its exported text |
 | R | Hear a reference line of the machine's top guess |
 | G / S / O / E | Go to Groups / Scenes / Characters / Export |
 

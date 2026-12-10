@@ -101,15 +101,25 @@ def _load_redimnet2(device: str) -> Extractor:
 
 
 def _load_wespeaker(device: str) -> Extractor:
+    import importlib
+
     import numpy as np
     import torch
     from huggingface_hub import hf_hub_download
-    from pyannote.audio.pipelines.speaker_verification import PretrainedSpeakerEmbedding
+
+    try:
+        mod = importlib.import_module("pyannote.audio.pipelines.speaker_verification")
+        embedding_cls = mod.PretrainedSpeakerEmbedding
+    except ImportError as exc:
+        raise RuntimeError(
+            "wespeaker-resnet293 requires the optional `pyannote-audio` package "
+            "(install it with `uv pip install pyannote-audio`)"
+        ) from exc
 
     onnx = hf_hub_download(repo_id=WESPEAKER_REPO, filename=WESPEAKER_ONNX)
     # onnxruntime-gpu is broken on this machine, so do not pass cuda in.
     # See the notes at the top of this module.
-    model = PretrainedSpeakerEmbedding(onnx, device=torch.device("cpu"))
+    model = embedding_cls(onnx, device=torch.device("cpu"))
 
     def extract(mono: Any) -> Any:
         # pyannote needs a 3-D shape: (batch, channel, samples)

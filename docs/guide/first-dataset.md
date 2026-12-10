@@ -28,7 +28,7 @@ A workspace with no episodes opens on the "Add an episode" form.
 
 1. At the top, choose **What the voices are for**. "Read text aloud (GPT-SoVITS and such)" keeps both ways open; "Sound only (RVC and such)" also accepts a translation as the main subtitles, but such episodes can never give text. This is chosen once per workspace.
 2. Pick the video, the main subtitles and, if you like, the secondary subtitles with "Browse…", or paste their paths.
-3. Leave the offset empty to have it measured (needs the [Hugging Face token](install.md#hugging-face-token-for-automatic-timing)), or type it.
+3. Leave the offset empty to have it measured automatically ([automatic subtitle timing](install.md#automatic-subtitle-timing)), or type it.
 4. Press **Start**.
 
 It separates the voices from the music, cuts one clip per subtitle line and computes voiceprints, which describe each voice so clips can be compared. One episode took about 12 minutes on an RTX 4060 Laptop GPU. You can close the dialog and keep working while it runs. To add a whole season in one go, pick "Several, one after another" ([adding episodes](../features/adding-episodes.md)).

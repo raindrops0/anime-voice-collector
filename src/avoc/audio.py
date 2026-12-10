@@ -8,16 +8,17 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 import soundfile as sf
 
 SEPARATION_MODEL = "mel_band_roformer_kim_ft2_bleedless_unwa.ckpt"
 MODELS_DIR = Path("models")
 """Where the voice separation model is kept: `models` in the folder avoc was started in."""
-DIARIZATION_MODEL = "pyannote/speaker-diarization-community-1"
 PRECISIONS = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 ANALYSIS_SAMPLE_RATE = 16000
+VAD_THRESHOLD = 0.3
+VAD_MIN_SILENCE_MS = 300
+VAD_SPEECH_PAD_MS = 120
 
 
 @dataclass(frozen=True)
@@ -231,31 +232,26 @@ def make_analysis_copy(src: Path, dst: Path) -> None:
     )
 
 
-def diarize(wav: Path, device: str, max_speakers: int | None = None) -> Any:
-    """Split audio into segments and identify the speakers. Returns pyannote's DiarizeOutput.
+def detect_speech(wav: Path) -> list[tuple[float, float]]:
+    """Find speech intervals in a 16 kHz mono WAV file using Silero VAD.
 
-    The waveform is read into memory here and passed in, instead of giving the pipeline a file path.
-    A file path makes pyannote decode through torchcodec, and on Windows torchcodec needs FFmpeg's
-    shared libraries (DLLs). This machine only has the static build ffmpeg.exe, so loading fails
-    with libtorchcodec_core*.dll errors. Decoding is done by our own ffmpeg command line instead, so
-    this pitfall does not come up.
+    Runs on CPU with no Hugging Face token or gated-model login required. Returns `(start, end)`
+    tuples in seconds.
     """
     import torch
-    from pyannote.audio import Pipeline
-    from pyannote.audio.pipelines.utils.hook import ProgressHook
+    from silero_vad import get_speech_timestamps, load_silero_vad
 
-    pipeline = Pipeline.from_pretrained(DIARIZATION_MODEL, token=True)
-    if pipeline is None:
-        raise RuntimeError(
-            f"{DIARIZATION_MODEL} failed to load. Most likely you have not accepted "
-            "its terms of use on its web page, "
-            "or your token does not have permission to read gated repositories"
-        )
-    pipeline.to(torch.device(device))
-
-    samples, sample_rate = sf.read(str(wav), dtype="float32", always_2d=True)
-    waveform = torch.from_numpy(samples).T  # pyannote expects (channels, samples)
-    audio = {"waveform": waveform, "sample_rate": int(sample_rate), "uri": wav.stem}
-
-    with ProgressHook() as hook:
-        return pipeline(audio, max_speakers=max_speakers, hook=hook)
+    samples, sample_rate = sf.read(str(wav), dtype="float32")
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    model = load_silero_vad()
+    timestamps = get_speech_timestamps(
+        torch.from_numpy(samples),
+        model,
+        sampling_rate=int(sample_rate),
+        threshold=VAD_THRESHOLD,
+        min_silence_duration_ms=VAD_MIN_SILENCE_MS,
+        speech_pad_ms=VAD_SPEECH_PAD_MS,
+        return_seconds=True,
+    )
+    return [(float(s["start"]), float(s["end"])) for s in timestamps]

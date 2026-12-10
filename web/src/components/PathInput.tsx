@@ -7,7 +7,7 @@ import { tr } from "../language";
 import type { Toast } from "../toast";
 
 /* What the box takes. The file window shows only files of this kind at first. */
-export type PathKind = "video" | "subtitles" | "folder";
+export type PathKind = "video" | "subtitles" | "audio" | "folder";
 
 interface PathInputProps {
   kind: PathKind;

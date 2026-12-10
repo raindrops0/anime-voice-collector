@@ -20,53 +20,53 @@ export type LabelText = Record<string, string>;
 export const statusText = (status: Status) =>
   ({
     confirmed: tr("已确认", "Confirmed"),
-    auto: tr("机器很自信", "Confident"),
-    review: tr("不自信", "Not confident"),
-    unlabeled: tr("机器还没猜", "Not guessed yet"),
-    skipped: tr("太短，已忽略", "Too short, ignored"),
+    auto: tr("高置信度", "Confident"),
+    review: tr("低置信度", "Not confident"),
+    unlabeled: tr("未预测", "Not guessed yet"),
+    skipped: tr("过短（已忽略）", "Too short, ignored"),
     ignored: tr("已忽略", "Ignored"),
-    likely_low: tr("可能质量低，先放一边", "Maybe low quality, set aside"),
+    likely_low: tr("疑似低质量（已搁置）", "Maybe low quality, set aside"),
   })[status];
 
 /* The labels stay plain; the exact rules are in the hints, for those who want them. */
 export const noVoiceprintTip = () =>
   tr(
-    "短于 0.5 秒的台词算不出声纹（机器用来认声音的一组数字），所以机器不猜",
+    "短于 0.5 秒的片段无法提取声纹，因此模型不做预测",
     "A line shorter than 0.5 seconds has no voiceprint (the numbers the machine uses to recognize a voice), so the machine makes no guess",
   );
 export const skippedTip = () =>
   tr(
-    "规则：短于 1 秒，或者台词不超过 2 个音节（比如「あっ」「うおーっ」），一般对训练用处不大，默认忽略，不算要处理的。想要的话也可以标：标了就和别的台词一样导出、用来训练，标成质量低的照样不导出",
+    "规则：短于 1 秒，或台词不超过 2 个音节（如「あっ」「うおーっ」），通常对训练帮助不大，默认忽略且不计入待处理。手动标注后可照常参与训练与导出，标为低质量则不导出",
     "Rule: shorter than 1 second, or at most 2 syllables of text (such as あっ or うおーっ): usually of little use for training, so ignored by default and not work to do. You can still label one: then it is exported and used for training like any other line, and low quality is still left out",
   );
 
 export const ignoredTip = () =>
   tr(
-    "听不出是谁（比如路人由目标角色的声优配音），就先放一边：不拿来训练，不导出，也不算要处理的。按 Backspace 可以取消",
+    "无法判断说话人时（例如路人由目标角色声优配音），可先搁置：不参与训练、不导出，也不计入待处理。按 Backspace 可取消",
     "When you cannot tell who it is (such as a passer-by voiced by a target's voice actor), set it aside: not used for training, not exported, and not work to do. Backspace takes it back",
   );
 
 export const likelyLowTip = () =>
   tr(
-    "机器判断这句很可能质量低（背景音重、几个人同时说话之类），先放一边，不算要处理的，也不会被当成机器很自信的导出。机器判错了的话，照常标人就行",
+    "模型判断该片段很可能质量较低（如背景音重、多人同时说话），已自动搁置：不计入待处理，也不会作为高置信度结果导出。若模型误判，照常标注即可",
     "The machine finds this line very likely low quality (loud background, several people at once and so on), so it is set aside: not work to do, and not exported as a confident guess. If the machine is wrong, just label the character as usual",
   );
 
 export const lowHintTip = (p: number) =>
   tr(
-    `机器估计有 ${Math.round(p * 100)}% 的可能质量低。它是从你标的「质量低」学的，只是提醒，要不要标由你定`,
+    `模型估计该片段有 ${Math.round(p * 100)}% 的概率质量较低。该提示由你的「质量低」标注学习而来，仅供参考，最终由你决定`,
     `The machine puts the chance of low quality at ${Math.round(p * 100)}%. It learns from the lines you marked low quality; it is only a hint, and the call is yours`,
   );
 
 export const optionalTip = () =>
   tr(
-    "可选，能帮机器学：不算在橙色数字里。标了这些，机器下次猜人、猜质量会更准",
+    "可选，有助于模型学习：不计入橙色待处理数。标注这些片段可提升后续说话人与质量预测的准确度",
     "Optional, helps the machine learn: not in the orange count. Labeling them makes the machine's next guesses of who it is, and of low quality, better",
   );
 
 export const maybeLowTip = () =>
   tr(
-    "没人标过、机器估计可能质量低的台词（背景音重、几个人同时说话之类），包括它已经先放一边的。不算要处理的，不会被一键确认；判错了的话照常标人就行",
+    "未标注且模型估计可能质量较低的片段（如背景音重、多人同时说话），包含已自动搁置的条目。不计入待处理，也不会被一键确认；若误判照常标注即可",
     "Lines nobody labeled that the machine thinks may be low quality (loud background, several people at once and so on), including the ones it set aside. Not work to do, and never confirmed at once; if it is wrong, just label the character as usual",
   );
 

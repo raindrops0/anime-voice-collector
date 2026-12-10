@@ -12,6 +12,7 @@ from avoc.contracts import (
     AcceptBody,
     AddBody,
     ChangesBody,
+    EditClipBody,
     ExportBody,
     LabelBody,
     RevertBody,
@@ -122,6 +123,15 @@ class Operations:
             if body.new_name is not None:
                 return ws.change(lambda: ws.store.rename_role(body.name, body.new_name or ""))
             return ws.change(lambda: self._update_role(body))
+        if operation == "edit_clip":
+            edit_body = EditClipBody.model_validate(payload)
+            return ws.edit_clip(
+                edit_body.clip,
+                start=edit_body.start,
+                end=edit_body.end,
+                text=edit_body.text,
+                reset=edit_body.reset,
+            )
         if operation in ("undo", "revert"):
             report: dict[str, Any] = {"skipped": [], "kept": 0}
 
@@ -170,7 +180,7 @@ class Operations:
                     "This episode name is already in use; resume its saved job instead"
                 )
             record = {**add.model_dump(), "name": name}
-            for key in ("video", "subtitles", "display_subtitles"):
+            for key in ("video", "subtitles", "display_subtitles", "vocals"):
                 if record[key]:
                     record[key] = str(clean_path(record[key]).resolve())
             return ws.jobs.create("add", record, ws.store._db)

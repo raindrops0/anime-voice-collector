@@ -1,9 +1,16 @@
 import { cn } from "cn";
-import { useEffect, useRef, useState, type RefObject, type SyntheticEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+  type SyntheticEvent,
+} from "react";
 import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
-import { media, mediaProblem, type Clip, type Roles } from "../api";
+import { media, mediaProblem, type Clip, type Roles, type Summary } from "../api";
 import {
   IGNORED,
   ignoredTip,
@@ -14,11 +21,12 @@ import {
   OTHER,
   type LabelText,
 } from "../clips";
-import { pct, stamp } from "../format";
+import { pct } from "../format";
 import { tr } from "../language";
 import { needsText } from "../purpose";
 import { CONTEXTS, playLog, SPEEDS, type Player, type Sound } from "../playback";
 import { EpisodePlayer } from "./EpisodePlayer";
+import { WaveformTimeline } from "./WaveformTimeline";
 import { Avatar } from "./Avatar";
 import { Chip, LowButton } from "./Chip";
 import { Choice } from "./Choice";
@@ -87,6 +95,9 @@ interface StageProps {
   onAvatar: (name: string) => void;
   onNewRole: () => void;
   onClear: () => void;
+  trimSignal: number;
+  onClipEdited: (clip: Clip, state: Summary) => void;
+  onError: (msg: string) => void;
   context: number;
   setContext: (context: number) => void;
   /* Seconds of picture before and after the line, with the vocals muted there (see Summary.picture_pad). */
@@ -117,6 +128,9 @@ export function Stage({
   onAvatar,
   onNewRole,
   onClear,
+  trimSignal,
+  onClipEdited,
+  onError,
   context,
   setContext,
   pad,
@@ -128,7 +142,8 @@ export function Stage({
   const waits = dock.filter((n) => waiting[n]);
   const few = waits.filter((n) => waiting[n].lines < minLabels);
   const lonely = waits.some((n) => !waiting[n].others);
-  const line = `${clip?.id}-${sound}-${context}`;
+  const cutVersion = clip ? `${clip.start}-${clip.end}` : undefined;
+  const line = `${clip?.id}-${clip?.start}-${clip?.end}-${sound}-${context}`;
   /* How many times "Cut again" was pressed on this line. Only this line asks for a fresh cut. */
   const [retry, setRetry] = useState<{ for: string; times: number } | null>(null);
   const fresh = retry?.for === line ? retry.times : 0;
@@ -145,7 +160,7 @@ export function Stage({
   const fail = (kind: "video" | "audio") => {
     const at = shown;
     setStatus({ for: at, problem: "" });
-    mediaProblem(media(kind, clip!.id, context))
+    mediaProblem(media(kind, clip!.id, mediaContext, fresh, cutVersion))
       .catch(() => null)
       .then((reason) =>
         setStatus((s) =>
@@ -155,7 +170,7 @@ export function Stage({
                 problem:
                   reason ??
                   tr(
-                    "切好的文件坏了，浏览器放不了",
+                    "切片文件损坏，浏览器无法播放",
                     "The cut file is broken, so the browser cannot play it",
                   ),
               }
@@ -185,7 +200,24 @@ export function Stage({
   /* Starts the vocals when the picture reaches the line (see `follow`). */
   const voiceTimer = useRef(0);
   useEffect(() => () => clearTimeout(voiceTimer.current), [shown]);
-  /* On a new clip the player resets its speed to defaultPlaybackRate, so set both. */
+  const [draftRange, setDraftRange] = useState<{
+    forId: string;
+    start: number;
+    end: number;
+  } | null>(null);
+  const activeRange =
+    clip && draftRange?.forId === clip.id
+      ? { start: draftRange.start, end: draftRange.end }
+      : undefined;
+  const needsWiderCut =
+    !fromCopy &&
+    !!clip &&
+    !!activeRange &&
+    (activeRange.start < clip.start - context - 1e-4 ||
+      activeRange.end > clip.end + context + 1e-4);
+  const mediaContext = needsWiderCut ? Math.max(context, 5) : context;
+  const cutKey = `${shown}-${mediaContext}`;
+  /* On a new clip or wider cut the player resets its speed to defaultPlaybackRate, so set both. */
   useEffect(() => {
     for (const el of [mediaRef.current, audioRef.current]) {
       if (el) {
@@ -193,26 +225,88 @@ export function Stage({
         el.playbackRate = speed;
       }
     }
-  }, [speed, shown]);
+  }, [speed, cutKey]);
+  const clipOrigin = clip ? Math.max(0, clip.start - mediaContext - (hasVideo ? pad : 0)) : 0;
+  const playStart = activeRange ? activeRange.start : clip ? Math.max(0, clip.start - context) : 0;
+  const playEnd = activeRange ? activeRange.end : clip ? clip.end + context : 0;
+  const pendingCutSeek = useRef<{ time: number; play: boolean } | null>(null);
+  const recentCutSeek = useRef<{ time: number; play: boolean; at: number } | null>(null);
+  /* If cutKey just changed right after seek() (e.g. first nudge widened mediaContext), carry the seek over. */
+  useEffect(() => {
+    const recent = recentCutSeek.current;
+    if (!recent || performance.now() - recent.at > 150) return;
+    recentCutSeek.current = null;
+    pendingCutSeek.current = { time: recent.time, play: recent.play };
+  }, [cutKey]);
+  const handleDraftRange = useCallback(
+    (range: { start: number; end: number } | null) => {
+      if (!clip) return;
+      setDraftRange(range ? { forId: clip.id, ...range } : null);
+    },
+    [clip],
+  );
   useEffect(() => {
     if (fromCopy) return;
     playerRef.current = {
       replay: () => {
         const p = mediaRef.current;
         if (!p) return;
-        p.currentTime = 0;
+        cutEndedAt.current = null;
+        const target = Math.max(0, playStart - clipOrigin);
+        p.currentTime = Number.isFinite(p.duration)
+          ? Math.min(target, Math.max(0, p.duration - 0.01))
+          : target;
         p.play().catch(() => {});
       },
       pause: () => mediaRef.current?.pause(),
       frame: () => (mediaRef.current instanceof HTMLVideoElement ? mediaRef.current : null),
+      time: () => {
+        const p = mediaRef.current;
+        if (!p || p.readyState < HTMLMediaElement.HAVE_METADATA) return null;
+        if (p.paused && cutEndedAt.current !== null) return cutEndedAt.current;
+        return clipOrigin + p.currentTime;
+      },
+      seek: (episodeTime: number, play = false) => {
+        cutEndedAt.current = null;
+        recentCutSeek.current = { time: episodeTime, play, at: performance.now() };
+        const p = mediaRef.current;
+        if (!p || p.readyState < HTMLMediaElement.HAVE_METADATA) {
+          pendingCutSeek.current = { time: episodeTime, play };
+          return;
+        }
+        const rel = Math.max(0, episodeTime - clipOrigin);
+        p.currentTime = Number.isFinite(p.duration)
+          ? Math.min(rel, Math.max(0, p.duration - 0.01))
+          : rel;
+        if (play) p.play().catch(() => {});
+        else p.pause();
+      },
     };
-  }, [fromCopy, playerRef]);
+  }, [fromCopy, playerRef, clipOrigin, playStart]);
+  const hasDraftRange = !!activeRange;
+  const cutEndedAt = useRef<number | null>(null);
+  /* In per-clip mode with an active draft range (e.g. using the ±5s context cut), stop cleanly at playEnd. */
+  useEffect(() => {
+    if (fromCopy || !hasDraftRange) return;
+    let frame = 0;
+    const watch = () => {
+      const p = mediaRef.current;
+      if (p && !p.paused && clipOrigin + p.currentTime >= playEnd - 0.02) {
+        cutEndedAt.current = playEnd;
+        p.pause();
+        audioRef.current?.pause();
+      }
+      frame = requestAnimationFrame(watch);
+    };
+    frame = requestAnimationFrame(watch);
+    return () => cancelAnimationFrame(frame);
+  }, [fromCopy, hasDraftRange, clipOrigin, playEnd]);
 
   if (!clip) {
     return (
       <aside className={STAGE}>
         <div className={SCREEN} data-tour="player">
-          <div className={WAIT}>{tr("在右边选一句台词", "Pick a line on the right")}</div>
+          <div className={WAIT}>{tr("请在右侧选择一条台词", "Pick a line on the right")}</div>
         </div>
       </aside>
     );
@@ -221,7 +315,25 @@ export function Stage({
   /* With vocals only, the picture plays muted and the separated vocals play instead, following the picture's
      play, pause and seek. The vocals' cut is the line itself; the picture's starts `lead` seconds earlier (`pad`,
      or less at the episode's very start), so the vocals wait that long and end that much before the picture. */
-  const lead = Math.max(0, clip.start - context) - Math.max(0, clip.start - context - pad);
+  const lead =
+    Math.max(0, clip.start - mediaContext) - Math.max(0, clip.start - mediaContext - pad);
+  const applyPendingCutSeek = (p: HTMLMediaElement) => {
+    const req = pendingCutSeek.current;
+    if (req) {
+      pendingCutSeek.current = null;
+      const rel = Math.max(0, req.time - clipOrigin);
+      p.currentTime = Number.isFinite(p.duration)
+        ? Math.min(rel, Math.max(0, p.duration - 0.01))
+        : rel;
+      if (req.play) p.play().catch(() => {});
+      else p.pause();
+    } else if (needsWiderCut) {
+      const rel = Math.max(0, playStart - clipOrigin);
+      p.currentTime = Number.isFinite(p.duration)
+        ? Math.min(rel, Math.max(0, p.duration - 0.01))
+        : rel;
+    }
+  };
   const follow = (e: SyntheticEvent<HTMLVideoElement>) => {
     const voice = audioRef.current;
     clearTimeout(voiceTimer.current);
@@ -252,11 +364,12 @@ export function Stage({
           <>
             {!hasVideo && (
               <div className={WAIT}>
-                {tr("这一集没有视频，只有人声", "This episode has no video, only vocals")}
+                {tr("本集未关联视频，仅提供人声音频", "This episode has no video, only vocals")}
               </div>
             )}
             <EpisodePlayer
               clip={clip}
+              range={activeRange}
               hasVideo={hasVideo}
               sound={sound}
               context={context}
@@ -275,12 +388,13 @@ export function Stage({
               ref={(el) => {
                 mediaRef.current = el;
               }}
-              key={shown}
+              key={cutKey}
               className="block size-full cursor-pointer object-contain"
-              src={media("video", clip.id, context, fresh)}
+              src={media("video", clip.id, mediaContext, fresh, cutVersion)}
               autoPlay
               playsInline
               muted={vocals}
+              onLoadedMetadata={(e) => applyPendingCutSeek(e.currentTarget)}
               onCanPlay={ready}
               onError={() => fail("video")}
               onClick={(e) => {
@@ -288,6 +402,7 @@ export function Stage({
                 else e.currentTarget.pause();
               }}
               onPlay={(e) => {
+                cutEndedAt.current = null;
                 setPlayingFor(shown);
                 follow(e);
               }}
@@ -301,8 +416,8 @@ export function Stage({
             {vocals && (
               <audio
                 ref={audioRef}
-                key={`v-${shown}`}
-                src={media("audio", clip.id, context, fresh)}
+                key={`v-${cutKey}`}
+                src={media("audio", clip.id, mediaContext, fresh, cutVersion)}
                 preload="auto"
                 onError={() => fail("audio")}
               ></audio>
@@ -311,16 +426,17 @@ export function Stage({
         ) : (
           <>
             <div className={WAIT}>
-              {tr("这一集没有视频，只有人声", "This episode has no video, only vocals")}
+              {tr("本集未关联视频，仅提供人声音频", "This episode has no video, only vocals")}
             </div>
             <audio
               ref={(el) => {
                 audioRef.current = el;
                 mediaRef.current = el;
               }}
-              key={shown}
-              src={media("audio", clip.id, context, fresh)}
+              key={cutKey}
+              src={media("audio", clip.id, mediaContext, fresh, cutVersion)}
               autoPlay
+              onLoadedMetadata={(e) => applyPendingCutSeek(e.currentTarget)}
               onCanPlay={ready}
               onError={() => fail("audio")}
               onEnded={onEnded}
@@ -354,15 +470,15 @@ export function Stage({
           <Spinner className="size-[22px] text-neutral-300" />
         </div>
         {problem !== undefined && (
-          <div className={cn(WAIT, "bg-black/75 text-center text-[13px] text-neutral-300")}>
-            <div>
-              <div>{tr("这一句放不了", "This line cannot play")}</div>
-              <div className="mx-4 mt-1 mb-2.5 text-xs text-neutral-500">
-                {problem || tr("正在查原因…", "Finding out why…")}
+          <div className={cn(WAIT, "bg-black/80 p-4 text-center text-[13px] text-neutral-200")}>
+            <div className="max-w-full">
+              <div className="font-medium">{tr("无法播放该片段", "This line cannot play")}</div>
+              <div className="mx-auto mt-1.5 mb-3 max-w-[95%] text-xs leading-relaxed break-all text-neutral-400">
+                {problem || tr("正在排查原因…", "Finding out why…")}
               </div>
               <Tip
                 text={tr(
-                  "丢掉存好的片段，从原视频重新切",
+                  "清除缓存切片并从原视频重新切分",
                   "Throw away the saved clip and cut it again from the original",
                 )}
               >
@@ -372,7 +488,7 @@ export function Stage({
                   className="border-neutral-600 bg-neutral-800 text-neutral-100 hover:bg-neutral-700 hover:text-neutral-100 dark:border-neutral-600 dark:bg-neutral-800 dark:hover:bg-neutral-700"
                   onClick={() => setRetry({ for: line, times: fresh + 1 })}
                 >
-                  {tr("重新切一次", "Cut again")}
+                  {tr("重新切片", "Cut again")}
                 </Button>
               </Tip>
             </div>
@@ -394,7 +510,7 @@ export function Stage({
         )}
         <Tip
           text={tr(
-            "播放速度，点一下就用这个速度从头放；参考音也一样快",
+            "播放倍速，点击后将以所选速度从头播放（参考音频同步生效）",
             "Playback speed: a click plays the line again from the start at that speed. Reference clips use it too",
           )}
         >
@@ -420,10 +536,40 @@ export function Stage({
           </span>
         </Tip>
       </div>
+      {/* Context extension sits directly with the other playback options (track & speed). */}
+      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+        <Tip
+          text={tr(
+            "无法判断说话人时，可扩展前后上下文范围。选择会持续生效直至手动更改",
+            "When you can't tell who it is, play more on each side. Your choice stays until you change it",
+          )}
+        >
+          <span className="inline-flex items-center gap-1.5">
+            {tr("上下文扩展", "More context")}
+            <Choice
+              small
+              value={context}
+              options={CONTEXTS.map(
+                (c) => [c, c ? tr(`±${c} 秒`, `±${c} s`) : tr("关闭", "None")] as const,
+              )}
+              onPick={setContext}
+            />
+            <Kbd>L</Kbd>
+          </span>
+        </Tip>
+      </div>
+      <WaveformTimeline
+        clip={clip}
+        playerRef={playerRef}
+        toggleSignal={trimSignal}
+        onDraftRange={handleDraftRange}
+        onSaved={onClipEdited}
+        onError={onError}
+      />
       <div className="mx-0.5 mt-2.5 mb-1 min-h-7 text-[19px] leading-normal">
         {clip.text || (
           <span className="text-muted-foreground">
-            {tr("（字幕里没有这句的文字）", "(no text for this line in the subtitles)")}
+            {tr("（无字幕文本）", "(no text for this line in the subtitles)")}
           </span>
         )}
       </div>
@@ -435,35 +581,11 @@ export function Stage({
         </Tip>
       )}
       <SpokenLine clip={clip} />
-      <div className="flex flex-wrap items-center gap-2.5 text-xs text-muted-foreground tabular-nums">
-        <span>{clip.episode}</span>
-        <span>{stamp(clip.start)}</span>
-        <span>{tr(`${clip.duration.toFixed(2)} 秒`, `${clip.duration.toFixed(2)} s`)}</span>
-        <Tip
-          text={tr(
-            "看不出是谁时，前后各多放一些。选好的会一直用到你改回来",
-            "When you can't tell who it is, play more on each side. Your choice stays until you change it",
-          )}
-        >
-          <span className="inline-flex items-center gap-1.5">
-            {tr("多放前后文", "More context")}
-            <Choice
-              small
-              value={context}
-              options={CONTEXTS.map(
-                (c) => [c, c ? tr(`±${c} 秒`, `±${c} s`) : tr("不多放", "None")] as const,
-              )}
-              onPick={setContext}
-            />
-            <Kbd>L</Kbd>
-          </span>
-        </Tip>
-      </div>
 
       {label ? (
         <>
           <div className={ASK}>
-            {label === IGNORED ? tr("已经忽略", "Ignored") : tr("已经确认", "Confirmed")}
+            {label === IGNORED ? tr("已忽略", "Ignored") : tr("已确认", "Confirmed")}
           </div>
           <div
             className={cn(
@@ -478,7 +600,7 @@ export function Stage({
               ignored={label === IGNORED}
               size="lg"
               onClick={!isOther && hasVideo ? () => onAvatar(label) : null}
-              title={tr("从画面里截一块当头像", "Crop an avatar from the picture")}
+              title={tr("从当前视频帧截取头像", "Crop an avatar from the picture")}
             />
             {/* The name and "Clear label" share the top row, so the note below gets the full width. */}
             <div className="min-w-0 flex-1">
@@ -496,19 +618,19 @@ export function Stage({
                 </div>
                 <Tip
                   text={tr(
-                    "清掉这句的标签，回到机器的猜测",
+                    "清除当前标签，恢复模型预测",
                     "Clear this line's label and go back to the machine's guess",
                   )}
                 >
                   <Button variant="ghost" size="sm" className="-mr-1.5 text-xs" onClick={onClear}>
-                    {tr("清掉标签", "Clear label")} <Kbd>Backspace</Kbd>
+                    {tr("清除标签", "Clear label")} <Kbd>Backspace</Kbd>
                   </Button>
                 </Tip>
               </div>
               <div className="mt-0.5 text-xs">
                 {withKeys(
                   tr(
-                    "要改的话，直接按别的数字键或在下面选；[Shift] + 数字是质量低",
+                    "如需修改，请按对应数字键或在下方重新选择；[Shift] + 数字键标记为低质量",
                     "To change it, press another number key or pick below. [Shift] + number means low quality",
                   ),
                 )}
@@ -520,14 +642,14 @@ export function Stage({
         <>
           <div className={ASK}>
             {clip.guess.length ? (
-              tr("这是谁？机器的猜测概率", "Who is this? The machine's guessed probabilities")
+              tr("说话人预测概率", "Who is this? The machine's guessed probabilities")
             ) : clip.voiced ? (
-              tr("这是谁？", "Who is this?")
+              tr("说话人", "Who is this?")
             ) : (
               <Tip text={noVoiceprintTip()}>
                 <span>
                   {tr(
-                    "这句太短，机器认不出是谁，请直接选人",
+                    "该片段过短，无法提取声纹，请手动指定说话人",
                     "This line is too short for the machine to tell who it is. Pick the character yourself",
                   )}
                 </span>
@@ -538,7 +660,7 @@ export function Stage({
             <div className={cn(STRANGER, "bg-warning/15 text-warning")}>
               {tr(
                 <>
-                  跟已经确认过的角色都不太像，可能是还没标过的人。是你要收集的人就按 <Kbd>N</Kbd>{" "}
+                  与已确认角色的声纹差距较大，可能是新角色。如需收集此角色，请按 <Kbd>N</Kbd>{" "}
                   新建目标，名字以后再起也行；不是就按 <Kbd>Q</Kbd>。
                 </>,
                 <>
@@ -556,9 +678,9 @@ export function Stage({
               >
                 {tr(
                   <>
-                    机器估计这句有 {pct(clip.low)}{" "}
-                    的可能质量低，所以放进了「可能质量低」，不算要处理的。听着确实是的话，
-                    目标角色按 <Kbd>Shift</Kbd> + 数字标「质量低」。
+                    模型估计该片段有 {pct(clip.low)}{" "}
+                    的概率质量较低，因此归入「疑似低质量」，不计入待处理。若确认低质量， 目标角色按{" "}
+                    <Kbd>Shift</Kbd> + 数字标「质量低」。
                   </>,
                   <>
                     The machine puts the chance of low quality at {pct(clip.low)}, so the line is
@@ -574,7 +696,7 @@ export function Stage({
             <div className={cn(STRANGER, "border bg-muted text-muted-foreground")}>
               {tr(
                 <>
-                  机器还没开始猜 {waits.join("、")}。
+                  模型尚未开始预测 {waits.join("、")}。
                   {few.length > 0 &&
                     `一个角色确认满 ${minLabels} 句后才开始猜，现在${few.map((n) => `${n} 已确认 ${waiting[n].lines} 句`).join("，")}。`}
                   {lonely && (
@@ -601,7 +723,7 @@ export function Stage({
             <div className={cn(STRANGER, "border bg-muted text-muted-foreground")}>
               {tr(
                 <>
-                  机器现在只会在底部这几个角色里挑。都不是的话，要收集的人按 <Kbd>N</Kbd>{" "}
+                  模型当前只会在底栏这些角色中进行预测。若均不匹配，需收集的新角色请按 <Kbd>N</Kbd>{" "}
                   新建，别人按 <Kbd>Q</Kbd> 标「不是目标」；确认满 20
                   句后，它会自己提醒你哪句像新面孔。
                 </>,
@@ -651,7 +773,7 @@ export function Stage({
                       <div className="flex justify-end gap-1.5 @max-sm:col-[2/-1] @max-sm:row-start-2 @max-sm:justify-start">
                         <Tip
                           text={tr(
-                            "听这个角色确认过的一句",
+                            "试听该角色的已确认参考音频",
                             "Hear a confirmed line of this character",
                           )}
                         >

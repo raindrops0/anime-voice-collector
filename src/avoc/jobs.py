@@ -72,6 +72,8 @@ class Jobs:
                     shown = (
                         Path(body["display_subtitles"]) if body.get("display_subtitles") else None
                     )
+                    vocals = Path(body["vocals"]) if body.get("vocals") else None
+                    skip_sep = bool(body.get("skip_separation"))
                     if self.adding.state == "running":
                         self.adding._remember(
                             body["name"],
@@ -82,6 +84,8 @@ class Jobs:
                             body.get("spoken"),
                             shown,
                             job_id=job,
+                            vocals=vocals,
+                            skip_separation=skip_sep,
                         )
                         self.adding._queue([body["name"]])
                     else:
@@ -95,6 +99,8 @@ class Jobs:
                                 body.get("spoken"),
                                 shown,
                                 job_id=job,
+                                vocals=vocals,
+                                skip_separation=skip_sep,
                             )
                             self.adding.carry_on(body["name"])
                             return
@@ -107,6 +113,8 @@ class Jobs:
                             spoken=body.get("spoken"),
                             display_subtitles=shown,
                             job_id=job,
+                            vocals=vocals,
+                            skip_separation=skip_sep,
                         )
             except ValueError as exc:
                 db = connect(self.path)
@@ -273,6 +281,8 @@ def work(path: Path, job: str) -> None:
                 display_subtitles=Path(body["display_subtitles"])
                 if body.get("display_subtitles")
                 else None,
+                vocals=Path(body["vocals"]) if body.get("vocals") else None,
+                skip_separation=bool(body.get("skip_separation")),
             )
             db.execute("UPDATE state SET revision=revision+1 WHERE singleton=1")
         else:

@@ -130,7 +130,7 @@ export function SceneView({
   const items: PartItem<Part>[] = [
     {
       keys: DONE_PARTS,
-      label: tr("确认过的", "Confirmed"),
+      label: tr("已确认", "Confirmed"),
       count: DONE_PARTS.reduce((n, p) => n + count[p], 0),
       children: [
         one("clean", tr("干净", "Clean")),
@@ -139,18 +139,18 @@ export function SceneView({
     },
     {
       keys: WORK_PARTS,
-      label: tr("要处理的", "To do"),
+      label: tr("待处理", "To do"),
       count: WORK_PARTS.reduce((n, p) => n + count[p], 0),
       todo: true,
-      tip: tr("要你逐句选人的台词", "Lines that need you to pick the character, one by one"),
+      tip: tr("需要逐条确认说话人的片段", "Lines that need you to pick the character, one by one"),
       children: [one("unlabeled", statusText("unlabeled")), one("review", statusText("review"))],
       /* On the same line, past a divider: not work to do here, so To do does not tick it. */
       after: [
         one(
           "auto",
-          tr("很自信", "Confident"),
+          tr("高置信度", "Confident"),
           tr(
-            "不用逐句听；去「角色」视图按人核对",
+            "无需逐条复核；可在「角色」视图按角色集中核对",
             "No need to listen one by one; check them per character in the Characters view",
           ),
         ),
@@ -165,15 +165,15 @@ export function SceneView({
     },
     {
       keys: SKIP_PARTS,
-      label: tr("忽略的", "Ignored"),
+      label: tr("已忽略", "Ignored"),
       count: SKIP_PARTS.reduce((n, p) => n + count[p], 0),
       tip: tr(
-        "不算要处理的，也不会被当成机器很自信的导出",
+        "不计入待处理数量，也不会作为高置信度结果导出",
         "Not work to do, and not exported as confident guesses",
       ),
       children: [
-        one("rule", tr("太短", "Too short"), skippedTip()),
-        one("ignored", tr("你忽略的", "Ignored by you"), ignoredTip()),
+        one("rule", tr("过短", "Too short"), skippedTip()),
+        one("ignored", tr("手动忽略", "Ignored by you"), ignoredTip()),
       ],
     },
   ];
@@ -213,7 +213,7 @@ export function SceneView({
             className="shrink-0"
             onClick={toggleOnlyWork}
           >
-            {onlyWork ? tr("回到刚才勾的", "Back to my ticks") : tr("只看要处理的", "Only to do")}{" "}
+            {onlyWork ? tr("恢复先前筛选", "Back to my ticks") : tr("仅看待处理", "Only to do")}{" "}
             <Kbd>F</Kbd>
           </Button>
         </div>
@@ -228,7 +228,7 @@ export function SceneView({
               !loading &&
               shownCount > 0 &&
               tr(
-                `勾的部分共 ${shownCount} 句，${howLong(shownSeconds)}`,
+                `当前筛选共 ${shownCount} 条，${howLong(shownSeconds)}`,
                 `Ticked: ${lines(shownCount)}, ${howLong(shownSeconds)}`,
               )
             }
@@ -241,21 +241,21 @@ export function SceneView({
             <Spinner className="mx-auto size-6" />
           </Empty>
         ) : parts.size === 0 ? (
-          <Empty title={tr("什么都没勾", "Nothing ticked")}>
-            <p>{tr("在上面勾上要看的部分。", "Tick the parts you want to see above.")}</p>
+          <Empty title={tr("未勾选筛选条件", "Nothing ticked")}>
+            <p>{tr("请在上方勾选需要查看的类别。", "Tick the parts you want to see above.")}</p>
           </Empty>
         ) : onlyWork ? (
-          <Empty title={tr("这一集都处理完了", "This episode is done")}>
+          <Empty title={tr("本集已全部处理完成", "This episode is done")}>
             <p>
               {tr(
-                "在上面多勾几项可以回头翻看，或者去「角色」视图按人核对机器的判断。",
+                "可在上方勾选其他类别回顾，或前往「角色」视图按角色核对模型预测。",
                 "Tick more parts above to look back, or check the machine's calls per character in the Characters view.",
               )}
             </p>
           </Empty>
         ) : (
-          <Empty title={tr("勾的部分里没有台词", "No lines in the ticked parts")}>
-            <p>{tr("在上面多勾几项。", "Tick more parts above.")}</p>
+          <Empty title={tr("当前筛选条件下无匹配片段", "No lines in the ticked parts")}>
+            <p>{tr("请在上方勾选更多类别。", "Tick more parts above.")}</p>
           </Empty>
         ))}
       {scenes.map((s) => (

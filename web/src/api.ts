@@ -1,4 +1,4 @@
-import { currentLanguage } from "./language";
+import { currentLanguage, tr } from "./language";
 
 import type { Clip } from "./generated";
 import type { Job } from "./generated";
@@ -47,6 +47,7 @@ export interface HistoryEntry {
   low: number;
   not_low: number;
   rejects: number;
+  edits?: number;
   renamed: { from: string; to: string } | null;
   merged: { from: string; into: string } | null;
   created: string[];
@@ -130,26 +131,54 @@ export interface ExportResult {
 /* Every request says which language the page is in, so the server's messages come back in it too. */
 export async function call<T>(url: string, body?: unknown): Promise<T> {
   const lang = currentLanguage();
-  const response = await fetch(
-    url,
-    body === undefined
-      ? { headers: { "X-Language": lang } }
-      : {
-          method: "POST",
-          headers: { "Content-Type": "application/json", "X-Language": lang },
-          body: JSON.stringify(body),
-        },
-  );
+  let response: Response;
+  try {
+    response = await fetch(
+      url,
+      body === undefined
+        ? { headers: { "X-Language": lang } }
+        : {
+            method: "POST",
+            headers: { "Content-Type": "application/json", "X-Language": lang },
+            body: JSON.stringify(body),
+          },
+    );
+  } catch {
+    throw new TypeError(
+      tr(
+        "无法连接本地服务，请确认 avoc app 仍在运行。",
+        "Cannot reach the local server. Check that avoc app is still running.",
+      ),
+    );
+  }
   if (!response.ok) {
-    let detail = response.statusText;
+    let detail = "";
     try {
       const error = (await response.json()) as { detail?: string | { msg: string }[] };
       detail =
         typeof error.detail === "string"
           ? error.detail
-          : error.detail?.map((e) => e.msg).join("; ") || detail;
+          : error.detail?.map((e) => e.msg).join("; ") || "";
     } catch {
-      /* Not JSON: keep the status text. */
+      /* Not JSON: fall back to a plain status explanation. */
+    }
+    if (!detail) {
+      if (response.status === 404)
+        detail = tr(
+          "请求的资源不存在，请刷新页面后重试。",
+          "Requested resource was not found; refresh the page and retry.",
+        );
+      else if (response.status === 409)
+        detail = tr(
+          "工作区状态已发生变化，请刷新页面后重试。",
+          "Workspace state changed; refresh the page and retry.",
+        );
+      else if (response.status >= 500)
+        detail = tr(
+          `本地服务处理请求时出错（HTTP ${response.status}），请查看终端日志获取详情。`,
+          `Local server error (HTTP ${response.status}); check the terminal output for details.`,
+        );
+      else detail = response.statusText || `HTTP ${response.status}`;
     }
     throw new Error(sentence(detail));
   }
@@ -190,10 +219,11 @@ export type MediaKind = "audio" | "video";
 
 /* `fresh` throws away the saved cut and cuts again; a different number each time also keeps the browser from
    using its own saved copy. */
-export function media(kind: MediaKind, id: string, context = 0, fresh = 0) {
+export function media(kind: MediaKind, id: string, context = 0, fresh = 0, version?: string) {
   const query = new URLSearchParams();
   if (context) query.set("context", String(context));
   if (fresh) query.set("fresh", String(fresh));
+  if (version) query.set("v", version);
   const rest = query.size ? `?${query}` : "";
   return `/media/${kind}/${id}.${kind === "audio" ? "wav" : "mp4"}${rest}`;
 }
@@ -205,12 +235,25 @@ export const episodeMedia = (episode: string, kind: "video" | "vocals" | "origin
 /* Why a clip would not play: the server's message when it could not cut it, or null when it was cut but the
    file itself is broken. */
 export async function mediaProblem(url: string): Promise<string | null> {
-  const response = await fetch(url, { headers: { "X-Language": currentLanguage() } });
+  let response: Response;
+  try {
+    response = await fetch(url, { headers: { "X-Language": currentLanguage() } });
+  } catch {
+    return tr(
+      "无法连接本地服务，请确认 avoc app 仍在运行。",
+      "Cannot reach the local server. Check that avoc app is still running.",
+    );
+  }
   if (response.ok) return null;
   try {
     return sentence(((await response.json()) as { detail?: string }).detail || response.statusText);
   } catch {
-    return response.statusText;
+    return response.status >= 500
+      ? tr(
+          `本地服务切片失败（HTTP ${response.status}），请查看终端日志。`,
+          `Local server failed to cut media (HTTP ${response.status}); check the terminal log.`,
+        )
+      : response.statusText;
   }
 }
 

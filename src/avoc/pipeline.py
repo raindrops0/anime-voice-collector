@@ -14,7 +14,7 @@ from typing import Any
 from avoc import quality
 from avoc.embeddings.cache import load_embeddings as load_embeddings
 from avoc.embeddings.extract import FRONTIER, MIN_SECONDS, embed_segments
-from avoc.language import Words, say
+from avoc.language import say
 from avoc.project import (
     cache_dir,
     cache_signature,
@@ -31,36 +31,10 @@ from avoc.project import (
 from avoc.stages.captions import marked_note
 from avoc.stages.text_language import name_of
 
-TOKEN_PAGE = "https://huggingface.co/pyannote/speaker-diarization-community-1"
-TOKEN_SETTINGS = "https://huggingface.co/settings/tokens"
-TOKEN_HOWTO = Words(
-    f"登录 Hugging Face（没有账号就免费注册），在 {TOKEN_PAGE} 同意使用条款，"
-    f"在 {TOKEN_SETTINGS} 新建一个 Read 类型的令牌，再在 avoc 的文件夹里运行 uv run hf auth login"
-    "（用 Windows 下载包的话，在双击 terminal.bat 打开的窗口里运行），粘贴这个令牌",
-    f"Log in to Hugging Face (sign up for free if you have no account), accept the terms of use at "
-    f"{TOKEN_PAGE}, create a Read token at {TOKEN_SETTINGS}, then run uv run hf auth login in the "
-    "avoc folder (with the Windows download, in the window terminal.bat opens) and paste the token",
-)
-NO_TOKEN_HINT = Words(
-    "没给字幕偏移，要用 pyannote 自动测，但这台机器没有 Hugging Face 令牌。"
-    "二选一：填上偏移（同一个片源、同一个字幕组的每一集都一样，填前面测过的值就行），或者"
-    + TOKEN_HOWTO.zh,
-    "--offset was not given, so pyannote would have to measure the subtitle offset automatically, "
-    "but this machine has no Hugging Face token. "
-    "Choose one: give --offset (it is the same for all episodes from the same source and subtitle "
-    "group, so enter the value measured for an earlier episode), or " + TOKEN_HOWTO.en,
-)
-
 PROGRESS_MARK = "\x1f"
 """Put in front of each progress line of `avoc add` when the interface runs it (environment
 variable `AVOC_MARK_PROGRESS`). Some libraries print warnings to the same output, and the interface
 shows only the marked lines as progress. The character is invisible."""
-
-
-def has_hf_token() -> bool:
-    from huggingface_hub import get_token
-
-    return get_token() is not None
 
 
 def check_language(code: str) -> str:
@@ -143,6 +117,7 @@ def prepare(
     audio: Path | None = None,
     styles: list[str] | None = None,
     spoken: str | None = None,
+    skip_separation: bool = False,
 ) -> dict[str, Any]:
     """Each subtitle line is a clip. When the subtitles are in the spoken language alone, an entry
     where two people speak becomes one clip per person (see `turn_lines` in
@@ -173,7 +148,7 @@ def prepare(
         audio_info,
         audio_tracks,
         can_read,
-        diarize,
+        detect_speech,
         extract_audio,
         make_analysis_copy,
         separate_vocals,
@@ -190,6 +165,13 @@ def prepare(
     from avoc.stages.text_subtitle import subtitle_languages, turn_lines
 
     validate_name(name)
+    if skip_separation and vocals is not None:
+        raise ValueError(
+            say(
+                "不能同时选择跳过分离和指定单独的人声文件",
+                "Cannot both skip separation and give a separate vocal track",
+            )
+        )
     if out.exists():
         raise ValueError(say(f"输出文件夹已经存在：{out}", f"Output folder already exists: {out}"))
     if offset is not None and not math.isfinite(offset):
@@ -205,8 +187,6 @@ def prepare(
     lines = load_lines(subtitles, styles)
     if not lines:
         raise ValueError(say("字幕里没有台词", "There are no dialogue lines in the subtitles"))
-    if offset is None and not has_hf_token():
-        raise ValueError(str(NO_TOKEN_HINT))
     if spoken is not None:
         check_language(spoken)
     track, how = None, "person" if spoken else "assumed"
@@ -247,8 +227,23 @@ def prepare(
                 "The original audio track has a sample rate below 32000 Hz",
             )
         )
-    if vocals:
-        info = audio_info(vocals)
+    if skip_separation:
+        vocals = audio
+    elif vocals:
+        try:
+            info = audio_info(vocals)
+        except Exception as exc:
+            if not can_read(vocals):
+                raise ValueError(
+                    say(
+                        f"FFmpeg 读不了这个人声文件：{vocals}",
+                        f"FFmpeg cannot read this vocal file: {vocals}",
+                    )
+                ) from exc
+            converted = out / "vocals.flac"
+            extract_audio(vocals, converted, 0)
+            vocals = converted
+            info = audio_info(vocals)
         if info.sample_rate != source.sample_rate or abs(info.duration - source.duration) > 0.1:
             raise ValueError(
                 say(
@@ -268,8 +263,7 @@ def prepare(
     overlap = None
     parts = [(0.0, offset)] if offset is not None else None
     if parts is None:
-        result = diarize(analysis, device)
-        speech = [(s.start, s.end) for s in result.speaker_diarization.get_timeline().support()]
+        speech = detect_speech(analysis)
         parts, overlap = find_offsets(lines, speech, source.duration)
         offset = parts[0][1]
         if overlap < MIN_OVERLAP_RATIO:
@@ -331,8 +325,10 @@ def tightened(analysis: Path, spans: list[tuple[float, float]]) -> list[dict[str
     audio, rate = sf.read(str(analysis), dtype="float32", always_2d=True)
     mono = audio[:, 0]
     rows = []
-    for a, b in spans:
-        start, end = voice_span(mono, rate, a, b)
+    for i, (a, b) in enumerate(spans):
+        prev_end = spans[i - 1][1] if i > 0 else None
+        next_start = spans[i + 1][0] if i + 1 < len(spans) else None
+        start, end = voice_span(mono, rate, a, b, prev_end=prev_end, next_start=next_start)
         rows.append({"start": start, "end": end, "line_start": a, "line_end": b})
     return rows
 
@@ -565,6 +561,8 @@ def add_episode(
     styles: list[str] | None = None,
     spoken: str | None = None,
     display_subtitles: Path | None = None,
+    vocals: Path | None = None,
+    skip_separation: bool = False,
 ) -> dict[str, Any]:
     """One command adds one episode: `prepare`, the few voiceprints the interface needs, and the
     secondary subtitles if given. `report` gets one line for each step. `styles` are the subtitle
@@ -586,11 +584,19 @@ def add_episode(
     from avoc.settings import DEFAULT_MODELS, GROUPING_MODEL
 
     # Say a mistyped path before anything else is printed or loaded.
+    if skip_separation and vocals is not None:
+        raise ValueError(
+            say(
+                "不能同时选择跳过分离和指定单独的人声文件",
+                "Cannot both skip separation and give a separate vocal track",
+            )
+        )
     for path, zh, en in (
         (video, "视频", "Video"),
         (subtitles, "主字幕", "Main subtitles"),
         (display_subtitles, "辅助字幕", "Secondary subtitles"),
         (audio, "音轨", "Audio track"),
+        (vocals, "人声文件", "Vocal track"),
     ):
         if path is not None and not path.is_file():
             raise ValueError(say(f"找不到{zh}：{path}", f"{en} not found: {path}"))
@@ -667,19 +673,37 @@ def add_episode(
             report(styles_note(subtitles, styles, automatic))
             if found := marked_dialogue(subtitles, styles):
                 report(marked_note(found))
-        from avoc.audio import download_separation_model
-
-        download_separation_model(report)
-        report(
-            say(
-                "提取音轨、分离人声、按字幕切片段（这一步最慢）",
-                "Extracting audio, separating vocals, cutting clips by subtitles (this step is the "
-                "slowest)",
+        if skip_separation or vocals is not None:
+            report(
+                say(
+                    "提取音轨、按字幕切片段（跳过人声分离）",
+                    "Extracting audio, cutting clips by subtitles (skipping voice separation)",
+                )
             )
-        )
+        else:
+            from avoc.audio import download_separation_model
+
+            download_separation_model(report)
+            report(
+                say(
+                    "提取音轨、分离人声、按字幕切片段（这一步最慢）",
+                    "Extracting audio, separating vocals, cutting clips by subtitles (this step "
+                    "is the slowest)",
+                )
+            )
         try:
             result = prepare(
-                video, subtitles, out, name, None, offset, device, audio, styles, spoken
+                video,
+                subtitles,
+                out,
+                name,
+                vocals,
+                offset,
+                device,
+                audio,
+                styles,
+                spoken,
+                skip_separation,
             )
         except BaseException:
             if out.exists():

@@ -103,6 +103,16 @@ def add(
         Path | None,
         typer.Option(help="Separate original audio track; if omitted, it is taken from the video"),
     ] = None,
+    vocals: Annotated[
+        Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
+    ] = None,
+    skip_separation: Annotated[
+        bool,
+        typer.Option(
+            "--skip-separation",
+            help="Use the audio track as vocals directly without running voice separation",
+        ),
+    ] = False,
     offset: Annotated[
         float | None,
         typer.Option(
@@ -142,6 +152,8 @@ def add(
             styles=style_list(styles),
             spoken=spoken,
             display_subtitles=display_subs,
+            vocals=vocals,
+            skip_separation=skip_separation,
         )
     except ValueError as exc:
         typer.echo(say(f"出错：{exc}", f"Error: {exc}"), err=True)
@@ -170,6 +182,13 @@ def prepare(
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,
+    skip_separation: Annotated[
+        bool,
+        typer.Option(
+            "--skip-separation",
+            help="Use the audio track as vocals directly without running voice separation",
+        ),
+    ] = False,
     offset: Annotated[
         float | None,
         typer.Option(help="Seconds to add to the subtitles; if omitted, aligned automatically"),
@@ -182,7 +201,17 @@ def prepare(
     clip per dialogue line."""
     typer.echo(
         pipeline.prepare(
-            video, subs, out, name, vocals, offset, device, audio, style_list(styles), spoken
+            video,
+            subs,
+            out,
+            name,
+            vocals,
+            offset,
+            device,
+            audio,
+            style_list(styles),
+            spoken,
+            skip_separation=skip_separation,
         )
     )
 

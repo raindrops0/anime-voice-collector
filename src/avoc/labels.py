@@ -201,6 +201,7 @@ class LabelStore:
         self.unusable = self.flags["unusable"]
         self.batches: list[dict[str, Any]] = []
         self.roles: list[dict[str, Any]] = []
+        self.edits: dict[str, dict[str, Any]] = {}
 
     def _load(self, db: Any) -> None:
         version, roles = db.execute(
@@ -210,6 +211,10 @@ class LabelStore:
             return
         self._clear()
         self.roles = json.loads(roles)
+        for clip_id, start, end, text in db.execute(
+            "SELECT clip, start, end, text FROM clip_edits"
+        ):
+            self.edits[clip_id] = {"start": start, "end": end, "text": text}
         self.batches = [
             json.loads(row[0]) for row in db.execute("SELECT body FROM batches ORDER BY number")
         ]
@@ -308,6 +313,22 @@ class LabelStore:
         """The current target characters, in the order of the character list."""
         return [r["name"] for r in self.roles if r.get("target")]
 
+    @atomic
+    def set_clip_edit(
+        self,
+        clip_id: str,
+        start: float | None,
+        end: float | None,
+        text: str | None,
+    ) -> dict[str, Any] | None:
+        """Save or clear manual boundary/text overrides for one clip as an undoable batch."""
+        entry: dict[str, Any] | None = (
+            None
+            if start is None and end is None and text is None
+            else {"start": start, "end": end, "text": text}
+        )
+        return self.apply([{"clip": clip_id, "edit": entry}])
+
     def can_undo(self) -> bool:
         return self.undo_target() is not None
 
@@ -399,6 +420,26 @@ class LabelStore:
             created: list[str] = []
             for change in changes:
                 clip = change["clip"]
+                if "edit" in change:
+                    before = self.edits.get(clip)
+                    after = change["edit"]
+                    if after is not None:
+                        after = {
+                            "start": after.get("start"),
+                            "end": after.get("end"),
+                            "text": after.get("text"),
+                        }
+                        if (
+                            after["start"] is None
+                            and after["end"] is None
+                            and after["text"] is None
+                        ):
+                            after = None
+                    if before != after:
+                        effective.append(
+                            {"clip": clip, "edit": True, "before": before, "after": after}
+                        )
+                    continue
                 if "reject" in change:
                     before = change["reject"] in self.rejects.get(clip, set())
                     if before != bool(change["on"]):
@@ -715,7 +756,13 @@ class LabelStore:
     def _replay(self, batch: dict[str, Any]) -> None:
         for change in batch["changes"]:
             clip = change["clip"]
-            if "reject" in change:
+            if "edit" in change:
+                after = change["after"]
+                if after is None:
+                    self.edits.pop(clip, None)
+                else:
+                    self.edits[clip] = dict(after)
+            elif "reject" in change:
                 names = self.rejects.setdefault(clip, set())
                 if change["after"]:
                     names.add(change["reject"])
@@ -776,6 +823,12 @@ class _Pending:
         self.labels: dict[str, tuple[str | None, frozenset[str] | None]] = {}
         self.rejects: dict[tuple[str, str], bool] = {}
         self.flags: dict[tuple[str, str], bool] = {}
+        self.edits: dict[str, dict[str, Any] | None] = {}
+
+    def edit(self, clip: str) -> dict[str, Any] | None:
+        if clip in self.edits:
+            return self.edits[clip]
+        return self.store.edits.get(clip)
 
     def label(self, clip: str) -> tuple[str | None, frozenset[str] | None]:
         """The clip's label, and for "other" the targets it was judged against."""
@@ -807,6 +860,15 @@ class _Pending:
         """Put one recorded change back. False when the line was changed again since and keeps
         that later value, or when the character it would go back to is gone."""
         clip = change["clip"]
+        if "edit" in change:
+            before, after = change["before"], change["after"]
+            cur = self.edit(clip)
+            if cur == before:
+                return True
+            if cur != after:
+                return False
+            self.edits[clip] = None if before is None else dict(before)
+            return True
         # A switch has only two values: it is either back already or as this change left it.
         if "reject" in change:
             self.rejects[(clip, change["reject"])] = change["before"]
@@ -847,6 +909,7 @@ class _Pending:
             out.append(change)
         out += [{"clip": c, "reject": n, "on": on} for (c, n), on in self.rejects.items()]
         out += [{"clip": c, flag: on} for (flag, c), on in self.flags.items()]
+        out += [{"clip": c, "edit": e} for c, e in self.edits.items()]
         return out
 
 
@@ -857,8 +920,13 @@ def _account(batch: dict[str, Any]) -> dict[str, Any]:
     to: Counter[str | None] = Counter()
     low = Counter[bool]()
     rejects = 0
+    edits = 0
     for change in batch["changes"]:
-        if "reject" in change:
+        if "edit" in change:
+            edits += 1
+            if change["clip"] not in lines:
+                lines.append(change["clip"])
+        elif "reject" in change:
             rejects += 1
         elif flag_of(change) is not None:
             low[bool(change["after"])] += 1
@@ -886,6 +954,7 @@ def _account(batch: dict[str, Any]) -> dict[str, Any]:
         "low": low[True],
         "not_low": low[False],
         "rejects": rejects,
+        "edits": edits,
         "renamed": renamed,
         "merged": merged,
         "created": created,

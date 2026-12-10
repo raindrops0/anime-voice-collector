@@ -9,6 +9,8 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from avoc.language import say
+
 VIDEO_HEIGHT = 360
 """Height of the exported picture. Tall enough to see who is speaking. Smaller means faster cutting
 and loading."""
@@ -44,6 +46,15 @@ def cut_video(video: Path, start: float, end: float, out: Path) -> None:
     rather than all in advance.
     `-ss` goes before `-i` for fast seeking. Without this, every cut would decode from the start.
     """
+    if not video.is_file():
+        raise FileNotFoundError(
+            say(
+                f"找不到原始视频文件：{video}。"
+                "视频可能已被移动或重命名，请运行 avoc set-video 更新路径。",
+                f"Source video file not found: {video}. It may have been moved or renamed; "
+                "run `avoc set-video` to update its path.",
+            )
+        )
     out.parent.mkdir(parents=True, exist_ok=True)
     # The process number keeps two apps open on the same project from writing into one file.
     temporary = out.with_suffix(f".{os.getpid()}.part.mp4")
@@ -58,10 +69,34 @@ def cut_video(video: Path, start: float, end: float, out: Path) -> None:
     ]  # fmt: skip
     try:
         subprocess.run(command, check=True, capture_output=True)
-    except (OSError, subprocess.CalledProcessError) as exc:
+    except FileNotFoundError as exc:
         temporary.unlink(missing_ok=True)
         raise ValueError(
-            f"Video cut failed. Check that ffmpeg is available and the video can be read: {exc}"
+            say(
+                "未找到 FFmpeg，无法切分视频。请先安装 FFmpeg 并将其加入系统 PATH。",
+                "FFmpeg was not found, so the video cannot be cut. "
+                "Install FFmpeg and add it to PATH.",
+            )
+        ) from exc
+    except (OSError, subprocess.CalledProcessError) as exc:
+        temporary.unlink(missing_ok=True)
+        detail = ""
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            raw = (
+                exc.stderr.decode("utf-8", errors="replace")
+                if isinstance(exc.stderr, bytes)
+                else str(exc.stderr)
+            )
+            lines = [line.strip() for line in raw.splitlines() if line.strip()]
+            detail = lines[-1] if lines else ""
+        if not detail:
+            detail = str(exc)
+        raise ValueError(
+            say(
+                f"视频切分失败（请确认 FFmpeg 可用且视频未损坏）：{detail}",
+                "Video cut failed (check that FFmpeg is available and the video is readable): "
+                f"{detail}",
+            )
         ) from exc
     temporary.replace(out)
 

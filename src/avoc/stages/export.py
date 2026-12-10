@@ -122,42 +122,49 @@ def export(
             ):
                 raise ValueError("A clip is outside the time range of its vocal track")
 
+    from contextlib import ExitStack
+
     written: list[Written] = []
-    for name, clips in assigned.items():
-        # Display names are never paths. A suffix keeps names distinct on Windows too.
-        stem = re.sub(r"[^\w-]+", "_", name, flags=re.UNICODE).strip("_")[:60] or "character"
-        suffix = hashlib.sha256(name.encode()).hexdigest()[:12]
-        folder = out_dir / (folders[name] if folders else f"{stem}-{suffix}")
-        if not folder.resolve().is_relative_to(out_dir.resolve()):
-            raise ValueError("A character folder must stay inside the export folder")
-        folder.mkdir(parents=True, exist_ok=True)
-        for clip in clips:
-            if cancelled is not None and cancelled():
-                raise InterruptedError("Export stopped")
-            path = vocals[clip.episode]
-            info = sf.info(str(path))
-            data, rate = sf.read(
-                str(path),
-                start=int(clip.start * info.samplerate),
-                stop=int(clip.end * info.samplerate),
-                always_2d=True,
-                dtype="float32",
-            )
-            mono = data.mean(axis=1)
-            scaled, before, gain = _normalize(mono, rate)
-            out = folder / f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}.wav"
-            sf.write(str(out), np.clip(scaled, -1.0, 1.0), rate, subtype="PCM_24")
-            written.append(
-                Written(
-                    name=name,
-                    path=out,
-                    episode=clip.episode,
-                    start=clip.start,
-                    end=clip.end,
-                    lufs_before=None if before is None else round(before, 2),
-                    gain_db=round(gain, 2),
+    with ExitStack() as stack:
+        opened: dict[str, Any] = {}
+        for name, clips in assigned.items():
+            # Display names are never paths. A suffix keeps names distinct on Windows too.
+            stem = re.sub(r"[^\w-]+", "_", name, flags=re.UNICODE).strip("_")[:60] or "character"
+            suffix = hashlib.sha256(name.encode()).hexdigest()[:12]
+            folder = out_dir / (folders[name] if folders else f"{stem}-{suffix}")
+            if not folder.resolve().is_relative_to(out_dir.resolve()):
+                raise ValueError("A character folder must stay inside the export folder")
+            folder.mkdir(parents=True, exist_ok=True)
+            for clip in clips:
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("Export stopped")
+                handle = opened.get(clip.episode)
+                if handle is None:
+                    handle = stack.enter_context(sf.SoundFile(str(vocals[clip.episode])))
+                    opened[clip.episode] = handle
+                info = infos[clip.episode]
+                start_frame = int(clip.start * info.samplerate)
+                stop_frame = int(clip.end * info.samplerate)
+                handle.seek(start_frame)
+                data = handle.read(
+                    max(0, stop_frame - start_frame), always_2d=True, dtype="float32"
                 )
-            )
+                rate = info.samplerate
+                mono = data.mean(axis=1)
+                scaled, before, gain = _normalize(mono, rate)
+                out = folder / f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}.wav"
+                sf.write(str(out), np.clip(scaled, -1.0, 1.0), rate, subtype="PCM_24")
+                written.append(
+                    Written(
+                        name=name,
+                        path=out,
+                        episode=clip.episode,
+                        start=clip.start,
+                        end=clip.end,
+                        lufs_before=None if before is None else round(before, 2),
+                        gain_db=round(gain, 2),
+                    )
+                )
     return written
 
 

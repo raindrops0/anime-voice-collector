@@ -53,7 +53,7 @@ function Counts({ info }: { info: RoleCounts }) {
       {info.seconds > 0 && (
         <>
           <br />
-          <Tip text={tr("确认过的台词累计时长", "Total length of confirmed lines")}>
+          <Tip text={tr("已确认片段累计时长", "Total length of confirmed lines")}>
             <span>{howLong(info.seconds)}</span>
           </Tip>
         </>
@@ -168,13 +168,13 @@ export function RoleView({
     other
       ? {
           keys: ["clean", "low"],
-          label: tr("确认过的", "Confirmed"),
+          label: tr("已确认", "Confirmed"),
           count: allConfirmed.length,
           look: "confirmed",
         }
       : {
           keys: ["clean", "low"],
-          label: tr("确认过的", "Confirmed"),
+          label: tr("已确认", "Confirmed"),
           count: allConfirmed.length,
           children: [
             {
@@ -195,23 +195,23 @@ export function RoleView({
     {
       /* The lines counted in orange on the Characters tab, and the ones "Confirm the rest" confirms. */
       keys: ROLE_WORK_PARTS,
-      label: tr("要处理的", "To do"),
+      label: tr("待处理", "To do"),
       count: allPending.length,
       todo: true,
       tip: tr(
-        "机器归给这个角色、还没人确认的台词",
+        "模型预测归属此角色、尚未人工确认的片段",
         "Lines the machine gave this character that no one has confirmed yet",
       ),
       children: [
         {
           keys: ["review"],
-          label: tr("不自信", "Not confident"),
+          label: tr("低置信度", "Not confident"),
           count: allPending.filter((c) => c.status !== "auto").length,
           look: "review",
         },
         {
           keys: ["auto"],
-          label: tr("很自信", "Confident"),
+          label: tr("高置信度", "Confident"),
           count: allPending.filter((c) => c.status === "auto").length,
           look: "auto",
         },
@@ -240,23 +240,23 @@ export function RoleView({
     },
     {
       keys: ["rule", "ignored"],
-      label: tr("忽略的", "Ignored"),
+      label: tr("已忽略", "Ignored"),
       count: allSkipped.length,
       tip: tr(
-        "机器归给这个角色、但被忽略的台词：不算要处理的，也不会被当成机器很自信的导出",
+        "模型归属此角色但被忽略的片段：不计入待处理数量，也不会作为高置信度结果导出",
         "Lines the machine gave this character but that are ignored: not work to do, and not exported as confident guesses",
       ),
       children: [
         {
           keys: ["rule"],
-          label: tr("太短", "Too short"),
+          label: tr("过短", "Too short"),
           count: allSkipped.filter((c) => c.label !== IGNORED).length,
           tip: skippedTip(),
           look: "skipped",
         },
         {
           keys: ["ignored"],
-          label: tr("你忽略的", "Ignored by you"),
+          label: tr("手动忽略", "Ignored by you"),
           count: allSkipped.filter((c) => c.label === IGNORED).length,
           tip: ignoredTip(),
           look: "ignored",
@@ -356,7 +356,7 @@ export function RoleView({
               r.target
                 ? ""
                 : tr(
-                    "不是目标角色：机器不再猜这个角色，已有的标签照样留着",
+                    "非目标角色：模型不再预测此角色，已有标注仍保留",
                     "Not a target character: the machine no longer guesses them, their labels stay",
                   )
             }
@@ -386,7 +386,7 @@ export function RoleView({
           <Empty title={tr("选一个角色", "Pick a character")}>
             <p>
               {tr(
-                "左边上面是目标角色，就是你要收集的人；其余的人一律标「不是目标」。灰色数字是确认过的句数，橙色是机器归进来、还没人确认的句数，下面是确认过的台词累计多长。",
+                "左侧上方为目标角色（即要收集的角色）；其余角色统一标为「不是目标」。灰色数字为已确认条数，橙色为模型归属但未确认的条数，下方显示已确认片段累计时长。",
                 'At the top left are the target characters, the people you want to collect; everyone else is labeled "Not a target". The gray number is lines confirmed, the orange one is lines the machine gave them that no one has confirmed yet, and below is the total length of the confirmed lines.',
               )}
             </p>
@@ -432,10 +432,10 @@ export function RoleView({
                     <div className="text-xs text-muted-foreground">
                       {info && info.seconds > 0
                         ? tr(
-                            `确认过的台词共 ${howLong(info.seconds)}`,
+                            `已确认片段共 ${howLong(info.seconds)}`,
                             `${howLong(info.seconds)} of confirmed lines`,
                           )
-                        : tr("还没有确认过的台词", "No confirmed lines yet")}
+                        : tr("暂无已确认片段", "No confirmed lines yet")}
                       {info && info.low_seconds > 0
                         ? tr(
                             `，其中质量低 ${howLong(info.low_seconds)}`,
@@ -462,7 +462,7 @@ export function RoleView({
                         text={
                           current.target
                             ? tr(
-                                "不再收集这个人：机器不再猜这个角色，已标的留着，以后还能加回来",
+                                "不再收集此角色：模型将停止预测该角色，已有标注仍保留，随时可恢复",
                                 "Stop collecting this person: the machine stops guessing them, their labels stay, and you can add them back later",
                               )
                             : tr(
@@ -494,13 +494,13 @@ export function RoleView({
                   <Spinner className="size-4" />
                 ) : shownCount > 0 ? (
                   tr(
-                    `勾的部分共 ${shownCount} 句，${howLong(shownSeconds)}`,
+                    `当前筛选共 ${shownCount} 条，${howLong(shownSeconds)}`,
                     `Ticked: ${lines(shownCount)}, ${howLong(shownSeconds)}`,
                   )
                 ) : clips.length > 0 ? (
-                  tr("勾的部分里没有台词", "No lines in the ticked parts")
+                  tr("当前筛选条件下无匹配片段", "No lines in the ticked parts")
                 ) : (
-                  tr("还没有归到这里的台词", "No lines here yet")
+                  tr("暂无归属此角色的片段", "No lines here yet")
                 )}
               </div>
               {/* One slim bar: what the list is, the how-to in its hint, and the buttons that work on these lines. The
@@ -510,7 +510,7 @@ export function RoleView({
                   <Tip
                     text={tr(
                       <>
-                        百分比是机器猜这句是{other ? "「不是目标」" : ` ${role} `}
+                        百分比表示模型预测该片段属于{other ? "「不是目标」" : ` ${role} `}
                         的概率。听到不对的，直接标成对的人或「不是目标」<Kbd>Q</Kbd>
                         ，它就离开这里；听完一键确认其余的。
                       </>,
@@ -523,7 +523,7 @@ export function RoleView({
                   >
                     <span className="min-w-0 flex-[1_1_14rem] text-[13px]">
                       {tr(
-                        `要处理的：机器归给了${other ? "「不是目标」" : ` ${role}`}，最不自信的在前`,
+                        `待处理：模型归属给${other ? "「不是目标」" : ` ${role}`}，置信度最低的排在前面`,
                         `To do: the machine gave these to ${them}, least sure first`,
                       )}
                     </span>
@@ -570,13 +570,13 @@ export function RoleView({
                     ) : item.kind === "maybe" ? (
                       <Tip
                         text={tr(
-                          `百分比是机器猜这句是 ${role} 的概率。刚设成目标角色时，以前标成「不是目标」的台词也会列在这里。`,
+                          `百分比表示模型预测该片段属于 ${role} 的概率。新增目标角色时，先前标为「不是目标」的片段也会列在此处。`,
                           `The percentage is the machine's chance that the line is ${role}. Right after you make someone a target, lines labeled "Not a target" before are listed here too.`,
                         )}
                       >
                         <div className={SECTION_TITLE}>
                           {tr(
-                            `可能漏掉的：机器没归给 ${role}，但有可能是，最可能的在前`,
+                            `可能漏掉：模型未归属给 ${role}，但有可能属于该角色，按概率从高到低排列`,
                             `Maybe missed: the machine didn't give these to ${role} but they might be them, most likely first`,
                           )}
                         </div>
@@ -584,21 +584,21 @@ export function RoleView({
                     ) : item.kind === "aside" ? (
                       <div className={SECTION_TITLE}>
                         {tr(
-                          "可能质量低：机器归进来了，但不会被一键确认，最不像质量低的在前",
+                          "疑似低质量：模型归属给此角色，但不会被一键确认，按低质量概率从低到高排列",
                           "Maybe low quality: given by the machine but never confirmed at once, least likely low first",
                         )}
                       </div>
                     ) : item.kind === "skipped" ? (
                       <div className={SECTION_TITLE}>
                         {tr(
-                          `忽略的：机器归给了${other ? "「不是目标」" : ` ${role} `}，`,
+                          `已忽略：模型归属给${other ? "「不是目标」" : ` ${role} `}，`,
                           `Ignored: the machine gave these to ${them}, `,
                         )}
                         {other ? mostLikeTarget() : inTimeOrder()}
                       </div>
                     ) : (
                       <div className={SECTION_TITLE}>
-                        {tr("确认过的，", "Confirmed, ")}
+                        {tr("已确认，", "Confirmed, ")}
                         {other ? mostLikeTarget() : inTimeOrder()}
                       </div>
                     )}

@@ -76,7 +76,7 @@ export function History({ roles, labelText, version, onRevert }: HistoryProps) {
     entries.filter((e) => e.batch > batch && !e.why_not).map((e) => e.batch);
 
   const nameOf = (name: string | null) =>
-    name === null ? tr("清掉标签", "label cleared") : (labelText[name] ?? name);
+    name === null ? tr("清除标签", "label cleared") : (labelText[name] ?? name);
   const avatarOf = (name: string | null) =>
     name === OTHER ? (
       <Avatar blank size="xs" />
@@ -124,11 +124,12 @@ export function History({ roles, labelText, version, onRevert }: HistoryProps) {
         ? tr(`${e.not_low} 句取消质量低`, `low quality removed from ${lines(e.not_low)}`)
         : null;
     const rejects = e.rejects ? tr(`${e.rejects} 处「不是此人」`, `${e.rejects} "not them"`) : null;
+    const edits = e.edits ? tr(`精修 ${e.edits} 条片段`, `trimmed ${lines(e.edits)}`) : null;
     return (
       <span className="inline-flex flex-wrap items-center gap-x-2">
         {parts}
-        {!parts.length && !low && !rejects && tr("没有改动", "No change")}
-        {[low, rejects].filter(Boolean).map((s) => (
+        {!parts.length && !low && !rejects && !edits && tr("没有改动", "No change")}
+        {[low, rejects, edits].filter(Boolean).map((s) => (
           <span key={s} className="text-muted-foreground">
             {s}
           </span>

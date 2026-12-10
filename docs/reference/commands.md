@@ -49,10 +49,12 @@ Adds one episode: extracts the audio track, separates the voices, cuts one clip 
 | `--subs` | Main subtitles, which the episode is cut from. Required, with the video. Best in the spoken language |
 | `--display-subs` | Secondary subtitles, only shown while labeling |
 | `--name` | Episode name. Left out, it is the next unused `epNN` |
-| `--offset` | One timing offset for the whole episode, in seconds. Left out, it is measured, which needs the [Hugging Face token](../guide/install.md#hugging-face-token-for-automatic-timing); without one, `add` reports the error before processing starts |
+| `--offset` | One timing offset for the whole episode, in seconds. Left out, it is measured automatically ([automatic subtitle timing](../guide/install.md#automatic-subtitle-timing)) |
 | `--styles` | The dialogue styles, such as `"Default,Default - Top"`. Left out, they are picked automatically, and `add` prints the ones it used and left out |
 | `--spoken` | The language the voices speak: `ja`, `zh`, `en` or `ko`. The voices are taken from the audio track tagged with it, and exported text must be in it. Left out, a Japanese track is used if the video has one, else the default track; the language comes from the track's tag, and with no tag Japanese is assumed. `add` prints which track it used and lists the others |
 | `--audio` | A lossless audio track on the same timeline as the video. Refused if its length differs from the video by more than 0.5 seconds |
+| `--vocals` | Reuse an existing vocal track at its original sample rate instead of running voice separation. Cannot be combined with `--skip-separation` |
+| `--skip-separation` | Use the video's audio track directly as vocals without running voice separation. Cannot be combined with `--vocals` |
 | `--device` | `auto` (default) uses the NVIDIA GPU if there is one, and otherwise the CPU. On the CPU, voice separation switches to full precision |
 
 Give `--offset` only when you know it: subtitles from another release can differ between episodes or change timing partway through one. Automatic timing reports the offsets it found.

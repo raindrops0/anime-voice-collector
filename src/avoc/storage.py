@@ -19,7 +19,8 @@ def connect(path: Path) -> sqlite3.Connection:
     if version > VERSION:
         db.close()
         raise ValueError("This workspace database was made by a newer program")
-    db.execute("PRAGMA synchronous = FULL")
+    db.execute("PRAGMA journal_mode = WAL")
+    db.execute("PRAGMA synchronous = NORMAL")
     db.executescript("""
         CREATE TABLE IF NOT EXISTS state (
             singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
@@ -37,6 +38,9 @@ def connect(path: Path) -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
             body TEXT NOT NULL, result TEXT, error TEXT, pid INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS clip_edits (
+            clip TEXT PRIMARY KEY, start REAL, end REAL, text TEXT
         );
     """)
     if version < 2:

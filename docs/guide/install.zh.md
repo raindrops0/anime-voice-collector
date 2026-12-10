@@ -48,7 +48,7 @@ FFmpeg 要在 `PATH` 里。在 Windows 上，程序的第一页有一个「一�
 uv run avoc doctor
 ```
 
-`doctor` 逐项列出：操作系统、显卡、FFmpeg、人声分离模型、Hugging Face 令牌，以及剩余磁盘空间。
+`doctor` 逐项列出：操作系统、显卡、FFmpeg、人声分离模型，以及剩余磁盘空间。
 
 - 标着「缺少」的要先解决。
 - 标着「可选」的可以不管，照样能用。
@@ -56,15 +56,9 @@ uv run avoc doctor
 
 报告问题时，请附上它的输出。
 
-## Hugging Face 令牌（用于自动对时间）
+## 自动对齐字幕时间
 
-字幕偏移是字幕时间和声音差了多少秒。程序可以用 Hugging Face 上的一个免费模型帮你测出来。要用这个功能，只需做一次：
-
-1. 在[模型页面](https://huggingface.co/pyannote/speaker-diarization-community-1)接受使用条款。Hugging Face 账号是免费的。
-2. 在[令牌页面](https://huggingface.co/settings/tokens)创建一个 Read 令牌。
-3. 运行 `uv run hf auth login`，把令牌粘贴进去。
-
-缺少令牌时，添加表单会显示这些步骤。没有令牌也可以自己填偏移。运行要求和模型来源见 [TOOLS.md](../TOOLS.md)（英文）。
+字幕偏移是字幕时间和声音差了多少秒。程序会直接通过本地 Silero VAD 自动测算，无需账号或令牌；已知偏移时也可以手动填写。运行要求和模型来源见 [TOOLS.md](../TOOLS.md)（英文）。
 
 ## 没有 NVIDIA 显卡
 

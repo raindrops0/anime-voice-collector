@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import math
 import threading
 import time
 from collections import Counter, defaultdict
@@ -255,14 +256,98 @@ class WorkspaceService:
         can). `role` picks whose name in the subtitles counts as their own."""
         return self.text_of(clip, self.tags.get(role) if role else None)
 
-    def text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
-        """`spoken_of`, with the character's name in the subtitles given (see `own_tag`)."""
+    def clip_bounds(self, clip: Clip) -> tuple[float, float]:
+        """Effective start and end of a clip, applying any manual trim override."""
+        edit = self.store.edits.get(clip.id)
+        if edit is None:
+            return clip.start, clip.end
+        start = clip.start if edit["start"] is None else float(edit["start"])
+        end = clip.end if edit["end"] is None else float(edit["end"])
+        return start, end
+
+    def clip_duration(self, clip: Clip) -> float:
+        start, end = self.clip_bounds(clip)
+        return end - start
+
+    def edit_clip(
+        self,
+        clip_id: str,
+        start: float | None = None,
+        end: float | None = None,
+        text: str | None = None,
+        reset: bool = False,
+    ) -> dict[str, Any]:
+        """Save or clear manual boundary and text adjustments for one clip."""
+        clip = self.workspace.by_id.get(clip_id)
+        if clip is None:
+            raise ValueError(say(f"找不到片段：{clip_id}", f"clip not found: {clip_id}"))
+        if reset:
+            self.store.set_clip_edit(clip_id, None, None, None)
+            self.playback.invalidate(clip_id)
+            return {"clip": self.view(clip), "state": self.summary()}
+        existing = self.store.edits.get(clip_id) or {"start": None, "end": None, "text": None}
+        cur_start, cur_end = self.clip_bounds(clip)
+        eff_start = cur_start if start is None else round(float(start), 3)
+        eff_end = cur_end if end is None else round(float(end), 3)
+        if not (math.isfinite(eff_start) and math.isfinite(eff_end)):
+            raise ValueError(say("起止时间必须是有限的数", "start and end times must be finite"))
+        if eff_start < 0:
+            raise ValueError(say("开始时间不能小于 0", "start time cannot be negative"))
+        episode = self.workspace.episodes.get(clip.episode)
+        if episode is not None:
+            from avoc.audio import audio_info
+
+            for key in ("vocals", "analysis"):
+                audio_path = Path(episode[key]) if episode.get(key) else None
+                if audio_path and audio_path.is_file():
+                    limit = audio_info(audio_path).duration
+                    if eff_end > limit + 0.05:
+                        raise ValueError(
+                            say(
+                                f"结束时间超过了这一集的时长（{limit:.2f} 秒）",
+                                f"end time exceeds the episode duration ({limit:.2f} s)",
+                            )
+                        )
+                    eff_end = min(eff_end, round(limit, 3))
+                    break
+        if eff_end - eff_start < 0.05:
+            raise ValueError(
+                say("片段时长至少要 0.05 秒", "clip duration must be at least 0.05 seconds")
+            )
+        same_bounds = abs(eff_start - clip.start) < 0.001 and abs(eff_end - clip.end) < 0.001
+        save_start = None if same_bounds else eff_start
+        save_end = None if same_bounds else eff_end
+        if text is None:
+            save_text = existing["text"]
+        else:
+            cleaned = text.strip()
+            role = self.role_of(clip)
+            orig_spoken, orig_problem = self._raw_text_of(
+                clip, self.tags.get(role) if role else None
+            )
+            if not cleaned or (orig_problem is None and cleaned == orig_spoken):
+                save_text = None
+            else:
+                save_text = cleaned
+        self.store.set_clip_edit(clip_id, save_start, save_end, save_text)
+        self.playback.invalidate(clip_id)
+        return {"clip": self.view(clip), "state": self.summary()}
+
+    def _raw_text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
+        """Unedited spoken text from the subtitles, ignoring any manual override."""
         from avoc.stages.text_subtitle import match_hits
 
         if clip.spoken_hits is None:
             said = self.workspace.spoken.get(clip.episode)
             return "", str(said.problem) if said and said.problem else say("没有台词", "no text")
         return match_hits(clip.spoken_hits, *clip.line, tag)
+
+    def text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
+        """`spoken_of`, with the character's name in the subtitles given (see `own_tag`)."""
+        edit = self.store.edits.get(clip.id)
+        if edit is not None and edit.get("text"):
+            return str(edit["text"]), None
+        return self._raw_text_of(clip, tag)
 
     # Views
 
@@ -288,18 +373,24 @@ class WorkspaceService:
         guess = self.guesses.get(clip.row) if clip.row is not None else None
         role = self.role_of(clip)
         spoken, problem = self.spoken_of(clip, role)
+        start, end = self.clip_bounds(clip)
+        edit = self.store.edits.get(clip.id)
+        shown_text = str(edit["text"]) if edit is not None and edit.get("text") else clip.text
         return {
             "spoken": spoken,
             "spoken_problem": problem,
             "role": role,
             "id": clip.id,
             "episode": clip.episode,
-            "start": round(clip.start, 3),
-            "end": round(clip.end, 3),
-            "duration": round(clip.duration, 2),
+            "start": round(start, 3),
+            "end": round(end, 3),
+            "duration": round(end - start, 2),
+            "orig_start": round(clip.start, 3),
+            "orig_end": round(clip.end, 3),
+            "edited": edit is not None,
             "short": clip.skipped,
             "overlap": clip.overlap,
-            "text": clip.text,
+            "text": shown_text,
             "display": clip.display,
             "scene": clip.scene,
             "voiced": clip.row is not None,
@@ -350,9 +441,10 @@ class WorkspaceService:
             label = self.store.labels.get(clip.id)
             if state == "confirmed" and label:
                 confirmed[label] += 1
-                seconds[label] += clip.duration
+                dur = self.clip_duration(clip)
+                seconds[label] += dur
                 if clip.id in self.store.unusable:
-                    low_seconds[label] += clip.duration
+                    low_seconds[label] += dur
             elif state in ("auto", "review") and clip.row is not None:
                 name = self.guesses[clip.row].names[0]
                 predicted[name] += 1
@@ -479,6 +571,9 @@ class WorkspaceService:
             batch = batch_maker()
             if batch is None:
                 return {"batch": None, "updated": [], "ripple": 0, "state": self.summary()}
+            for change in batch["changes"]:
+                if "edit" in change:
+                    self.playback.invalidate(change["clip"])
             self.retrain()
             after = self._snapshot()
             touched = {c["clip"] for c in batch["changes"]}
@@ -533,7 +628,7 @@ class WorkspaceService:
             result.append(
                 {
                     "size": len(clips),
-                    "seconds": round(sum(c.duration for c in clips), 1),
+                    "seconds": round(sum(self.clip_duration(c) for c in clips), 1),
                     "hint": {"name": hints[0][0], "share": round(hints[0][1] / len(clips), 2)}
                     if hints
                     else None,
@@ -601,7 +696,7 @@ class WorkspaceService:
             for c in self.workspace.clips
             if self.store.labels.get(c.id) == name and c.row is not None
         ]
-        own.sort(key=lambda c: (not 1.5 <= c.duration <= 6.0, -c.duration))
+        own.sort(key=lambda c: (not 1.5 <= self.clip_duration(c) <= 6.0, -self.clip_duration(c)))
         return [self.view(c) for c in own[:3]]
 
     # Media
@@ -728,7 +823,8 @@ class WorkspaceService:
                 )
 
         def record(clip: Clip) -> dict[str, Any]:
-            return {"id": clip.id, "episode": clip.episode, "start": clip.start, "end": clip.end}
+            start, end = self.clip_bounds(clip)
+            return {"id": clip.id, "episode": clip.episode, "start": start, "end": end}
 
         return {
             "revision": self.store.revision,
@@ -740,7 +836,16 @@ class WorkspaceService:
             "languages": {name: said.language for name, said in self.workspace.spoken.items()},
             "texts": texts,
             "rejected": [
-                {**r, "clip": {**record(r["clip"]), "text": r["clip"].text}} for r in rejected
+                {
+                    **r,
+                    "clip": {
+                        **record(r["clip"]),
+                        "text": str(edit["text"])
+                        if (edit := self.store.edits.get(r["clip"].id)) and edit.get("text")
+                        else r["clip"].text,
+                    },
+                }
+                for r in rejected
             ],
             "folders": {
                 name: role["id"] for name in assigned if (role := self.store.role(name)) is not None

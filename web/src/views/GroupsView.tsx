@@ -56,7 +56,7 @@ const CARD_WIDTH = 340;
 const GAP = 14;
 
 const GUESSED_MOST = () =>
-  tr("机器在这组里最常猜的角色", "The character the machine guesses most often in this group");
+  tr("模型在本组中预测最多的角色", "The character the machine guesses most often in this group");
 
 /* ───────────── Groups view: name a group of similar voices ───────────── */
 
@@ -229,7 +229,7 @@ export function GroupsView({
         <EpisodeProgress progress={progress} />
         <Tip
           text={tr(
-            "只给要处理的台词分组，跟「场景」里「只看要处理的」是同一批。机器很自信的在「角色」里核对",
+            "仅对待处理片段进行聚类，与「场景」视图中的「仅看待处理」一致。高置信度片段可在「角色」视图集中核对",
             'Only lines still to do are grouped, the same lines as "Only to do" in Scenes. Lines the machine is confident about are checked in Characters',
           )}
         >
@@ -241,7 +241,7 @@ export function GroupsView({
         {groups.length > 0 && (
           <p className="m-0 basis-full text-xs text-muted-foreground">
             {tr(
-              "机器按声音自动分的组：每组的台词听起来像同一个人，但可能混进别人。",
+              "按声纹自动聚类：同组片段声音接近，但仍可能混入其他说话人。",
               "The machine made these groups by itself, by voice: each sounds like one person, but may mix in others.",
             )}
           </p>
@@ -250,13 +250,13 @@ export function GroupsView({
       {/* Says why there is nothing to do here, then where the work goes on. Wider than usual, so each step fits on one line when there is room. */}
       {groups.length === 0 && (
         <Empty
-          title={tr("「分组」里没有要做的了", "No more work to do in Groups")}
+          title={tr("分组视图暂无待处理片段", "No more work to do in Groups")}
           className="max-w-4xl"
         >
           <p>
             {progress.auto > 0
               ? tr(
-                  "你标的已经够机器学了，它替你做了大部分判断。下一步：",
+                  "已有足够标注数据用于训练，模型已完成大部分预测。下一步：",
                   "You have labeled enough for the machine to learn from, and it has made most of the calls. Next:",
                 )
               : tr("下一步：", "Next:")}
@@ -266,7 +266,7 @@ export function GroupsView({
               <li>
                 {withKeys(
                   tr(
-                    `去「场景」，按 [F] 只看要处理的，确认剩下的 ${work} 句`,
+                    `前往「场景」视图，按 [F] 仅看待处理，确认剩余 ${work} 条`,
                     `In Scenes, press [F] for Only to do and confirm the ${lines(work)} left`,
                   ),
                 )}
@@ -288,7 +288,7 @@ export function GroupsView({
               <li>
                 {withKeys(
                   tr(
-                    "去「角色」，逐个角色核对机器的判断：改掉错的，其余按 [Shift]+[Enter] 一起确认",
+                    "前往「角色」视图，逐个核对模型预测：修正误判后，其余按 [Shift]+[Enter] 批量确认",
                     "In Characters, check what the machine gave each character: fix the wrong ones, then confirm the rest with [Shift]+[Enter]",
                   ),
                 )}
@@ -424,10 +424,10 @@ const GroupCard = memo(function GroupCard({
   return (
     <Card className={cn("gap-2.5 p-3.5", done && "opacity-60")}>
       <h3 className="flex items-center gap-2 text-sm font-semibold">
-        {tr(`第 ${gi + 1} 组 · 像同一个人`, `Group ${gi + 1} · sounds like one person`)}
+        {tr(`第 ${gi + 1} 组 · 声纹相近`, `Group ${gi + 1} · sounds like one person`)}
         <span className="text-xs font-normal text-muted-foreground">
           {lines(g.size)} · {tr(`${g.seconds} 秒`, `${g.seconds} s`)}
-          {done ? tr(" · 都标好了", " · all labeled") : ""}
+          {done ? tr(" · 已全部标注", " · all labeled") : ""}
         </span>
         {g.hint && <Closest roles={roles} name={g.hint.name} title={GUESSED_MOST()} />}
       </h3>
@@ -469,7 +469,7 @@ const GroupCard = memo(function GroupCard({
                 c.label && "text-muted-foreground",
               )}
             >
-              {c.text || tr("（没有字幕文字）", "(no subtitle text)")}
+              {c.text || tr("（无字幕文本）", "(no subtitle text)")}
               {/* The secondary subtitle line, small under it. */}
               {c.display && c.display !== c.text && (
                 <span className="block text-xs font-normal text-muted-foreground">{c.display}</span>
@@ -480,7 +480,7 @@ const GroupCard = memo(function GroupCard({
                 look="done"
                 tip={withKeys(
                   tr(
-                    "已经标了；按 [Z] 撤销，或在左边改",
+                    "已标注；按 [Z] 撤销或在左侧修改",
                     "Already labeled. Press [Z] to undo, or change it on the left",
                   ),
                 )}
@@ -501,20 +501,20 @@ const GroupCard = memo(function GroupCard({
           the group is done, so the card keeps its height and leaves no gap above the cards below. */}
       <div className="flex flex-wrap items-center gap-1.5">
         <Button variant="outline" size="sm" onClick={tickAll} disabled={done}>
-          {all ? tr("全不选", "Select none") : tr("全选", "Select all")}
+          {all ? tr("取消全选", "Select none") : tr("全选", "Select all")}
         </Button>
         <span className="text-xs text-muted-foreground">
           {done
-            ? tr("这组都标好了", "This group is all labeled")
+            ? tr("本组已全部标注", "This group is all labeled")
             : keep.length
               ? withKeys(
                   tr(
-                    `勾了 ${keep.length} 句；在底栏选是谁，或按 [1]–[9]、[Q]、[N]`,
+                    `已选 ${keep.length} 条；请在底栏指定角色，或按 [1]–[9]、[Q]、[N]`,
                     `${lines(keep.length)} ticked; pick who in the bottom bar, or press [1]–[9], [Q] or [N]`,
                   ),
                 )
               : tr(
-                  "先勾上同一个人的台词，再在底栏选是谁",
+                  "勾选同一说话人的片段后，在底栏指定角色",
                   "Tick the lines of one person first, then pick who in the bottom bar",
                 )}
         </span>

@@ -68,7 +68,7 @@ const steps = (demo: boolean): Step[] => [
     target: "player",
     body: withKeys(
       tr(
-        "选中的台词在这里播放。[空格] 重播，[J] / [K] 去下一句 / 上一句。「只听人声」是去掉音乐后的声音；「多放前后文」多放几秒，听听上下文。",
+        "选中的片段在此处播放。[空格] 重播，[J] / [K] 切换下一条 / 上一条。「只听人声」播放分离后的人声轨；「上下文扩展」可延伸前后若干秒以便辨认说话人。",
         'The selected line plays here. [Space] replays it, [J] / [K] go to the next / previous line. "Vocals only" is the voice with the music removed; "More context" plays a few seconds around it.',
       ),
     ),
@@ -78,7 +78,7 @@ const steps = (demo: boolean): Step[] => [
     target: "group",
     view: "groups",
     body: tr(
-      "机器把听起来像同一个人的台词分成一组，但可能混进别人。点一句就能听，再勾上同一个人说的那些。",
+      "模型会将声纹相近的片段聚为一组，但仍可能混入其他说话人。点击任意条目试听，再勾选同一说话人的片段。",
       "The machine put lines that sound like one person into a group, but others may be mixed in. Click a line to hear it, then tick the ones the same person says.",
     ),
     done: (now) => now.ticked > 0,
@@ -112,7 +112,7 @@ const steps = (demo: boolean): Step[] => [
     view: "scene",
     body: withKeys(
       tr(
-        "这一集的每句台词按顺序排，边看边标。一个角色确认满 10 句、别人也标了几句「不是目标」以后，机器就开始猜：猜对了按 [Enter]。每标一句，它都马上重新学。",
+        "按时间顺序排列本集全部片段，边看边标。某个角色已确认满 10 条、且标注了若干「不是目标」后，模型就会开始预测：预测正确按 [Enter]。每次标注都会触发模型重新训练。",
         'Every line of the episode in order, to label while you watch. Once a character has 10 confirmed lines and a few others are "Not a target", the machine starts guessing: press [Enter] when it is right. It retrains after every label.',
       ),
     ),
@@ -123,7 +123,7 @@ const steps = (demo: boolean): Step[] => [
     view: "roles",
     body: withKeys(
       tr(
-        "机器分给一个角色的全部台词，包括全部集数，最不自信的排在前面。改掉错的，剩下的按 [Shift]+[Enter] 一起确认；下面还有它可能漏掉的台词。",
+        "汇总模型归属给该角色的全部片段（跨所有剧集），置信度最低的排在前面。修正误判后，其余可按 [Shift]+[Enter] 一键确认；下方还列出了模型可能漏掉的片段。",
         "Everything the machine gave one character, from all episodes, least sure first. Fix the wrong ones and confirm the rest with [Shift]+[Enter]; below are the lines it may have missed.",
       ),
     ),

@@ -48,7 +48,7 @@ To install it yourself, run `scoop install ffmpeg` if you have Scoop, or downloa
 uv run avoc doctor
 ```
 
-`doctor` lists each item in turn: the operating system, the graphics card, FFmpeg, the voice separation model, the Hugging Face token, and the free disk space.
+`doctor` lists each item in turn: the operating system, the graphics card, FFmpeg, the voice separation model, and the free disk space.
 
 - "Missing" must be fixed first.
 - "Optional" can be left alone; the tool still works.
@@ -56,15 +56,9 @@ uv run avoc doctor
 
 When you report a problem, include its output.
 
-## Hugging Face token (for automatic timing)
+## Automatic subtitle timing
 
-The subtitle offset is how many seconds the subtitle times are off from the sound. The app can measure it for you with a free model from Hugging Face. To allow that, once:
-
-1. Accept the terms on the [model page](https://huggingface.co/pyannote/speaker-diarization-community-1). A Hugging Face account is free.
-2. Create a Read token on the [tokens page](https://huggingface.co/settings/tokens).
-3. Run `uv run hf auth login` and paste it.
-
-The add form shows these steps when the token is missing. Without a token you can still type the offset yourself. Runtime requirements and model sources are in [TOOLS.md](../TOOLS.md).
+The subtitle offset is how many seconds the subtitle times are off from the sound. The app measures it automatically using Silero VAD locally on the CPU, with no account or token required. You can also type the offset yourself when you already know it. Runtime requirements and model sources are in [TOOLS.md](../TOOLS.md).
 
 ## Without an NVIDIA graphics card
 

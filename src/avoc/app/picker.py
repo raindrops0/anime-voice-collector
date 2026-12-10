@@ -18,11 +18,12 @@ from typing import Any
 
 from avoc.language import say
 
-KINDS = ("video", "subtitles", "folder")
-"""What a box takes: a video file, a subtitle file, or a folder."""
+KINDS = ("video", "subtitles", "audio", "folder")
+"""What a box takes: a video file, a subtitle file, an audio file, or a folder."""
 
 VIDEO_PATTERN = "*.mkv *.mp4 *.avi *.mov *.webm *.ts *.m2ts *.flv *.wmv"
 SUBTITLE_PATTERN = "*.ass *.ssa *.srt"
+AUDIO_PATTERN = "*.wav *.flac *.mp3 *.m4a *.ogg *.opus *.aac"
 
 PROGRAM = [sys.executable, "-m", "avoc.app.picker"]
 """How to run the window. Tests swap in a small script."""
@@ -69,11 +70,13 @@ def pick(kind: str, start: Path, program: list[str] | None = None) -> str | None
         "title": {
             "video": say("选视频文件", "Pick the video file"),
             "subtitles": say("选字幕文件", "Pick the subtitle file"),
+            "audio": say("选人声文件", "Pick the vocal file"),
             "folder": say("选文件夹", "Pick a folder"),
         }[kind],
         "types": {
             "video": [(say("视频", "Video"), VIDEO_PATTERN), every],
             "subtitles": [(say("字幕", "Subtitles"), SUBTITLE_PATTERN), every],
+            "audio": [(say("音频", "Audio"), AUDIO_PATTERN), every],
             "folder": [],
         }[kind],
     }
