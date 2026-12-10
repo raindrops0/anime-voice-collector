@@ -88,8 +88,8 @@ The README comes in English (`README.md`) and Simplified Chinese (`README.zh.md`
 A release is the Windows download described in [Install](guide/install.md). Day-to-day work happens on `dev`; `main` receives one squashed commit per release. To make a release:
 
 1. Finish the changes on `dev` and run the Python, web (`check` and `build`) and doc checks.
-2. Set `version` in `pyproject.toml` and `__version__` in `src/avoc/__init__.py`, run `uv lock` to update `uv.lock`, and commit and push `dev`.
-3. Squash `dev` into `main` as a single release commit (`git checkout main`, `git merge --squash dev`, commit with a `Version X.Y.Z: ...` message), create a matching tag such as `v0.2.1` on `main`, and push `main` and the tag.
+2. Set `version` in `pyproject.toml` and `__version__` in `src/avoc/__init__.py`, run `uv lock` to update `uv.lock`, commit and push `dev`, and wait for CI (and the `dev` release-zip check) to pass.
+3. Once `dev` is green, squash `dev` into `main` as a single release commit (`git checkout main`, `git merge --squash dev`, commit with a `Version X.Y.Z: ...` message), create a matching tag such as `v0.2.1` on `main`, and push `main` and the tag.
 4. Wait for the [release workflow](../.github/workflows/release.yml) to build the zip with [make_zip.ps1](../scripts/release/make_zip.ps1), install it once to check it, and attach it to a draft release.
 5. Update the draft release with bilingual (English and Simplified Chinese) release notes, review it, and publish it.
 
