@@ -272,3 +272,59 @@ def test_versioned_media_cut_allows_private_caching(tmp_path: Path) -> None:
     fresh = client.get(f"/media/audio/{clip_id}.wav?v=1-2.5&fresh=1")
     assert fresh.status_code == 200
     assert fresh.headers.get("cache-control") == "no-cache"
+
+
+def test_download_separation_model_allows_gzip_and_catches_truncation(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    import requests
+    from audio_separator.separator import Separator
+
+    from avoc.audio import download_separation_model
+
+    class FakeResponse:
+        def __init__(self, headers: dict[str, str], chunks: list[bytes]) -> None:
+            self.status_code = 200
+            self.headers = headers
+            self._chunks = chunks
+
+        def __enter__(self) -> FakeResponse:
+            return self
+
+        def __exit__(self, *_args: Any) -> None:
+            return None
+
+        def iter_content(self, chunk_size: int = 65536) -> list[bytes]:
+            return self._chunks
+
+    responses: dict[str, FakeResponse] = {
+        "https://example.test/gzip.json": FakeResponse(
+            {"content-length": "10", "content-encoding": "gzip"},
+            [b'{"ok": true, "padding": "longer than wire size"}'],
+        ),
+        "https://example.test/truncated.bin": FakeResponse(
+            {"content-length": "100"},
+            [b"short"],
+        ),
+    }
+
+    monkeypatch.setattr(requests, "get", lambda url, **_kw: responses[url])
+
+    def fake_download_model_files(self: Any, model: str) -> None:
+        self.download_file_if_not_exists(
+            "https://example.test/gzip.json", str(tmp_path / "gzip.json")
+        )
+        if model == "truncated.ckpt":
+            self.download_file_if_not_exists(
+                "https://example.test/truncated.bin", str(tmp_path / model)
+            )
+
+    monkeypatch.setattr(Separator, "download_model_files", fake_download_model_files)
+
+    download_separation_model(lambda _: None, models_dir=tmp_path, model="ok.ckpt")
+    assert (tmp_path / "gzip.json").read_bytes().startswith(b'{"ok": true')
+
+    with pytest.raises(RuntimeError, match="Incomplete download"):
+        download_separation_model(lambda _: None, models_dir=tmp_path, model="truncated.ckpt")
+    assert not (tmp_path / "truncated.ckpt").exists()
+    assert not (tmp_path / "truncated.ckpt.part").exists()

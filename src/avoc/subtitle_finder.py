@@ -29,7 +29,7 @@ import zlib
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
 from avoc.batch import SUBTITLE_SUFFIXES, episode_number
@@ -531,10 +531,16 @@ def split_or_queries(text: str) -> list[str]:
     return unique[:4]
 
 
+def _pure_path(text: str) -> PurePath:
+    if "\\" in text or (len(text) >= 2 and text[1] == ":" and text[0].isalpha()):
+        return PureWindowsPath(text)
+    return PurePosixPath(text)
+
+
 def parse_video_clues(path_text: str) -> VideoClues:
     """Extract clean title candidates, season and episode number from a video path (or folder)."""
     cleaned_input = path_text.strip().strip('"').strip("'")
-    path = Path(cleaned_input) if cleaned_input else Path()
+    path: PurePath = _pure_path(cleaned_input) if cleaned_input else PurePosixPath()
     name = path.name
     stem = path.stem if path.suffix else path.name
     ep = episode_number(name) if name else None

@@ -140,7 +140,14 @@ def download_separation_model(
                 if response.status_code != 200:
                     # audio-separator tries the next place on this error.
                     raise RuntimeError(f"Failed to download {url}: {response.status_code}")
-                size = int(response.headers.get("content-length", 0))
+                encoding = (response.headers.get("content-encoding") or "").strip().lower()
+                # Content-Length counts compressed bytes when Content-Encoding is set,
+                # while iter_content yields decompressed bytes.
+                size = (
+                    int(response.headers.get("content-length", 0))
+                    if encoding in ("", "identity")
+                    else 0
+                )
                 if size >= 2**20:
                     where = target.parent.resolve()
                     report(

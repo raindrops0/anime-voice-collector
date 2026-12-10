@@ -300,6 +300,7 @@ def test_add_names_the_next_episode_and_resumes_after_a_failure(
     video.write_bytes(b"video")
     subtitles.write_text("1\n00:00:01,000 --> 00:00:03,000\nHi\n", encoding="utf-8")
     prepared: list[str] = []
+    monkeypatch.setattr("avoc.audio.download_separation_model", lambda *_a, **_kw: None)
     monkeypatch.setattr(pipeline, "prepare", _fake_prepare(prepared))
     embedded: list[str] = []
 
@@ -329,6 +330,7 @@ def test_add_removes_a_half_prepared_episode(tmp_path: Path, monkeypatch: Any) -
         (out / "source.flac").write_bytes(b"half")
         raise ValueError("Subtitle alignment overlap is too low")
 
+    monkeypatch.setattr("avoc.audio.download_separation_model", lambda *_a, **_kw: None)
     monkeypatch.setattr(pipeline, "prepare", broken)
     workspace = tmp_path / "ws"
     video, subtitles = tmp_path / "a.mp4", tmp_path / "a.srt"
