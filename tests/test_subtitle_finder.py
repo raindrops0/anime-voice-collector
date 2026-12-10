@@ -1,0 +1,399 @@
+"""Tests for local and online subtitle discovery, title normalization and API routes."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from avoc import subtitle_finder as sf
+from avoc.app.server import _demo_off, create_app
+from avoc.service import WorkspaceService
+
+
+def test_parse_video_clues_fansub_and_bilingual() -> None:
+    clues = sf.parse_video_clues(
+        r"D:\Downloads\[VCB-Studio] Gochuumon wa Usagi desu ka [03][Ma10p_1080p][x265_flac].mkv"
+    )
+    assert clues.primary_query == "Gochuumon wa Usagi desu ka"
+    assert clues.episode == 3
+    assert clues.season is None
+
+    bilingual = sf.parse_video_clues(
+        r"D:\Anime\[ANi] 葬送的芙莉莲 ／ Sousou no Frieren - 05 [1080P].mp4"
+    )
+    assert bilingual.queries[:2] == ["葬送的芙莉莲", "Sousou no Frieren"]
+    assert bilingual.episode == 5
+
+
+def test_parse_video_clues_falls_back_to_parent_folder() -> None:
+    clues = sf.parse_video_clues(r"D:\Anime\请问您今天要来点兔子吗\Season 2\01.mkv")
+    assert clues.primary_query == "请问您今天要来点兔子吗"
+    assert clues.season == 2
+    assert clues.episode == 1
+
+
+def test_split_or_queries_handles_separators_and_deduplicates() -> None:
+    assert sf.split_or_queries("葬送的芙莉莲 / Sousou no Frieren | 葬送的芙莉莲") == [
+        "葬送的芙莉莲",
+        "Sousou no Frieren",
+    ]
+    assert sf.split_or_queries("点兔 OR Gochuumon wa Usagi") == ["点兔", "Gochuumon wa Usagi"]
+    assert sf.split_or_queries("葬送的芙莉莲 Sousou no Frieren") == [
+        "葬送的芙莉莲",
+        "Sousou no Frieren",
+    ]
+
+
+def test_sibling_subtitles_matches_stem_and_episode(tmp_path: Path) -> None:
+    video = tmp_path / "Show - 03 [1080p].mkv"
+    video.write_bytes(b"")
+    exact = tmp_path / "Show - 03 [1080p].ja.ass"
+    exact.write_text("", encoding="utf-8")
+    same_ep = tmp_path / "[SubGroup] Show [03].chs.srt"
+    same_ep.write_text("", encoding="utf-8")
+    other_ep = tmp_path / "Show - 04.ja.ass"
+    other_ep.write_text("", encoding="utf-8")
+
+    found = sf.sibling_subtitles(video)
+    assert [f["name"] for f in found] == [exact.name, same_ep.name]
+    assert found[0]["language"] == "ja"
+    assert found[0]["exact"] is True
+    assert found[1]["language"] == "zh"
+    assert found[1]["exact"] is False
+
+
+def test_search_works_merges_bangumi_and_anilist(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_http_json(
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout: int = 12,
+    ) -> Any:
+        if "api.bgm.tv" in url:
+            return {
+                "data": [
+                    {
+                        "id": 400602,
+                        "name": "葬送のフリーレン",
+                        "name_cn": "葬送的芙莉莲",
+                        "date": "2023-09-29",
+                        "eps": 28,
+                        "type": 2,
+                    }
+                ]
+            }
+        if "graphql.anilist.co" in url:
+            return {
+                "data": {
+                    "Page": {
+                        "media": [
+                            {
+                                "id": 154587,
+                                "title": {
+                                    "native": "葬送のフリーレン",
+                                    "romaji": "Sousou no Frieren",
+                                    "english": "Frieren: Beyond Journey's End",
+                                },
+                                "synonyms": [],
+                                "seasonYear": 2023,
+                                "episodes": 28,
+                            }
+                        ]
+                    }
+                }
+            }
+        return {}
+
+    monkeypatch.setattr(sf, "_http_json", fake_http_json)
+    works = sf.search_works("葬送的芙莉莲")
+    assert len(works) == 1
+    work = works[0]
+    assert work["title"] == "葬送的芙莉莲"
+    assert work["native"] == "葬送のフリーレン"
+    assert work["romaji"] == "Sousou no Frieren"
+    assert work["anilist_id"] == 154587
+    assert work["bangumi_id"] == 400602
+
+
+def test_search_works_keeps_seasons_with_punctuation_distinct(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_http_json(
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout: int = 12,
+    ) -> Any:
+        if "api.bgm.tv" in url:
+            return {
+                "data": [
+                    {
+                        "id": 88287,
+                        "name": "ご注文はうさぎですか？",
+                        "name_cn": "请问您今天要来点兔子吗？",
+                        "date": "2014-04-10",
+                        "eps": 12,
+                        "type": 2,
+                    },
+                    {
+                        "id": 123568,
+                        "name": "ご注文はうさぎですか？？",
+                        "name_cn": "请问您今天要来点兔子吗？？",
+                        "date": "2015-10-10",
+                        "eps": 12,
+                        "type": 2,
+                    },
+                ]
+            }
+        if "graphql.anilist.co" in url:
+            return {
+                "data": {
+                    "Page": {
+                        "media": [
+                            {
+                                "id": 20517,
+                                "title": {
+                                    "native": "ご注文はうさぎですか？",
+                                    "romaji": "Gochuumon wa Usagi desu ka?",
+                                    "english": "Is the Order a Rabbit?",
+                                },
+                                "synonyms": [],
+                                "seasonYear": 2014,
+                                "episodes": 12,
+                            },
+                            {
+                                "id": 21034,
+                                "title": {
+                                    "native": "ご注文はうさぎですか？？",
+                                    "romaji": "Gochuumon wa Usagi desu ka??",
+                                    "english": "Is the Order a Rabbit?? Season 2",
+                                },
+                                "synonyms": [],
+                                "seasonYear": 2015,
+                                "episodes": 12,
+                            },
+                        ]
+                    }
+                }
+            }
+        return {}
+
+    monkeypatch.setattr(sf, "_http_json", fake_http_json)
+    works = sf.search_works("请问您今天要来点兔子吗？？")
+    assert len(works) == 2
+    assert works[0]["anilist_id"] == 21034
+    assert works[0]["year"] == 2015
+    assert works[1]["anilist_id"] == 20517
+    assert works[1]["year"] == 2014
+
+
+def test_search_online_subtitles_jimaku_and_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sf, "read_keys", lambda: {"jimaku": "test-key"})
+    monkeypatch.setattr(sf, "_load_kitsunekko_index", lambda: [])
+
+    def fake_http_json(
+        url: str,
+        *,
+        method: str = "GET",
+        headers: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        timeout: int = 12,
+    ) -> Any:
+        if "entries/search?anilist_id=154587" in url:
+            return [{"id": 99, "name": "葬送のフリーレン"}]
+        if "entries/99/files" in url:
+            return {
+                "files": [
+                    {
+                        "filename": "Frieren - 05.ja.ass",
+                        "url": "https://jimaku.cc/files/1/download",
+                        "size": 12345,
+                    }
+                ]
+            }
+        return []
+
+    monkeypatch.setattr(sf, "_http_json", fake_http_json)
+    res = sf.search_online_subtitles(
+        work={
+            "key": "anilist:154587",
+            "title": "葬送的芙莉莲",
+            "native": "葬送のフリーレン",
+            "romaji": "Sousou no Frieren",
+            "anilist_id": 154587,
+        },
+        queries=["葬送的芙莉莲"],
+        episode=5,
+        role="main",
+    )
+    assert len(res["items"]) == 1
+    assert res["items"][0]["name"] == "Frieren - 05.ja.ass"
+    assert res["items"][0]["source"] == "jimaku"
+    assert any(link["url"] == "https://jimaku.cc/entry/99" for link in res["links"])
+    assert any("a4k.net" in link["url"] for link in res["links"])
+    assert any("opensubtitles.com" in link["url"] for link in res["links"])
+    assert any("zimuku.org" in link["url"] for link in res["links"])
+
+
+def test_search_kitsunekko_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sf,
+        "_load_kitsunekko_index",
+        lambda: [
+            (
+                "Sousou no Frieren",
+                "/dirlist.php?dir=subtitles%2Fjapanese%2FSousou+no+Frieren%2F",
+            )
+        ],
+    )
+    html_body = (
+        b'<a href="subtitles/japanese/Sousou no Frieren/Frieren - 01.srt">Frieren - 01.srt</a>'
+        b'<a href="subtitles/japanese/Sousou no Frieren/Frieren - 05.srt">Frieren - 05.srt</a>'
+    )
+
+    class FakeResp:
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return html_body
+
+    monkeypatch.setattr(sf.urllib.request, "urlopen", lambda req, timeout=8: FakeResp())
+    items, dir_url = sf._search_kitsunekko(queries=["Sousou no Frieren"], episode=5)
+    assert dir_url == (
+        "https://kitsunekko.net/dirlist.php?dir=subtitles%2Fjapanese%2FSousou+no+Frieren%2F"
+    )
+    assert len(items) == 1
+    assert items[0].source == "kitsunekko"
+    assert items[0].name == "Frieren - 05.srt"
+    assert items[0].url == (
+        "https://kitsunekko.net/subtitles/japanese/Sousou%20no%20Frieren/Frieren%20-%2005.srt"
+    )
+
+
+def test_download_subtitle_rejects_untrusted_host_and_unpacks_zip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(ValueError):
+        sf.download_subtitle(
+            url="https://example.com/evil.srt",
+            name="evil.srt",
+            dest_dir=tmp_path,
+        )
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("Show - 01.ja.srt", "1\n00:00:01,000 --> 00:00:02,000\nhello\n")
+        zf.writestr("Show - 03.ja.srt", "1\n00:00:01,000 --> 00:00:02,000\ntarget\n")
+    zip_bytes = buf.getvalue()
+
+    class FakeResp:
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return zip_bytes
+
+    monkeypatch.setattr(sf.urllib.request, "urlopen", lambda req, timeout=20: FakeResp())
+    saved = sf.download_subtitle(
+        url="https://jimaku.cc/files/10/download",
+        name="Show.zip",
+        dest_dir=tmp_path,
+        episode=3,
+    )
+    assert saved.name == "Show - 03.ja.srt"
+    assert "target" in saved.read_text(encoding="utf-8")
+
+
+def test_resolve_jimaku_entry_url_without_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    sample_index = [
+        {
+            "name": "Gochuumon wa Usagi desu ka?",
+            "japanese_name": "ご注文はうさぎですか？",
+            "english_name": "Is the Order a Rabbit?",
+            "anilist_id": 20517,
+            "href": "/entry/1156",
+        },
+        {
+            "name": "Gochuumon wa Usagi desu ka??",
+            "japanese_name": "ご注文はうさぎですか？？",
+            "english_name": "Is the Order a Rabbit?? Season 2",
+            "anilist_id": 21034,
+            "href": "/entry/1248",
+        },
+    ]
+    monkeypatch.setattr(sf, "_load_jimaku_public_index", lambda kind="anime": sample_index)
+    assert (
+        sf._resolve_jimaku_entry_url(anilist_id=21034, queries=["ご注文はうさぎですか"])
+        == "https://jimaku.cc/entry/1248"
+    )
+    assert (
+        sf._resolve_jimaku_entry_url(anilist_id=None, queries=["ご注文はうさぎですか？"])
+        == "https://jimaku.cc/entry/1156"
+    )
+
+
+def test_server_subtitle_routes_and_demo_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _demo_off("POST", "/api/subtitles/local")
+    assert _demo_off("POST", "/api/subtitles/download")
+
+    monkeypatch.setattr(sf, "_config_path", lambda: tmp_path / "keys.json")
+    monkeypatch.setattr(sf, "_load_jimaku_public_index", lambda kind="anime": [])
+    monkeypatch.setattr(sf, "_load_kitsunekko_index", lambda: [])
+    monkeypatch.delenv("JIMAKU_API_KEY", raising=False)
+    monkeypatch.delenv("ASSRT_TOKEN", raising=False)
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    state = WorkspaceService(ws_dir, models=(), device="cpu", background=False)
+    client = TestClient(create_app(state))
+
+    r = client.post("/api/subtitles/local", json={"path": r"D:\Anime\Show - 02.mkv"})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["clues"]["primary_query"] == "Show"
+    assert body["clues"]["episode"] == 2
+    assert body["keys"] == {"jimaku": False, "assrt": False}
+
+    r_keys = client.post("/api/subtitles/keys", json={"jimaku": "secret-key"})
+    assert r_keys.status_code == 200
+    assert r_keys.json()["keys"] == {"jimaku": True, "assrt": False}
+
+    r_clear = client.post("/api/subtitles/keys", json={"jimaku": ""})
+    assert r_clear.status_code == 200
+    assert r_clear.json()["keys"] == {"jimaku": False, "assrt": False}
+
+    work = {
+        "key": "anilist:154587",
+        "title": "葬送的芙莉莲",
+        "native": "葬送のフリーレン",
+        "romaji": "Sousou no Frieren",
+        "anilist_id": 154587,
+    }
+    r_search = client.post(
+        "/api/subtitles/search",
+        json={"work": work, "queries": ["葬送的芙莉莲"], "episode": 5, "remember": True},
+    )
+    assert r_search.status_code == 200
+    assert len(r_search.json()["links"]) >= 3
+
+    r_again = client.post("/api/subtitles/local", json={"path": ""})
+    assert r_again.status_code == 200
+    assert r_again.json()["remembered_work"]["key"] == "anilist:154587"

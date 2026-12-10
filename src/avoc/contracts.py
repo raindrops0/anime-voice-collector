@@ -148,6 +148,41 @@ class SubtitleStylesBody(Input):
     path: str
 
 
+class SubtitleLocalBody(Input):
+    path: str = ""
+
+
+class SubtitleExtractBody(Input):
+    video: str
+    track: int = Field(ge=0)
+
+
+class SubtitleWorksBody(Input):
+    query: str
+    extra_queries: list[str] = Field(default_factory=list)
+    season: int | None = None
+
+
+class SubtitleSearchBody(Input):
+    work: dict[str, Any] | None = None
+    queries: list[str] = Field(default_factory=list)
+    episode: int | None = None
+    role: Literal["main", "display"] = "main"
+    remember: bool = False
+
+
+class SubtitleDownloadBody(Input):
+    url: str
+    name: str
+    episode: int | None = None
+    work: dict[str, Any] | None = None
+
+
+class SubtitleKeysBody(Input):
+    jimaku: str | None = None
+    assrt: str | None = None
+
+
 class PickBody(Input):
     kind: str
     """video, subtitles, audio or folder"""

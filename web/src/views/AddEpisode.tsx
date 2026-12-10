@@ -4,11 +4,12 @@ import {
   type Adding,
   type AudioTracks,
   type Check,
+  type LocalSubtitlesResult,
   type Summary,
   type SubtitleStyles as Styles,
 } from "../api";
 import { cn } from "cn";
-import { CheckIcon, CopyIcon } from "lucide-react";
+import { CheckIcon, CopyIcon, SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -21,6 +22,7 @@ import { Section } from "../components/Section";
 import { Choice } from "../components/Choice";
 import { withKeys } from "../components/Keys";
 import { PathInput } from "../components/PathInput";
+import { SubtitleFinderDialog } from "../components/SubtitleFinder";
 import { Tip } from "../components/Tip";
 import { minutes, nextEpisodeName } from "../format";
 import {
@@ -720,6 +722,31 @@ export function AddEpisode({
     if (read?.picked)
       setChosen(new Set(startingStyles(read.picked, read.style_languages ?? {}, heard, text)));
   }, [read, heard, text]);
+  const [finderRole, setFinderRole] = useState<"main" | "display" | null>(null);
+  const [localAnswer, setLocalAnswer] = useState<{
+    for: string;
+    found: LocalSubtitlesResult;
+  } | null>(null);
+  useEffect(() => {
+    const path = video.trim();
+    if (several || !path) return;
+    let current = true;
+    const timer = setTimeout(
+      () =>
+        call<LocalSubtitlesResult>("/api/subtitles/local", { path })
+          .then((f) => {
+            if (current) setLocalAnswer({ for: video, found: f });
+          })
+          .catch(() => {}),
+      300,
+    );
+    return () => {
+      current = false;
+      clearTimeout(timer);
+    };
+  }, [several, video]);
+  const localSubs =
+    !several && video.trim() && localAnswer?.for === video ? localAnswer.found : null;
   const progress = useRef<HTMLDivElement>(null);
   const run = async (body: object, url = "/api/add") => {
     setBusy(true);
@@ -1280,13 +1307,20 @@ export function AddEpisode({
               </Note>
             )
           ) : (
-            <PathInput
-              kind="subtitles"
-              value={subtitles}
-              onChange={setSubtitles}
-              placeholder={tr("主字幕文件的路径", "Path to the main subtitles")}
-              toast={toast}
-            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <PathInput
+                className="min-w-[200px] flex-1"
+                kind="subtitles"
+                value={subtitles}
+                onChange={setSubtitles}
+                placeholder={tr("主字幕文件的路径", "Path to the main subtitles")}
+                toast={toast}
+              />
+              <Button type="button" variant="outline" onClick={() => setFinderRole("main")}>
+                <SearchIcon className="mr-1 size-4" />
+                {tr("自动找", "Auto-find")}
+              </Button>
+            </div>
           )}
           {!found && (
             <Note>
@@ -1342,13 +1376,20 @@ export function AddEpisode({
         </Section>
         <Section title={tr("辅助字幕", "Secondary subtitles")} aside={tr("可以不填", "optional")}>
           {!several && (
-            <PathInput
-              kind="subtitles"
-              value={displaySubtitles}
-              onChange={setDisplaySubtitles}
-              placeholder={tr("辅助字幕文件的路径", "Path to the secondary subtitles")}
-              toast={toast}
-            />
+            <div className="flex flex-wrap items-center gap-1.5">
+              <PathInput
+                className="min-w-[200px] flex-1"
+                kind="subtitles"
+                value={displaySubtitles}
+                onChange={setDisplaySubtitles}
+                placeholder={tr("辅助字幕文件的路径", "Path to the secondary subtitles")}
+                toast={toast}
+              />
+              <Button type="button" variant="outline" onClick={() => setFinderRole("display")}>
+                <SearchIcon className="mr-1 size-4" />
+                {tr("自动找", "Auto-find")}
+              </Button>
+            </div>
           )}
           <Note>
             {tr(
@@ -1462,6 +1503,18 @@ export function AddEpisode({
           <AddCommand workspace={state.workspace} />
         </Note>
       </form>
+      <SubtitleFinderDialog
+        open={finderRole !== null}
+        onClose={() => setFinderRole(null)}
+        role={finderRole ?? "main"}
+        video={video}
+        initialLocal={localSubs}
+        onPicked={(path) => {
+          if (finderRole === "display") setDisplaySubtitles(path);
+          else setSubtitles(path);
+        }}
+        toast={toast}
+      />
     </div>
   );
 }

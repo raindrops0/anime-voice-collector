@@ -37,7 +37,13 @@ from avoc.contracts import (
     RoleBody,
     SnapshotView,
     SpokenBody,
+    SubtitleDownloadBody,
+    SubtitleExtractBody,
+    SubtitleKeysBody,
+    SubtitleLocalBody,
+    SubtitleSearchBody,
     SubtitleStylesBody,
+    SubtitleWorksBody,
     SummaryView,
 )
 from avoc.contracts import (
@@ -81,6 +87,7 @@ DEMO_OFF = (
     "/api/install-ffmpeg",
     "/api/audio-tracks",
     "/api/subtitle-styles",
+    "/api/subtitles",
     "/api/export",
 )
 """What the online demo turns off: everything that reads or writes files on the server's disk
@@ -496,6 +503,92 @@ def create_app(state: AppState) -> Any:
             "languages": list(languages),
             "style_languages": by_style,
         }
+
+    @app.post("/api/subtitles/local")
+    def post_subtitles_local(body: SubtitleLocalBody) -> dict[str, Any]:
+        """Inspect a video path for filename/folder title clues, sibling subtitle files and
+        embedded subtitle tracks, plus the workspace's remembered show and saved API key status."""
+        from dataclasses import asdict
+
+        from avoc.subtitle_finder import (
+            embedded_subtitle_tracks,
+            key_status,
+            parse_video_clues,
+            read_remembered_work,
+            sibling_subtitles,
+        )
+
+        raw = body.path.strip()
+        clues = asdict(parse_video_clues(raw))
+        path = clean_path(raw) if raw else None
+        is_file = path is not None and path.is_file()
+        return {
+            "clues": clues,
+            "siblings": sibling_subtitles(path) if is_file else [],
+            "embedded": embedded_subtitle_tracks(path) if is_file else [],
+            "remembered_work": read_remembered_work(state.workspace.labels_dir),
+            "keys": key_status(),
+        }
+
+    @app.post("/api/subtitles/extract")
+    def post_subtitles_extract(body: SubtitleExtractBody) -> dict[str, Any]:
+        """Extract one embedded text subtitle track from a video into workspace/subtitles."""
+        from avoc.subtitle_finder import extract_embedded_subtitle
+
+        try:
+            out = extract_embedded_subtitle(
+                clean_path(body.video), body.track, state.workspace.root / "subtitles"
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        return {"path": str(out)}
+
+    @app.post("/api/subtitles/works")
+    def post_subtitles_works(body: SubtitleWorksBody) -> dict[str, Any]:
+        """Look up official anime / show titles on Bangumi and AniList."""
+        from avoc.subtitle_finder import search_works
+
+        works = search_works(body.query, extra_queries=body.extra_queries, season=body.season)
+        return {"works": works}
+
+    @app.post("/api/subtitles/search")
+    def post_subtitles_search(body: SubtitleSearchBody) -> dict[str, Any]:
+        """Search configured online subtitle providers and return pre-filled site links."""
+        from avoc.subtitle_finder import save_remembered_work, search_online_subtitles
+
+        if body.remember and body.work:
+            save_remembered_work(state.workspace.labels_dir, body.work)
+        return search_online_subtitles(
+            work=body.work,
+            queries=body.queries,
+            episode=body.episode,
+            role=body.role,
+        )
+
+    @app.post("/api/subtitles/download")
+    def post_subtitles_download(body: SubtitleDownloadBody) -> dict[str, Any]:
+        """Download one subtitle file (or unpack a zip) into workspace/subtitles."""
+        from avoc.subtitle_finder import download_subtitle, save_remembered_work
+
+        try:
+            out = download_subtitle(
+                url=body.url,
+                name=body.name,
+                dest_dir=state.workspace.root / "subtitles",
+                episode=body.episode,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if body.work:
+            save_remembered_work(state.workspace.labels_dir, body.work)
+        return {"path": str(out)}
+
+    @app.post("/api/subtitles/keys")
+    def post_subtitles_keys(body: SubtitleKeysBody) -> dict[str, Any]:
+        """Save or clear personal subtitle provider API keys in the user's config folder."""
+        from avoc.subtitle_finder import save_keys
+
+        return {"keys": save_keys(jimaku=body.jimaku, assrt=body.assrt)}
 
     @app.post("/api/pick")
     def post_pick(body: PickBody) -> dict[str, Any]:
