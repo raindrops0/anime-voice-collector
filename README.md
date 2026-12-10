@@ -1,6 +1,6 @@
 <div align="center">
 
-<h1><img src="https://github.com/user-attachments/assets/6fe2b479-0f71-46ec-b5bc-9142184db72b" height="48" align="center" alt=""> anime-voice-collector</h1>
+<h1><img src="https://github.com/user-attachments/assets/6fe2b479-0f71-46ec-b5bc-9142184db72b" height="48" align="center" alt=""> anime-voice-collector (avoc)</h1>
 
 **English** · [简体中文](README.zh.md)
 
