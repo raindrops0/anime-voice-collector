@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from avoc.adding import clean_path
 from avoc.contracts import (
     AcceptBody,
     AddBody,
@@ -160,7 +160,6 @@ class Operations:
         if ws.demo and operation in ("add", "export"):
             raise ValueError(say("试用版不能添加或导出", "the demo cannot add or export"))
         if operation == "add":
-            from avoc.adding import clean_path
             from avoc.pipeline import next_episode_name
             from avoc.project import validate_name
 
@@ -196,7 +195,10 @@ class Operations:
         if operation == "export":
             export_body = ExportBody.model_validate(payload)
             plan = ws.plan_export(
-                export_body.roles, export_body.include_auto, export_body.form, Path(export_body.out)
+                export_body.roles,
+                export_body.include_auto,
+                export_body.form,
+                clean_path(export_body.out),
             )
             return ws.jobs.create("export", plan, ws.store._db)
         if operation == "suggest":

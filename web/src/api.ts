@@ -135,10 +135,20 @@ export interface SubtitleKeyStatus {
   assrt: boolean;
 }
 
+export interface LocalSubtitleFolder {
+  path: string;
+  name: string;
+  count: number;
+  languages: string[];
+  same_as_videos: boolean;
+}
+
 export interface LocalSubtitlesResult {
   clues: VideoClues;
   siblings: SiblingSubtitle[];
+  folders?: LocalSubtitleFolder[];
   embedded: EmbeddedSubtitleTrack[];
+  video_count?: number;
   remembered_work: WorkCandidate | null;
   keys: SubtitleKeyStatus;
 }
@@ -206,6 +216,16 @@ export interface ExportResult {
 
 /* ───────────── Talking to the server ───────────── */
 
+export class ApiError extends Error {
+  status?: number;
+  jobState?: string;
+  constructor(message: string, opts?: { status?: number; jobState?: string }) {
+    super(message);
+    this.status = opts?.status;
+    this.jobState = opts?.jobState;
+  }
+}
+
 /* Every request says which language the page is in, so the server's messages come back in it too. */
 export async function call<T>(url: string, body?: unknown): Promise<T> {
   const lang = currentLanguage();
@@ -258,7 +278,7 @@ export async function call<T>(url: string, body?: unknown): Promise<T> {
         );
       else detail = response.statusText || `HTTP ${response.status}`;
     }
-    throw new Error(sentence(detail));
+    throw new ApiError(sentence(detail), { status: response.status });
   }
   return response.json() as Promise<T>;
 }
@@ -284,7 +304,7 @@ export async function waitForJob<T>(id: string, signal?: AbortSignal): Promise<T
     const job = await call<Job>(`/api/jobs/${encodeURIComponent(id)}`);
     if (job.state === "done") return job.result as T;
     if (["failed", "stopped", "interrupted"].includes(job.state))
-      throw new Error(job.error || sentence(job.state));
+      throw new ApiError(job.error || sentence(job.state), { jobState: job.state });
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   throw new Error("Stopped waiting");
@@ -341,8 +361,10 @@ const warmed = new Set<string>();
 export function warm(clips: (Clip | undefined)[], kind: MediaKind, context = 0) {
   for (const clip of clips) {
     if (!clip) continue;
-    const url = media(kind, clip.id, context);
+    const version = `${clip.start}-${clip.end}`;
+    const url = media(kind, clip.id, context, 0, version);
     if (warmed.has(url)) continue;
+    if (warmed.size > 400) warmed.clear();
     warmed.add(url);
     fetch(url, { priority: "low" }).catch(() => warmed.delete(url));
   }

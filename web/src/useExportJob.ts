@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { call, command, waitForJob, type ExportResult, type Job } from "./api";
+import { ApiError, call, command, waitForJob, type ExportResult, type Job } from "./api";
 import { tr } from "./language";
 
 interface PendingExport {
@@ -62,7 +62,13 @@ export function useExportJob(
           setBusy(false);
           const wasCancelled = cancelledByUser.current;
           cancelledByUser.current = false;
-          if (wasCancelled || e.message.includes("stopped") || e.message.includes("not found")) {
+          const apiErr = e instanceof ApiError ? e : null;
+          if (
+            wasCancelled ||
+            apiErr?.status === 404 ||
+            apiErr?.jobState === "stopped" ||
+            apiErr?.jobState === "failed"
+          ) {
             localStorage.removeItem(key);
             setId(null);
           }

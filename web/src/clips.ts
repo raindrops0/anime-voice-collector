@@ -166,6 +166,11 @@ export const skippedOf = (clips: Clip[]) =>
    them most likely first; they are re-sorted only when the list is updated, so it doesn't jump under your hand. */
 export const maybeListOf = (clips: Clip[]) => clips.filter((c) => c.maybe);
 
+/* An old "Not a target" line listed under Maybe missed because it was labeled before the open character became a
+   target: it still waits to be rechecked (Q or Enter) until the server's newest Maybe missed list drops it. */
+export const needsRecheck = (clip: Clip, missedNextIds?: Set<string> | null) =>
+  !!clip.maybe && clip.label === OTHER && (!missedNextIds || missedNextIds.has(clip.id));
+
 /* The lines that join or leave Maybe missed when the server's newest list of them, `missed`, replaces the list's. */
 export const missedChanges = (clips: Clip[], missed: Clip[]) => {
   const now = new Set(maybeListOf(clips).map((c) => c.id));

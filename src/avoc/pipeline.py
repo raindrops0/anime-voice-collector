@@ -4,6 +4,7 @@ and cache the voiceprints."""
 from __future__ import annotations
 
 import math
+import os
 import re
 import shutil
 from collections import Counter
@@ -118,6 +119,7 @@ def prepare(
     styles: list[str] | None = None,
     spoken: str | None = None,
     skip_separation: bool = False,
+    move_vocals: bool = False,
 ) -> dict[str, Any]:
     """Each subtitle line is a clip. When the subtitles are in the spoken language alone, an entry
     where two people speak becomes one clip per person (see `turn_lines` in
@@ -154,7 +156,7 @@ def prepare(
         separate_vocals,
     )
     from avoc.stages.subtitle import (
-        MIN_OVERLAP_RATIO,
+        alignment_matches,
         find_offsets,
         load_lines,
         pick_styles,
@@ -227,6 +229,7 @@ def prepare(
                 "The original audio track has a sample rate below 32000 Hz",
             )
         )
+    source_vocals = vocals if (vocals is not None and not skip_separation) else None
     if skip_separation:
         vocals = audio
     elif vocals:
@@ -266,7 +269,7 @@ def prepare(
         speech = detect_speech(analysis)
         parts, overlap = find_offsets(lines, speech, source.duration)
         offset = parts[0][1]
-        if overlap < MIN_OVERLAP_RATIO:
+        if not alignment_matches(lines, speech, source.duration, parts, overlap):
             raise ValueError(
                 say(
                     f"字幕和声音只重合 {overlap}，太低了。检查字幕和片源是不是对得上",
@@ -285,6 +288,27 @@ def prepare(
     rows = segment_rows(name, tightened(analysis, [(a, b) for a, b in spans if b > a]))
     if not rows:
         raise ValueError(say("字幕全都落在音轨外面", "All subtitles fall outside the audio track"))
+    unlink_after: Path | None = None
+    if move_vocals and source_vocals is not None:
+        # Place a copy/hardlink into the episode folder and only unlink the user's source vocal
+        # file after `segments.json` and `episode.json` are saved, so a late error or interrupt
+        # never deletes the user's file when the half-built output folder is cleaned up.
+        sep_dir = out / "separated"
+        sep_dir.mkdir(parents=True, exist_ok=True)
+        if vocals == source_vocals:
+            dest = sep_dir / source_vocals.name
+            if source_vocals.resolve() != dest.resolve():
+                try:
+                    os.link(source_vocals, dest)
+                except OSError:
+                    shutil.copy2(source_vocals, dest)
+                unlink_after = source_vocals
+            vocals = dest
+        else:
+            dest = sep_dir / f"{source_vocals.stem}.flac"
+            shutil.move(str(vocals), str(dest))
+            unlink_after = source_vocals
+            vocals = dest
     episode = {
         "schema": "episode.v1",
         "name": name,
@@ -305,6 +329,8 @@ def prepare(
     }
     write_json(out / "segments.json", rows)
     save_episode(out, episode)
+    if unlink_after is not None:
+        unlink_after.unlink(missing_ok=True)
     return {
         "episode": name,
         "segments": len(rows),
@@ -575,6 +601,7 @@ def add_episode(
     display_subtitles: Path | None = None,
     vocals: Path | None = None,
     skip_separation: bool = False,
+    move_vocals: bool = False,
 ) -> dict[str, Any]:
     """One command adds one episode: `prepare`, the few voiceprints the interface needs, and the
     secondary subtitles if given. `report` gets one line for each step. `styles` are the subtitle
@@ -608,7 +635,6 @@ def add_episode(
         (subtitles, "主字幕", "Main subtitles"),
         (display_subtitles, "辅助字幕", "Secondary subtitles"),
         (audio, "音轨", "Audio track"),
-        (vocals, "人声文件", "Vocal track"),
     ):
         if path is not None and not path.is_file():
             raise ValueError(say(f"找不到{zh}：{path}", f"{en} not found: {path}"))
@@ -616,6 +642,8 @@ def add_episode(
         name = find_episode_by_video(workspace, video) or next_episode_name(workspace)
     validate_name(name)
     out = workspace / "episodes" / name
+    if vocals is not None and not (out / "episode.json").exists() and not vocals.is_file():
+        raise ValueError(say(f"找不到人声文件：{vocals}", f"Vocal track not found: {vocals}"))
     device = resolve_device(device)
     report(
         say(
@@ -716,10 +744,13 @@ def add_episode(
                 styles,
                 spoken,
                 skip_separation,
+                move_vocals,
             )
         except BaseException:
             if out.exists():
-                shutil.rmtree(out)
+                from avoc.adding import _remove
+
+                _remove(out)
             raise
         from avoc.stages.subtitle import describe_parts
 
@@ -821,3 +852,122 @@ def embed(directory: Path, model: str = FRONTIER, device: str = "auto") -> dict[
     write_json(cache / "metadata.json", records)
     write_json(cache / "cache.json", signature)
     return {"episode": episode["name"], "embedded": len(records), "cached": False}
+
+
+def separate_media(
+    source: Path,
+    out_dir: Path | None = None,
+    *,
+    spoken: str | None = None,
+    device: str = "auto",
+    precision: str | None = None,
+    overwrite: bool = False,
+    report: Callable[[str], None] = print,
+) -> dict[str, Any]:
+    """Run voice separation on one video/audio file or every video in a folder, saving
+    `<stem>.vocals.flac` into `out_dir`. Existing outputs are skipped unless `overwrite=True`,
+    so an interrupted batch run picks up where it left off."""
+    import shutil
+    import tempfile
+
+    from avoc.audio import (
+        MODELS_DIR,
+        PRECISIONS,
+        audio_info,
+        audio_tracks,
+        can_read,
+        download_separation_model,
+        extract_audio,
+        separate_vocals,
+    )
+    from avoc.batch import AUDIO_SUFFIXES, VIDEO_SUFFIXES
+
+    if spoken is not None:
+        check_language(spoken)
+    if precision is not None and precision not in PRECISIONS:
+        raise ValueError(f"precision must be one of {', '.join(PRECISIONS)}, got {precision}")
+
+    if source.is_file():
+        files = [source]
+        target_dir = out_dir or (source.parent / "vocals")
+    elif source.is_dir():
+        videos = sorted(
+            p for p in source.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES
+        )
+        files = videos or sorted(
+            p for p in source.iterdir() if p.is_file() and p.suffix.lower() in AUDIO_SUFFIXES
+        )
+        if not files:
+            raise ValueError(
+                say(
+                    f"文件夹里没有找到视频或音频文件：{source}",
+                    f"No video or audio files found in: {source}",
+                )
+            )
+        target_dir = out_dir or (source / "vocals")
+    else:
+        raise ValueError(
+            say(f"找不到输入文件或文件夹：{source}", f"Input file or folder not found: {source}")
+        )
+
+    resolved_device = resolve_device(device)
+    chosen_precision = precision or ("fp16" if resolved_device == "cuda" else "fp32")
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    done: list[str] = []
+    skipped: list[str] = []
+    pending: list[tuple[Path, Path]] = []
+    for item in files:
+        dest = target_dir / f"{item.stem}.vocals.flac"
+        if dest.is_file() and not overwrite:
+            skipped.append(str(dest))
+        else:
+            pending.append((item, dest))
+
+    if skipped:
+        report(
+            say(
+                f"跳过已分离的 {len(skipped)} 个文件",
+                f"Skipping {len(skipped)} already separated file(s)",
+            )
+        )
+    if pending:
+        download_separation_model(report, MODELS_DIR)
+
+    total = len(pending)
+    for idx, (item, dest) in enumerate(pending, 1):
+        report(
+            say(
+                f"[{idx}/{total}] 正在分离人声：{item.name}",
+                f"[{idx}/{total}] Separating vocals: {item.name}",
+            )
+        )
+        with tempfile.TemporaryDirectory(
+            prefix=".avoc-sep-", dir=target_dir, ignore_cleanup_errors=True
+        ) as tmp:
+            tmp_path = Path(tmp)
+            tracks = audio_tracks(item)
+            if not tracks and not can_read(item):
+                raise ValueError(
+                    say(
+                        f"FFmpeg 读不了这个文件：{item}",
+                        f"FFmpeg cannot read this file: {item}",
+                    )
+                )
+            if not tracks:
+                raise ValueError(say(f"文件里没有音轨：{item}", f"No audio track found in: {item}"))
+            track, _, _ = choose_track(tracks, spoken)
+            extracted = tmp_path / "source.flac"
+            extract_audio(item, extracted, track or 0)
+            info = audio_info(extracted)
+            produced = separate_vocals(
+                extracted,
+                tmp_path / "out",
+                MODELS_DIR,
+                info.sample_rate,
+                precision=chosen_precision,
+            )
+            shutil.move(str(produced), str(dest))
+            done.append(str(dest))
+
+    return {"out": str(target_dir), "separated": done, "skipped": skipped}

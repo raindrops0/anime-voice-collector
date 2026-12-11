@@ -15,6 +15,7 @@ from avoc.language import say
 
 VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".mov", ".webm", ".ts", ".m2ts", ".flv", ".wmv"}
 SUBTITLE_SUFFIXES = {".ass", ".ssa", ".srt"}
+AUDIO_SUFFIXES = {".wav", ".flac", ".m4a", ".mp3", ".ogg", ".opus", ".aac", ".wma"}
 
 NUMBER_RULES = [
     re.compile(r"S\d{1,2}\s*E(\d{1,3})(?!\d)", re.IGNORECASE),
@@ -43,6 +44,8 @@ def files_in(text: str, suffixes: set[str], what: str) -> list[Path]:
     """The files of one kind in a folder. A file picked in the folder stands for its folder."""
     from avoc.adding import clean_path
 
+    if not text.strip():
+        raise ValueError(say(f"请填写{what}文件夹", f"please give the {what} folder"))
     path = clean_path(text)
     folder = path.parent if path.is_file() else path
     if not folder.is_dir():
@@ -52,18 +55,28 @@ def files_in(text: str, suffixes: set[str], what: str) -> list[Path]:
     return sorted(p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in suffixes)
 
 
-def pair(videos: str, subtitles: str, display_subtitles: str = "") -> dict[str, Any]:
-    """Every episode number found in either folder, with the files that carry it. A number can
-    have several files, such as two encodes of one episode; the page lets the person narrow them
-    down. Files with no number are listed apart."""
-    kinds = {
+def pair(
+    videos: str,
+    subtitles: str = "",
+    display_subtitles: str = "",
+    vocals: str = "",
+) -> dict[str, Any]:
+    """Every episode number found in the folders, with the files that carry it. `subtitles` may
+    be empty so the page can list matched videos right after the video folder is picked. A number
+    can have several files, such as two encodes of one episode; the page lets the person narrow
+    them down. Files with no number are listed apart."""
+    kinds: dict[str, list[Path]] = {
         "videos": files_in(videos, VIDEO_SUFFIXES, say("视频", "video")),
-        "subtitles": files_in(subtitles, SUBTITLE_SUFFIXES, say("字幕", "subtitle")),
+        "subtitles": files_in(subtitles, SUBTITLE_SUFFIXES, say("字幕", "subtitle"))
+        if subtitles.strip()
+        else [],
     }
     if display_subtitles.strip():
         kinds["display_subtitles"] = files_in(
             display_subtitles, SUBTITLE_SUFFIXES, say("辅助字幕", "secondary subtitle")
         )
+    if vocals.strip():
+        kinds["vocals"] = files_in(vocals, AUDIO_SUFFIXES, say("人声", "vocal audio"))
     episodes: dict[int, dict[str, list[str]]] = {}
     no_number: list[str] = []
     for kind, paths in kinds.items():

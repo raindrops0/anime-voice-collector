@@ -24,7 +24,7 @@ import {
 import { pct } from "../format";
 import { tr } from "../language";
 import { needsText } from "../purpose";
-import { CONTEXTS, playLog, SPEEDS, type Player, type Sound } from "../playback";
+import { CONTEXTS, playLog, releaseMedia, SPEEDS, type Player, type Sound } from "../playback";
 import { EpisodePlayer } from "./EpisodePlayer";
 import { WaveformTimeline } from "./WaveformTimeline";
 import { Avatar } from "./Avatar";
@@ -106,6 +106,9 @@ interface StageProps {
   /* Targets the machine does not guess yet, and how many confirmed lines it waits for. */
   waiting: Record<string, { lines: number; others: number }>;
   minLabels: number;
+  /* Set when the current line is an old "Not a target" listed under Maybe missed for this character, waiting to be
+     rechecked against them. */
+  recheckRole?: string;
 }
 
 /* ───────────── Stage: picture, line, who is it ───────────── */
@@ -137,6 +140,7 @@ export function Stage({
   dock,
   waiting,
   minLabels,
+  recheckRole,
 }: StageProps) {
   /* Targets not guessed yet, in dock order; those short of lines; and whether any has no "Not a target" to compare with. */
   const waits = dock.filter((n) => waiting[n]);
@@ -255,6 +259,7 @@ export function Stage({
   );
   const hasDraftRange = !!activeRange;
   useEffect(() => {
+    cutEndedAt.current = null;
     if (fromCopy) return;
     playerRef.current = {
       replay: () => {
@@ -279,6 +284,7 @@ export function Stage({
         if (!p || p.readyState < HTMLMediaElement.HAVE_METADATA) return null;
         if (p.paused && cutEndedAt.current !== null) return cutEndedAt.current;
         const a = audioRef.current;
+        if (!hasDraftRange && (p.ended || (a && a.ended))) return playEnd;
         const raw =
           clip &&
           hasVideo &&
@@ -342,6 +348,17 @@ export function Stage({
     frame = requestAnimationFrame(watch);
     return () => cancelAnimationFrame(frame);
   }, [fromCopy, hasDraftRange, clipOrigin, playEnd]);
+
+  useEffect(() => {
+    cutEndedAt.current = null;
+    if (fromCopy) return;
+    const m = mediaRef.current;
+    const a = audioRef.current;
+    return () => {
+      releaseMedia(m);
+      if (a && a !== m) releaseMedia(a);
+    };
+  }, [fromCopy, cutKey, hasVideo, sound]);
 
   if (!clip) {
     return (
@@ -437,7 +454,7 @@ export function Stage({
               playerRef={playerRef}
               onEnded={onEnded}
               onReady={ready}
-              onFail={() => setBroken((b) => [...b, clip.episode])}
+              onFail={() => setBroken((b) => (b.includes(clip.episode) ? b : [...b, clip.episode]))}
               onPlaying={(on) => setPlayingFor(on ? shown : null)}
             />
           </>
@@ -455,7 +472,9 @@ export function Stage({
               muted={vocals}
               onLoadedMetadata={(e) => applyPendingCutSeek(e.currentTarget)}
               onCanPlay={ready}
-              onError={() => fail("video")}
+              onError={(e) => {
+                if (e.currentTarget.getAttribute("src")) fail("video");
+              }}
               onClick={(e) => {
                 const el = e.currentTarget;
                 if (el.paused) {
@@ -483,7 +502,10 @@ export function Stage({
                 follow(e);
               }}
               onSeeked={(e) => follow(e, true)}
-              onEnded={onEnded}
+              onEnded={() => {
+                if (!hasDraftRange) cutEndedAt.current = playEnd;
+                onEnded();
+              }}
             ></video>
             {vocals && (
               <audio
@@ -504,7 +526,9 @@ export function Stage({
                     follow({ currentTarget: picture } as SyntheticEvent<HTMLVideoElement>);
                   }
                 }}
-                onError={() => fail("audio")}
+                onError={(e) => {
+                  if (e.currentTarget.getAttribute("src")) fail("audio");
+                }}
               ></audio>
             )}
           </>
@@ -523,8 +547,13 @@ export function Stage({
               autoPlay
               onLoadedMetadata={(e) => applyPendingCutSeek(e.currentTarget)}
               onCanPlay={ready}
-              onError={() => fail("audio")}
-              onEnded={onEnded}
+              onError={(e) => {
+                if (e.currentTarget.getAttribute("src")) fail("audio");
+              }}
+              onEnded={() => {
+                if (!hasDraftRange) cutEndedAt.current = playEnd;
+                onEnded();
+              }}
             ></audio>
           </>
         )}
@@ -670,12 +699,20 @@ export function Stage({
       {label ? (
         <>
           <div className={ASK}>
-            {label === IGNORED ? tr("已忽略", "Ignored") : tr("已确认", "Confirmed")}
+            {recheckRole
+              ? tr("待复查", "Recheck")
+              : label === IGNORED
+                ? tr("已忽略", "Ignored")
+                : tr("已确认", "Confirmed")}
           </div>
           <div
             className={cn(
               "flex items-center gap-2.5 rounded-lg px-3 py-2.5",
-              label === IGNORED ? "bg-muted text-muted-foreground" : "bg-success/10 text-success",
+              recheckRole
+                ? "bg-warning/15 text-warning"
+                : label === IGNORED
+                  ? "bg-muted text-muted-foreground"
+                  : "bg-success/10 text-success",
             )}
           >
             <Avatar
@@ -714,14 +751,27 @@ export function Stage({
               </div>
               <div className="mt-0.5 text-xs">
                 {withKeys(
-                  tr(
-                    "如需修改，请按对应数字键或在下方重新选择；[Shift] + 数字键标记为低质量",
-                    "To change it, press another number key or pick below. [Shift] + number means low quality",
-                  ),
+                  recheckRole
+                    ? tr(
+                        `在添加 ${recheckRole} 之前标为「不是目标」，尚未对比过 ${recheckRole}。若仍不是目标，按 [Q] 或 [Enter] 再次确认；若是 ${recheckRole}，按对应数字键改标`,
+                        `Labeled "Not a target" before ${recheckRole} was a target, so it has not been checked against ${recheckRole} yet. Press [Q] or [Enter] to confirm it is still not a target, or pick ${recheckRole} below`,
+                      )
+                    : tr(
+                        "如需修改，请按对应数字键或在下方重新选择；[Shift] + 数字键标记为低质量",
+                        "To change it, press another number key or pick below. [Shift] + number means low quality",
+                      ),
                 )}
               </div>
             </div>
           </div>
+          {recheckRole && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              <Button onClick={onAccept}>
+                {tr("仍不是目标", "Still not a target")}
+                <Kbd className="ml-1">Q</Kbd>
+              </Button>
+            </div>
+          )}
         </>
       ) : (
         <>
@@ -784,6 +834,11 @@ export function Stage({
                   模型尚未开始预测 {waits.join("、")}。
                   {few.length > 0 &&
                     `一个角色确认满 ${minLabels} 句后才开始猜，现在${few.map((n) => `${n} 已确认 ${waiting[n].lines} 句`).join("，")}。`}
+                  {few.some((n) => waiting[n].lines > 0) && (
+                    <>
+                      可到「角色」页（<Kbd>O</Kbd>）查看按声纹找出的相似台词。
+                    </>
+                  )}
                   {lonely && (
                     <>
                       它还得先听过别人的声音：不是你要收集的人，按 <Kbd>Q</Kbd> 标「不是目标」。
@@ -794,6 +849,12 @@ export function Stage({
                   The machine is not guessing {waits.join(", ")} yet.{" "}
                   {few.length > 0 &&
                     `It starts once ${minLabels} lines of a character are confirmed; so far ${few.map((n) => `${n} has ${waiting[n].lines}`).join(", ")}. `}
+                  {few.some((n) => waiting[n].lines > 0) && (
+                    <>
+                      Open Characters (<Kbd>O</Kbd>) to see similar-sounding lines found by
+                      voiceprint.{" "}
+                    </>
+                  )}
                   {lonely && (
                     <>
                       It also needs to hear other people first: label people you don't want to

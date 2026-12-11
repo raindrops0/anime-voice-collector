@@ -21,6 +21,16 @@ MAX_LINE = 20.0
 SEARCH_SECONDS = 30.0
 STEP = 0.01
 MIN_OVERLAP_RATIO = 0.5
+MIN_SUBTITLE_COVERAGE = 0.7
+"""When extra singing or background voices pull whole-episode overlap below `MIN_OVERLAP_RATIO`,
+the subtitles still match if at least this share of their time lands on detected speech."""
+MIN_COVERAGE_GAIN = 0.45
+"""How much of the gap between random-shift coverage and 1.0 the matched offset must close."""
+MIN_PEAK_SIGMA = 6.0
+"""How many standard deviations the matched coverage must sit above shifts at least 5 s away."""
+MIN_FALLBACK_SUBTITLE_SECONDS = 20.0
+"""The coverage check only applies when there is enough subtitle time that random alignments
+cannot match by luck."""
 
 OTHER_ENCODINGS = ["gb18030", "big5", "cp932", "euc_jp", "euc_kr", "cp1252"]
 """Encodings tried for a file that is not UTF-8. Older Chinese subtitles are often GBK (GB18030
@@ -508,6 +518,66 @@ def find_offsets(
     moved = _mask(shift_lines(lines, parts), length)
     union = float(((moved + spoken) > 0).sum())
     return parts, round(float((moved * spoken).sum()) / union if union else 0.0, 4)
+
+
+def alignment_matches(
+    lines: list[tuple[float, float]],
+    speech: list[tuple[float, float]],
+    duration: float,
+    parts: Parts,
+    overlap: float,
+) -> bool:
+    """Whether the measured alignment genuinely matches this episode's audio.
+
+    Usually whole-episode overlap (intersection over union) is at least `MIN_OVERLAP_RATIO`.
+    Episodes with long singing (OP/ED left out of dialogue styles) or heavy background voices can
+    have far more detected speech than dialogue subtitles, pulling the union down even when the
+    subtitles line up cleanly. In that case, accept the alignment if most of the subtitle time
+    lands on speech and stands sharply above unrelated shifts at least 5 seconds away.
+    """
+    if overlap >= MIN_OVERLAP_RATIO:
+        return True
+    if not lines or not speech:
+        return False
+    import numpy as np
+
+    length = int((duration + SEARCH_SECONDS) / STEP)
+    if length <= 0:
+        return False
+    moved = _mask(shift_lines(lines, parts), length)
+    sub_cells = float(moved.sum())
+    if sub_cells * STEP < MIN_FALLBACK_SUBTITLE_SECONDS:
+        return False
+    spoken = _mask(speech, length)
+    coverage = float((moved * spoken).sum()) / sub_cells
+    if coverage < MIN_SUBTITLE_COVERAGE:
+        return False
+
+    subtitle = _mask(lines, length)
+    reach = min(round(SEARCH_SECONDS / STEP), length - 1)
+    n = 1 << (2 * length - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(spoken, n) * np.conj(np.fft.rfft(subtitle, n)), n)
+    sub_prefix = np.concatenate([[0.0], np.cumsum(subtitle)])
+    shifts = np.arange(-reach, reach + 1)
+    inter = np.round(corr[shifts % n]).clip(min=0.0)
+    moved_sum = np.where(
+        shifts >= 0,
+        sub_prefix[length - np.maximum(shifts, 0)],
+        sub_prefix[length] - sub_prefix[np.maximum(-shifts, 0)],
+    )
+    rec = np.divide(inter, moved_sum, out=np.zeros_like(inter), where=moved_sum > 0)
+    shift_seconds = shifts * STEP
+    far = np.ones(len(shifts), dtype=bool)
+    for _, off in parts:
+        far &= np.abs(shift_seconds - off) >= 5.0
+    bg = rec[far]
+    if bg.size == 0:
+        return False
+    bg_median = float(np.median(bg))
+    gain = (coverage - bg_median) / (1.0 - bg_median) if bg_median < 1.0 else 0.0
+    bg_std = float(np.std(bg))
+    sigma = (coverage - float(np.mean(bg))) / bg_std if bg_std > 0 else float("inf")
+    return gain >= MIN_COVERAGE_GAIN and sigma >= MIN_PEAK_SIGMA
 
 
 def subtitle_lines(episode: dict[str, Any]) -> list[tuple[float, float, str]]:

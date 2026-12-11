@@ -37,7 +37,9 @@ from avoc.contracts import (
     RoleBody,
     SnapshotView,
     SpokenBody,
+    SubtitleDownloadBatchBody,
     SubtitleDownloadBody,
+    SubtitleExtractBatchBody,
     SubtitleExtractBody,
     SubtitleKeysBody,
     SubtitleLocalBody,
@@ -263,10 +265,12 @@ def create_app(state: AppState) -> Any:
             return clips_where(lambda c: episode is None or c.episode == episode)
 
     @app.get("/api/groups")
-    def read_groups(episode: str | None = None) -> list[dict[str, Any]]:
+    def read_groups(
+        episode: str | None = None, include_other: bool = False
+    ) -> list[dict[str, Any]]:
         with state.lock:
             state.retrain_if_changed()
-            return state.groups(episode)
+            return state.groups(episode, include_other=include_other)
 
     @app.get("/api/references")
     def read_references(name: str) -> list[dict[str, Any]]:
@@ -331,7 +335,7 @@ def create_app(state: AppState) -> Any:
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:
         try:
-            return state.export(body.roles, body.include_auto, body.form, Path(body.out))
+            return state.export(body.roles, body.include_auto, body.form, clean_path(body.out))
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -366,15 +370,18 @@ def create_app(state: AppState) -> Any:
         path = clean_path(body.path)
         if not path.is_file():
             raise HTTPException(400, say(f"找不到视频：{path}", f"cannot find the video: {path}"))
-        tracks = audio_tracks(path)
-        if not tracks and not can_read(path):
-            raise HTTPException(
-                400,
-                say(
-                    "FFmpeg 读不了这个文件，它是视频吗",
-                    "FFmpeg cannot read this file. Is it a video?",
-                ),
-            )
+        try:
+            tracks = audio_tracks(path)
+            if not tracks and not can_read(path):
+                raise HTTPException(
+                    400,
+                    say(
+                        "FFmpeg 读不了这个文件，它是视频吗",
+                        "FFmpeg cannot read this file. Is it a video?",
+                    ),
+                )
+        except RuntimeError as exc:
+            raise HTTPException(400, str(exc)) from exc
         if not tracks:
             return {"tracks": [], "number": None, "language": None, "from": None}
         number, language, how = choose_track(tracks, None)
@@ -441,6 +448,7 @@ def create_app(state: AppState) -> Any:
                 display_subtitles=shown,
                 vocals=vocals,
                 skip_separation=body.skip_separation,
+                move_vocals=body.move_vocals,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
@@ -450,7 +458,12 @@ def create_app(state: AppState) -> Any:
         try:
             if body.resume:
                 return state.adding.carry_on_all(body.resume)
-            taken = [e.name for e in body.episodes if e.name in state.workspace.episodes]
+            with state.lock:
+                taken = [
+                    e.name.strip()
+                    for e in body.episodes
+                    if e.name.strip() in state.workspace.episodes
+                ]
             if taken:
                 raise ValueError(
                     say(
@@ -467,6 +480,7 @@ def create_app(state: AppState) -> Any:
                         "display_subtitles": clean_path(e.display_subtitles)
                         if e.display_subtitles.strip()
                         else None,
+                        "vocals": clean_path(e.vocals) if e.vocals.strip() else None,
                     }
                     for e in body.episodes
                 ],
@@ -474,17 +488,18 @@ def create_app(state: AppState) -> Any:
                 body.styles,
                 body.spoken or None,
                 skip_separation=body.skip_separation,
+                move_vocals=body.move_vocals,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/add/pairs")
     def post_add_pairs(body: PairsBody) -> dict[str, Any]:
-        """The videos and subtitles in two folders, paired by episode number."""
+        """The videos and subtitles (and optional vocals) in folders, paired by episode number."""
         from avoc.batch import pair
 
         try:
-            return pair(body.videos, body.subtitles, body.display_subtitles)
+            return pair(body.videos, body.subtitles, body.display_subtitles, body.vocals)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -515,12 +530,13 @@ def create_app(state: AppState) -> Any:
 
     @app.post("/api/subtitles/local")
     def post_subtitles_local(body: SubtitleLocalBody) -> dict[str, Any]:
-        """Inspect a video path for filename/folder title clues, sibling subtitle files and
+        """Inspect a video file or folder for filename/folder title clues, local subtitles and
         embedded subtitle tracks, plus the workspace's remembered show and saved API key status."""
         from dataclasses import asdict
 
         from avoc.subtitle_finder import (
             embedded_subtitle_tracks,
+            folder_subtitles,
             key_status,
             parse_video_clues,
             read_remembered_work,
@@ -528,13 +544,26 @@ def create_app(state: AppState) -> Any:
         )
 
         raw = body.path.strip()
-        clues = asdict(parse_video_clues(raw))
         path = clean_path(raw) if raw else None
+        if path is not None and path.is_dir():
+            info = folder_subtitles(path)
+            return {
+                "clues": asdict(info["clues"]),
+                "siblings": [],
+                "folders": info["folders"],
+                "embedded": info["embedded"],
+                "video_count": info["video_count"],
+                "remembered_work": read_remembered_work(state.workspace.labels_dir),
+                "keys": key_status(),
+            }
+        clues = asdict(parse_video_clues(raw))
         is_file = path is not None and path.is_file()
         return {
             "clues": clues,
             "siblings": sibling_subtitles(path) if is_file else [],
+            "folders": [],
             "embedded": embedded_subtitle_tracks(path) if is_file else [],
+            "video_count": 1 if is_file else 0,
             "remembered_work": read_remembered_work(state.workspace.labels_dir),
             "keys": key_status(),
         }
@@ -551,6 +580,18 @@ def create_app(state: AppState) -> Any:
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         return {"path": str(out)}
+
+    @app.post("/api/subtitles/extract-batch")
+    def post_subtitles_extract_batch(body: SubtitleExtractBatchBody) -> dict[str, Any]:
+        """Extract one embedded text subtitle track from all videos in a folder."""
+        from avoc.subtitle_finder import extract_embedded_subtitles_batch
+
+        try:
+            return extract_embedded_subtitles_batch(
+                clean_path(body.folder), body.track, state.workspace.root / "subtitles"
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @app.post("/api/subtitles/works")
     def post_subtitles_works(body: SubtitleWorksBody) -> dict[str, Any]:
@@ -591,6 +632,24 @@ def create_app(state: AppState) -> Any:
         if body.work:
             save_remembered_work(state.workspace.labels_dir, body.work)
         return {"path": str(out)}
+
+    @app.post("/api/subtitles/download-batch")
+    def post_subtitles_download_batch(body: SubtitleDownloadBatchBody) -> dict[str, Any]:
+        """Download one or more online subtitles (or unpack zip packs) into a subfolder under
+        workspace/subtitles for batch import."""
+        from avoc.subtitle_finder import download_subtitles_batch, save_remembered_work
+
+        try:
+            res = download_subtitles_batch(
+                items=[{"url": item.url, "name": item.name} for item in body.items],
+                dest_dir=state.workspace.root / "subtitles",
+                folder_name=body.folder_name,
+            )
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if body.work:
+            save_remembered_work(state.workspace.labels_dir, body.work)
+        return res
 
     @app.post("/api/subtitles/keys")
     def post_subtitles_keys(body: SubtitleKeysBody) -> dict[str, Any]:
@@ -658,7 +717,7 @@ def create_app(state: AppState) -> Any:
             ) from exc
         except (FileNotFoundError, ValueError) as exc:
             raise HTTPException(404, str(exc)) from exc
-        except RuntimeError as exc:
+        except (RuntimeError, OSError) as exc:
             raise HTTPException(500, str(exc)) from exc
 
     @app.post("/api/prefetch")

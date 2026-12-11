@@ -1,7 +1,7 @@
 import { cn } from "cn";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useRef, useState, type RefObject, type SyntheticEvent } from "react";
 import { episodeMedia, media, type Clip } from "../api";
-import { DRIFT, outputLag, playLog, type Player, type Sound } from "../playback";
+import { DRIFT, outputLag, playLog, releaseMedia, type Player, type Sound } from "../playback";
 
 /* Seconds before the line's start and end at which the sound turns on, is muted or stops: a timer may wake a few
    milliseconds before the sound's clock gets there. */
@@ -90,6 +90,7 @@ export function EpisodePlayer({
     : `${clip.episode}-${track}`;
   /* What the event handlers below read: the line now, and whether both players should start once there. */
   const now = useRef({
+    clipId: clip.id,
     place,
     placedAt,
     from,
@@ -160,7 +161,14 @@ export function EpisodePlayer({
           m.currentTime = target;
         }
       }
-      if (m.seeking || m.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) there = false;
+      /* For a short per-line WAV cut, wait until the whole file is buffered (HAVE_ENOUGH_DATA) before
+         starting playback: at 1.25x-2x speed, starting Chromium's WSOLA on a partial buffer can crackle
+         or swallow the opening syllables. */
+      const need =
+        m === a && now.current.ownCut
+          ? HTMLMediaElement.HAVE_ENOUGH_DATA
+          : HTMLMediaElement.HAVE_FUTURE_DATA;
+      if (m.seeking || m.readyState < need) there = false;
     }
     if (!there || !a) return;
     const wantPlay = pendingSeek.current ? pendingSeek.current.play : true;
@@ -189,6 +197,7 @@ export function EpisodePlayer({
     freeSeek.current = false;
     pendingSeek.current = null;
     recentSeek.current = null;
+    setForceWhole(null);
     const a = audio.current;
     a?.pause();
     picture()?.pause();
@@ -203,6 +212,7 @@ export function EpisodePlayer({
 
   useEffect(() => {
     now.current = {
+      clipId: clip.id,
       place,
       placedAt,
       from,
@@ -264,6 +274,7 @@ export function EpisodePlayer({
         const a = audio.current;
         if (!a || a.readyState < HTMLMediaElement.HAVE_METADATA) return null;
         if (a.paused && endedAt.current !== null) return endedAt.current;
+        if (a.ended && now.current.ownCut) return now.current.to;
         return a.currentTime + now.current.shift;
       },
       seek: (episodeTime: number, play = false) => {
@@ -283,7 +294,7 @@ export function EpisodePlayer({
           setForceWhole(n.place);
           return;
         }
-        recentSeek.current = { clipId: clip.id, time: target, play, at: performance.now() };
+        recentSeek.current = { clipId: n.clipId, time: target, play, at: performance.now() };
         if (v && v.readyState >= HTMLMediaElement.HAVE_METADATA) {
           v.pause();
           v.currentTime = target;
@@ -372,16 +383,44 @@ export function EpisodePlayer({
         plan();
       }, wait);
   };
-  useEffect(() => () => clearTimeout(timer.current), []);
-  useEffect(() => {
-    let frame = 0;
+  const rafId = useRef(0);
+  const stopWatch = () => {
+    if (rafId.current) {
+      cancelAnimationFrame(rafId.current);
+      rafId.current = 0;
+    }
+  };
+  const startWatch = () => {
+    stopWatch();
     const watch = () => {
       checkNow.current();
-      frame = requestAnimationFrame(watch);
+      if (audio.current && !audio.current.paused && !audio.current.ended) {
+        rafId.current = requestAnimationFrame(watch);
+      } else {
+        rafId.current = 0;
+      }
     };
-    frame = requestAnimationFrame(watch);
-    return () => cancelAnimationFrame(frame);
-  }, []);
+    rafId.current = requestAnimationFrame(watch);
+  };
+  useEffect(
+    () => () => {
+      clearTimeout(timer.current);
+      stopWatch();
+    },
+    [],
+  );
+
+  /* Close the previous episode's video or audio connection as soon as the element is swapped out
+     or unmounted, so switching across many episodes does not exhaust the browser's connection pool. */
+  useEffect(() => {
+    const el = video.current;
+    return () => releaseMedia(el);
+  }, [clip.episode, hasVideo]);
+
+  useEffect(() => {
+    const el = audio.current;
+    return () => releaseMedia(el);
+  }, [soundKey]);
 
   /* The picture follows the sound's play and pause. While the sound waits for data it holds still. When it stops
      past the line's end, it is moved back to the end: by then it may show the next line's picture. */
@@ -394,11 +433,28 @@ export function EpisodePlayer({
       if (!v.seeking && v.currentTime > now.current.to) v.currentTime = now.current.to - FRAME;
     } else v.play().catch(() => {});
   };
-  const loading = {
+  const audioLoading = {
     onLoadedMetadata: tryStart,
     onSeeked: tryStart,
     onCanPlay: tryStart,
-    onError: onFail,
+    onCanPlayThrough: tryStart,
+    onError: (e: SyntheticEvent<HTMLAudioElement>) => {
+      if (!e.currentTarget.getAttribute("src")) return;
+      if (now.current.ownCut) {
+        if (e.currentTarget === audio.current) setForceWhole(now.current.place);
+        return;
+      }
+      onFail();
+    },
+  };
+  const videoLoading = {
+    onLoadedMetadata: tryStart,
+    onSeeked: tryStart,
+    onCanPlay: tryStart,
+    onError: (e: SyntheticEvent<HTMLVideoElement>) => {
+      if (!e.currentTarget.getAttribute("src")) return;
+      onFail();
+    },
   };
   /* Clicking the picture pauses or plays; after the line's end, or away from it, it plays the line again. */
   const toggle = () => {
@@ -417,15 +473,17 @@ export function EpisodePlayer({
         ownCut ? media("audio", clip.id, context, 0, cutVersion) : episodeMedia(clip.episode, track)
       }
       preload="auto"
-      {...loading}
+      {...audioLoading}
       onTimeUpdate={check}
       onPlay={() => {
         endedAt.current = null;
         follow();
         plan();
+        startWatch();
         now.current.onPlaying(true);
       }}
       onPause={() => {
+        stopWatch();
         follow();
         plan();
         now.current.onPlaying(false);
@@ -433,11 +491,14 @@ export function EpisodePlayer({
       onSeeked={() => {
         plan();
         tryStart();
+        check();
       }}
       onRateChange={plan}
       /* The line's own cut ends here. So may the copy, when the last line of an episode reaches past the file's
          end (with more context, or the padded picture): that is the line's end too. */
       onEnded={() => {
+        stopWatch();
+        if (now.current.ownCut) endedAt.current = now.current.to;
         playLog("file end", (audio.current?.currentTime ?? 0) + now.current.shift, now.current.to);
         now.current.onEnded();
       }}
@@ -445,6 +506,7 @@ export function EpisodePlayer({
       onPlaying={() => {
         follow();
         plan();
+        startWatch();
       }}
     ></audio>
   );
@@ -462,7 +524,7 @@ export function EpisodePlayer({
         playsInline
         muted
         onClick={toggle}
-        {...loading}
+        {...videoLoading}
         onSeeked={(e) => {
           /* A seek to the line before can end after this line was picked: only a picture inside the line counts.
              The new frame is drawn a moment after the seek ends, and until then the old one is still on screen,

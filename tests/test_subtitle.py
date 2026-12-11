@@ -124,3 +124,35 @@ def test_pick_styles_does_not_reinclude_sign_style_with_shared_prefix() -> None:
             )
         )
     assert pick_styles(subs) == ["Default"]
+
+
+def test_alignment_matches_with_heavy_non_dialogue_vocals() -> None:
+    """Long singing (OP/ED) and background voices can push IoU below 0.5 even when the subtitles
+    line up cleanly; genuine matches still pass while wrong-episode subtitles are rejected."""
+    from avoc.stages.subtitle import alignment_matches, find_offsets
+
+    dialogue = episode_speech(1100.0, seed=7)
+    # Only half the speech is subtitled, plus 90s OP and 90s ED singing.
+    sub_lines = dialogue[::2]
+    speech = [(5.0, 95.0), *[(a + 100.0, b + 100.0) for a, b in dialogue], (1250.0, 1340.0)]
+    lines = [(a + 100.02, b + 100.02) for a, b in sub_lines]
+    parts, overlap = find_offsets(lines, speech, 1360.0)
+    assert overlap < 0.5
+    assert abs(parts[0][1] + 0.02) < 0.05
+    assert alignment_matches(lines, speech, 1360.0, parts, overlap)
+
+    # Different episode's subtitles against the same dense speech must still be rejected.
+    wrong_lines = [(a + 100.0, b + 100.0) for a, b in episode_speech(1100.0, seed=99)[::2]]
+    wrong_parts, wrong_overlap = find_offsets(wrong_lines, speech, 1360.0)
+    assert not alignment_matches(wrong_lines, speech, 1360.0, wrong_parts, wrong_overlap)
+
+
+def test_alignment_matches_rejects_tiny_stub_subtitles() -> None:
+    """A couple of short lines fitting inside a speech span by luck must not pass the fallback."""
+    from avoc.stages.subtitle import alignment_matches, find_offsets
+
+    speech = [(10.0, 15.0), (50.0, 55.0), (100.0, 105.0)]
+    stub = [(30.0, 31.0)]
+    parts, overlap = find_offsets(stub, speech, 120.0)
+    assert overlap < 0.5
+    assert not alignment_matches(stub, speech, 120.0, parts, overlap)

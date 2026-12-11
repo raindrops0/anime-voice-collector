@@ -9,6 +9,7 @@ import {
   SearchIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -21,6 +22,7 @@ import {
   type SubtitleKeyStatus,
   type WorkCandidate,
 } from "../api";
+import { middleTruncate } from "../format";
 import { languageName, tr } from "../language";
 import { groupOnlineSubtitles } from "../subtitleGroups";
 import type { Toast } from "../toast";
@@ -52,8 +54,10 @@ interface SubtitleFinderDialogProps {
   onClose: () => void;
   role: "main" | "display";
   video: string;
+  batch?: boolean;
+  neededEpisodes?: number[];
   initialLocal: LocalSubtitlesResult | null;
-  onPicked: (path: string) => void;
+  onPicked: (path: string, role: "main" | "display") => void;
   onKeysChanged?: (keys: SubtitleKeyStatus) => void;
   toast: Toast;
 }
@@ -63,6 +67,8 @@ export function SubtitleFinderDialog({
   onClose,
   role,
   video,
+  batch = false,
+  neededEpisodes,
   initialLocal,
   onPicked,
   onKeysChanged,
@@ -78,6 +84,7 @@ export function SubtitleFinderDialog({
   const [searchingSubs, setSearchingSubs] = useState(false);
   const [result, setResult] = useState<OnlineSubtitlesResult | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(new Set());
+  const [selectedByGroup, setSelectedByGroup] = useState<Record<string, Set<string>>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [showKeys, setShowKeys] = useState(false);
   const [jimakuInput, setJimakuInput] = useState("");
@@ -173,9 +180,11 @@ export function SubtitleFinderDialog({
       searchSeqRef.current += 1;
       setSearchingWorks(false);
       setSearchingSubs(false);
+      setBusyId(null);
       return;
     }
     const seq = ++searchSeqRef.current;
+    setBusyId(null);
     setWorks([]);
     setSelectedWork(null);
     setLastWorkQuery("");
@@ -195,7 +204,8 @@ export function SubtitleFinderDialog({
       setKeys(info.keys);
       const clues = info.clues;
       const remembered = info.remembered_work;
-      const initialEp = clues.episode !== null ? String(clues.episode) : "";
+      const initialEpisode = batch ? null : clues.episode;
+      const initialEp = initialEpisode !== null ? String(initialEpisode) : "";
       setEpisodeText(initialEp);
 
       // If the video filename gave a title clue, prefill it and normalize via Bangumi/AniList;
@@ -206,7 +216,7 @@ export function SubtitleFinderDialog({
           clues.primary_query,
           clues.queries.slice(1),
           clues.season,
-          clues.episode,
+          initialEpisode,
           remembered,
           seq,
         );
@@ -215,7 +225,7 @@ export function SubtitleFinderDialog({
         setWorks([remembered]);
         setSelectedWork(remembered);
         setLastWorkQuery(remembered.title.trim());
-        await runSubSearch(remembered, [], clues.episode, false, seq);
+        await runSubSearch(remembered, [], initialEpisode, false, seq);
       } else {
         setQuery("");
         setWorks([]);
@@ -228,26 +238,73 @@ export function SubtitleFinderDialog({
     return () => {
       searchSeqRef.current += 1;
     };
-    // Intentionally runs when opening the dialog for a given video/role.
+    // Intentionally runs when opening the dialog for a given video/role/mode.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, video, role]);
+  }, [open, video, role, batch]);
+
+  const currentEpisode = () => (batch ? null : parseEpisode(episodeText));
 
   const onSubmit = (e: FormEvent) => {
     e.preventDefault();
+    setBusyId(null);
     const trimmed = query.trim();
     if (trimmed && trimmed === lastWorkQuery) {
-      void runSubSearch(selectedWork, [trimmed], parseEpisode(episodeText));
+      void runSubSearch(selectedWork, [trimmed], currentEpisode());
       return;
     }
-    void runFullSearch(query, [], local?.clues.season ?? null, parseEpisode(episodeText));
+    void runFullSearch(query, [], local?.clues.season ?? null, currentEpisode());
   };
 
   const pickWork = (work: WorkCandidate | null) => {
+    setBusyId(null);
     setSelectedWork(work);
-    void runSubSearch(work, query.trim() ? [query.trim()] : [], parseEpisode(episodeText), !!work);
+    void runSubSearch(work, query.trim() ? [query.trim()] : [], currentEpisode(), !!work);
+  };
+
+  const downloadBatch = async (
+    items: OnlineSubtitleItem[],
+    folderName: string,
+    busyKey: string,
+  ) => {
+    const seq = searchSeqRef.current;
+    const targetRole = role;
+    setBusyId(busyKey);
+    try {
+      const res = await call<{ folder: string; files: number; failed: number }>(
+        "/api/subtitles/download-batch",
+        {
+          items: items.map((i) => ({ url: i.url, name: i.name })),
+          folder_name: folderName,
+          work: selectedWork,
+        },
+      );
+      if (seq !== searchSeqRef.current) return;
+      onPicked(res.folder, targetRole);
+      toast(
+        res.failed > 0
+          ? tr(
+              `已下载 ${res.files} 个字幕文件并填入文件夹（${res.failed} 个失败）`,
+              `Downloaded ${res.files} subtitle files into folder (${res.failed} failed)`,
+            )
+          : tr(
+              `已下载 ${res.files} 个字幕文件并填入文件夹`,
+              `Downloaded ${res.files} subtitle files into folder`,
+            ),
+      );
+      onClose();
+    } catch (e) {
+      if (seq === searchSeqRef.current) toast((e as Error).message, true);
+    }
+    if (seq === searchSeqRef.current) setBusyId(null);
   };
 
   const downloadItem = async (item: OnlineSubtitleItem) => {
+    if (batch) {
+      await downloadBatch([item], item.name.replace(/\.[^.]+$/, ""), item.id);
+      return;
+    }
+    const seq = searchSeqRef.current;
+    const targetRole = role;
     setBusyId(item.id);
     try {
       const { path } = await call<{ path: string }>("/api/subtitles/download", {
@@ -256,29 +313,56 @@ export function SubtitleFinderDialog({
         episode: parseEpisode(episodeText),
         work: selectedWork,
       });
-      onPicked(path);
+      if (seq !== searchSeqRef.current) return;
+      onPicked(path, targetRole);
       toast(tr("已下载并填入字幕", "Downloaded and filled in the subtitles"));
       onClose();
     } catch (e) {
-      toast((e as Error).message, true);
+      if (seq === searchSeqRef.current) toast((e as Error).message, true);
     }
-    setBusyId(null);
+    if (seq === searchSeqRef.current) setBusyId(null);
   };
 
   const extractTrack = async (track: EmbeddedSubtitleTrack) => {
+    const seq = searchSeqRef.current;
+    const targetRole = role;
     setBusyId(`track:${track.number}`);
     try {
-      const { path } = await call<{ path: string }>("/api/subtitles/extract", {
-        video,
-        track: track.number,
-      });
-      onPicked(path);
-      toast(tr("已提取内封字幕并填入", "Extracted embedded subtitles"));
+      if (batch) {
+        const res = await call<{ folder: string; extracted: number; skipped: number }>(
+          "/api/subtitles/extract-batch",
+          {
+            folder: video,
+            track: track.number,
+          },
+        );
+        if (seq !== searchSeqRef.current) return;
+        onPicked(res.folder, targetRole);
+        toast(
+          res.skipped > 0
+            ? tr(
+                `已提取 ${res.extracted} 集内封字幕并填入文件夹（${res.skipped} 集跳过）`,
+                `Extracted embedded subtitles for ${res.extracted} episodes (${res.skipped} skipped)`,
+              )
+            : tr(
+                `已提取 ${res.extracted} 集内封字幕并填入文件夹`,
+                `Extracted embedded subtitles for ${res.extracted} episodes`,
+              ),
+        );
+      } else {
+        const { path } = await call<{ path: string }>("/api/subtitles/extract", {
+          video,
+          track: track.number,
+        });
+        if (seq !== searchSeqRef.current) return;
+        onPicked(path, targetRole);
+        toast(tr("已提取内封字幕并填入", "Extracted embedded subtitles"));
+      }
       onClose();
     } catch (e) {
-      toast((e as Error).message, true);
+      if (seq === searchSeqRef.current) toast((e as Error).message, true);
     }
-    setBusyId(null);
+    if (seq === searchSeqRef.current) setBusyId(null);
   };
 
   const saveApiKeys = async () => {
@@ -295,11 +379,7 @@ export function SubtitleFinderDialog({
       setShowKeys(false);
       toast(tr("已保存 API Key", "API keys saved"));
       if (selectedWork || query.trim()) {
-        void runSubSearch(
-          selectedWork,
-          query.trim() ? [query.trim()] : [],
-          parseEpisode(episodeText),
-        );
+        void runSubSearch(selectedWork, query.trim() ? [query.trim()] : [], currentEpisode());
       }
     } catch (e) {
       toast((e as Error).message, true);
@@ -322,21 +402,48 @@ export function SubtitleFinderDialog({
     setSavingKeys(false);
   };
 
+  const localFolders = batch ? (local?.folders ?? []) : [];
   const extractableTracks = (local?.embedded ?? []).filter((t) => t.extractable);
   const ungroupedLabel = tr("未标注字幕组", "Other releases");
   const subtitleGroups = useMemo(
-    () => groupOnlineSubtitles(result?.items ?? [], ungroupedLabel),
-    [result?.items, ungroupedLabel],
+    () => groupOnlineSubtitles(result?.items ?? [], ungroupedLabel, role),
+    [result?.items, ungroupedLabel, role],
+  );
+  const neededKey = (neededEpisodes ?? []).join(",");
+  const neededSet = useMemo(
+    () => new Set(neededKey ? neededKey.split(",").map(Number) : []),
+    [neededKey],
   );
 
+  const neededSetRef = useRef(neededSet);
+  neededSetRef.current = neededSet;
+  const subtitleGroupsRef = useRef(subtitleGroups);
+  subtitleGroupsRef.current = subtitleGroups;
+
   useEffect(() => {
+    const groups = subtitleGroupsRef.current;
+    const neededNow = neededSetRef.current;
     const total = result?.items.length ?? 0;
-    if (subtitleGroups.length <= 1 || total <= 6) {
-      setExpandedGroups(new Set(subtitleGroups.map((g) => g.key)));
+    if (groups.length <= 1 || total <= 6) {
+      setExpandedGroups(new Set(groups.map((g) => g.key)));
     } else {
       setExpandedGroups(new Set());
     }
-  }, [result, subtitleGroups]);
+    if (batch) {
+      const next: Record<string, Set<string>> = {};
+      for (const group of groups) {
+        const single = group.items.filter((i) => i.format !== "zip");
+        const needed =
+          neededNow.size > 0
+            ? single.filter((i) => i.episode !== null && neededNow.has(i.episode))
+            : [];
+        next[group.key] = new Set((needed.length > 0 ? needed : single).map((i) => i.id));
+      }
+      setSelectedByGroup(next);
+    } else {
+      setSelectedByGroup({});
+    }
+  }, [result, batch, role]);
 
   const toggleGroup = (key: string) => {
     setExpandedGroups((prev) => {
@@ -347,14 +454,31 @@ export function SubtitleFinderDialog({
     });
   };
 
+  const toggleItemSelected = (groupKey: string, itemId: string) => {
+    setSelectedByGroup((prev) => {
+      const current = new Set(prev[groupKey] ?? []);
+      if (current.has(itemId)) current.delete(itemId);
+      else current.add(itemId);
+      return { ...prev, [groupKey]: current };
+    });
+  };
+
+  const setGroupSelection = (groupKey: string, ids: string[]) => {
+    setSelectedByGroup((prev) => ({ ...prev, [groupKey]: new Set(ids) }));
+  };
+
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
-      <DialogContent className="top-[8vh] flex max-h-[84vh] translate-y-0 flex-col overflow-x-hidden overflow-y-auto sm:max-w-[840px]">
+      <DialogContent className="top-[4vh] flex max-h-[92vh] translate-y-0 flex-col overflow-x-hidden overflow-y-auto sm:max-w-[920px]">
         <DialogHeader>
           <DialogTitle>
-            {role === "main"
-              ? tr("查找主字幕", "Find main subtitles")
-              : tr("查找辅助字幕", "Find secondary subtitles")}
+            {batch
+              ? role === "main"
+                ? tr("批量查找主字幕", "Find main subtitles (batch)")
+                : tr("批量查找辅助字幕", "Find secondary subtitles (batch)")
+              : role === "main"
+                ? tr("查找主字幕", "Find main subtitles")
+                : tr("查找辅助字幕", "Find secondary subtitles")}
           </DialogTitle>
         </DialogHeader>
 
@@ -369,28 +493,58 @@ export function SubtitleFinderDialog({
                 "Anime or show title (use / to try several keywords)",
               )}
             />
-            <Input
-              className="w-[88px] shrink-0"
-              value={episodeText}
-              onChange={(e) => setEpisodeText(e.target.value)}
-              placeholder={tr("集数", "Ep #")}
-              aria-label={tr("集数", "Episode number")}
-            />
+            {!batch && (
+              <Input
+                className="w-[88px] shrink-0"
+                value={episodeText}
+                onChange={(e) => setEpisodeText(e.target.value)}
+                placeholder={tr("集数", "Ep #")}
+                aria-label={tr("集数", "Episode number")}
+              />
+            )}
             <Button type="submit" className="shrink-0" disabled={searchingWorks || searchingSubs}>
               <SearchIcon className="mr-1 size-4" />
               {tr("搜索", "Search")}
             </Button>
           </form>
 
-          {local?.siblings.length || extractableTracks.length ? (
+          {local?.siblings.length || localFolders.length || extractableTracks.length ? (
             <div className="flex min-w-0 flex-col gap-1.5 rounded-lg border bg-muted/40 p-2.5 text-xs">
               <div className="font-medium text-foreground">
                 {tr("本地已有字幕", "Already on this computer")}
               </div>
+              {localFolders.map((f) => (
+                <div key={f.path} className="flex min-w-0 items-center gap-2">
+                  <span className="min-w-0 flex-1 truncate" title={f.path}>
+                    {f.same_as_videos
+                      ? tr("视频所在文件夹（含字幕）", "Video folder (has subtitles)")
+                      : f.name}
+                    {" · "}
+                    <span className="text-muted-foreground">
+                      {tr(`${f.count} 个字幕`, `${f.count} subtitles`)}
+                      {f.languages.length > 0
+                        ? ` · ${f.languages.map(formatLanguage).filter(Boolean).join(" / ")}`
+                        : ""}
+                    </span>
+                  </span>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="xs"
+                    className="shrink-0"
+                    onClick={() => {
+                      onPicked(f.path, role);
+                      onClose();
+                    }}
+                  >
+                    {tr("选用文件夹", "Use folder")}
+                  </Button>
+                </div>
+              ))}
               {local?.siblings.map((s) => (
                 <div key={s.path} className="flex min-w-0 items-center gap-2">
                   <span className="min-w-0 flex-1 truncate font-mono" title={s.name}>
-                    {s.name}
+                    {middleTruncate(s.name, 76, 28)}
                   </span>
                   {s.language && (
                     <span className="shrink-0 text-muted-foreground">
@@ -403,7 +557,7 @@ export function SubtitleFinderDialog({
                     size="xs"
                     className="shrink-0"
                     onClick={() => {
-                      onPicked(s.path);
+                      onPicked(s.path, role);
                       onClose();
                     }}
                   >
@@ -414,8 +568,13 @@ export function SubtitleFinderDialog({
               {extractableTracks.map((t) => (
                 <div key={t.number} className="flex min-w-0 items-center gap-2">
                   <span className="min-w-0 flex-1 truncate">
-                    {tr(`视频内封轨 #${t.number + 1}`, `Embedded track #${t.number + 1}`)} ·{" "}
-                    {formatLanguage(t.language) || t.tag || t.codec.toUpperCase()}
+                    {batch && (local?.video_count ?? 0) > 1
+                      ? tr(
+                          `视频内封轨 #${t.number + 1}（共 ${local?.video_count} 个视频）`,
+                          `Embedded track #${t.number + 1} (${local?.video_count} videos)`,
+                        )
+                      : tr(`视频内封轨 #${t.number + 1}`, `Embedded track #${t.number + 1}`)}{" "}
+                    · {formatLanguage(t.language) || t.tag || t.codec.toUpperCase()}
                     {t.title ? ` · ${t.title}` : ""}
                   </span>
                   <Button
@@ -427,8 +586,12 @@ export function SubtitleFinderDialog({
                     onClick={() => extractTrack(t)}
                   >
                     {busyId === `track:${t.number}`
-                      ? tr("提取中…", "Extracting…")
-                      : tr("提取并选用", "Extract & use")}
+                      ? batch
+                        ? tr("批量提取中…", "Extracting all…")
+                        : tr("提取中…", "Extracting…")
+                      : batch
+                        ? tr("批量提取并选用", "Extract all & use")
+                        : tr("提取并选用", "Extract & use")}
                   </Button>
                 </div>
               ))}
@@ -502,10 +665,15 @@ export function SubtitleFinderDialog({
             <div className="flex min-w-0 flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
                 <span>
-                  {tr(
-                    "可一键下载的在线字幕（点击任意行下载并填入）",
-                    "Online subtitles (click any row to download & use)",
-                  )}
+                  {batch
+                    ? tr(
+                        "可一键下载的在线字幕（点「下载整组」或点击压缩包下载并解压到文件夹）",
+                        "Online subtitles (download a whole group or click a zip pack to unpack into a folder)",
+                      )
+                    : tr(
+                        "可一键下载的在线字幕（点击任意行下载并填入）",
+                        "Online subtitles (click any row to download & use)",
+                      )}
                 </span>
                 {searchingSubs && <Spinner className="size-3.5" />}
               </div>
@@ -640,37 +808,166 @@ export function SubtitleFinderDialog({
             )}
 
             {result && result.items.length > 0 ? (
-              <div className="flex max-h-[52vh] min-h-0 min-w-0 flex-col gap-1.5 overflow-x-hidden overflow-y-auto rounded-lg border p-1.5">
+              <div className="flex max-h-[58vh] min-h-0 min-w-0 flex-col gap-1.5 overflow-x-hidden overflow-y-auto rounded-lg border p-1.5">
                 {subtitleGroups.map((group) => {
                   const isOpen = expandedGroups.has(group.key);
                   const formats = [...new Set(group.items.map((i) => i.format.toUpperCase()))].join(
                     " / ",
                   );
+                  const singleFiles = group.items.filter((i) => i.format !== "zip");
+                  const selectedIds = selectedByGroup[group.key] ?? new Set<string>();
+                  const selectedFiles = singleFiles.filter((i) => selectedIds.has(i.id));
+                  const neededInGroup =
+                    neededSet.size > 0
+                      ? singleFiles.filter((i) => i.episode !== null && neededSet.has(i.episode))
+                      : [];
+                  const canDownloadGroup = batch && singleFiles.length >= 1;
+                  const groupBusyKey = `group:${group.key}`;
+                  const isGroupBusy = busyId === groupBusyKey;
+                  const allSelected =
+                    singleFiles.length > 0 && selectedFiles.length === singleFiles.length;
                   return (
                     <div key={group.key} className="flex min-w-0 flex-col gap-1">
-                      <button
-                        type="button"
-                        onClick={() => toggleGroup(group.key)}
-                        aria-expanded={isOpen}
-                        className="flex w-full min-w-0 cursor-pointer items-center gap-1.5 rounded-md bg-muted/45 px-2 py-1.5 text-left text-xs font-medium transition-colors hover:bg-muted/80"
-                      >
-                        {isOpen ? (
-                          <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
-                        ) : (
-                          <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                      <div className="flex w-full min-w-0 items-center gap-1 rounded-md bg-muted/45 pr-1 transition-colors hover:bg-muted/80">
+                        <button
+                          type="button"
+                          onClick={() => toggleGroup(group.key)}
+                          aria-expanded={isOpen}
+                          className="flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 px-2 py-1.5 text-left text-xs font-medium"
+                        >
+                          {isOpen ? (
+                            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          ) : (
+                            <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          )}
+                          <span className="min-w-0 flex-1 truncate" title={group.label}>
+                            {group.label}
+                          </span>
+                          <span className="shrink-0 text-[11px] font-normal text-muted-foreground">
+                            {formats} · {tr(`${group.items.length} 个`, `${group.items.length}`)}
+                          </span>
+                        </button>
+                        {canDownloadGroup && (
+                          <Button
+                            type="button"
+                            variant="outline"
+                            size="xs"
+                            className="shrink-0"
+                            disabled={busyId !== null || selectedFiles.length === 0}
+                            onClick={() => downloadBatch(selectedFiles, group.label, groupBusyKey)}
+                          >
+                            {isGroupBusy ? (
+                              <>
+                                <Spinner className="mr-1 size-3" />
+                                {tr("下载中…", "Downloading…")}
+                              </>
+                            ) : (
+                              <>
+                                <DownloadIcon className="mr-1 size-3" />
+                                {allSelected
+                                  ? tr(
+                                      `下载整组（${selectedFiles.length} 个）`,
+                                      `Download all (${selectedFiles.length})`,
+                                    )
+                                  : tr(
+                                      `下载已选（${selectedFiles.length} 个）`,
+                                      `Download selected (${selectedFiles.length})`,
+                                    )}
+                              </>
+                            )}
+                          </Button>
                         )}
-                        <span className="min-w-0 flex-1 truncate" title={group.label}>
-                          {group.label}
-                        </span>
-                        <span className="shrink-0 text-[11px] font-normal text-muted-foreground">
-                          {formats} · {tr(`${group.items.length} 个`, `${group.items.length}`)}
-                        </span>
-                      </button>
+                      </div>
 
                       {isOpen && (
                         <div className="ml-2.5 flex min-w-0 flex-col gap-0.5 border-l pl-2">
+                          {batch && singleFiles.length >= 2 && (
+                            <div className="flex flex-wrap items-center gap-1.5 px-2 py-1 text-[11px] text-muted-foreground">
+                              <span>
+                                {tr(
+                                  `已选 ${selectedFiles.length} / ${singleFiles.length} 个`,
+                                  `${selectedFiles.length} of ${singleFiles.length} selected`,
+                                )}
+                              </span>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                className="h-5 px-1.5 text-[11px]"
+                                onClick={() =>
+                                  setGroupSelection(
+                                    group.key,
+                                    singleFiles.map((i) => i.id),
+                                  )
+                                }
+                              >
+                                {tr("全选", "All")}
+                              </Button>
+                              <Button
+                                type="button"
+                                variant="ghost"
+                                size="xs"
+                                className="h-5 px-1.5 text-[11px]"
+                                onClick={() => setGroupSelection(group.key, [])}
+                              >
+                                {tr("清空", "None")}
+                              </Button>
+                              {neededInGroup.length > 0 &&
+                                neededInGroup.length < singleFiles.length && (
+                                  <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="xs"
+                                    className="h-5 px-1.5 text-[11px]"
+                                    onClick={() =>
+                                      setGroupSelection(
+                                        group.key,
+                                        neededInGroup.map((i) => i.id),
+                                      )
+                                    }
+                                  >
+                                    {tr(
+                                      `仅选待导入（${neededInGroup.length} 个）`,
+                                      `Only remaining (${neededInGroup.length})`,
+                                    )}
+                                  </Button>
+                                )}
+                            </div>
+                          )}
                           {group.items.map((item) => {
                             const isBusy = busyId === item.id;
+                            const isZip = item.format === "zip";
+                            if (batch && !isZip) {
+                              const checked = selectedIds.has(item.id);
+                              return (
+                                <label
+                                  key={item.id}
+                                  className="flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-accent/70"
+                                >
+                                  <Checkbox
+                                    checked={checked}
+                                    disabled={busyId !== null}
+                                    onCheckedChange={() => toggleItemSelected(group.key, item.id)}
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div
+                                      className="truncate font-mono text-foreground"
+                                      title={item.name}
+                                    >
+                                      {middleTruncate(item.name, 84, 30)}
+                                    </div>
+                                    <div className="flex flex-wrap gap-2 text-[11px] text-muted-foreground">
+                                      <span>{formatSource(item.source)}</span>
+                                      <span>{item.format.toUpperCase()}</span>
+                                      {item.language && (
+                                        <span>{formatLanguage(item.language)}</span>
+                                      )}
+                                      {item.size ? <span>{formatSize(item.size)}</span> : null}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            }
                             return (
                               <button
                                 key={item.id}
@@ -684,7 +981,7 @@ export function SubtitleFinderDialog({
                                     className="truncate font-mono text-foreground"
                                     title={item.name}
                                   >
-                                    {item.name}
+                                    {middleTruncate(item.name, 84, 30)}
                                   </div>
                                   <div className="flex flex-wrap gap-2 text-[11px] text-muted-foreground">
                                     <span>{formatSource(item.source)}</span>
@@ -709,7 +1006,9 @@ export function SubtitleFinderDialog({
                                   ) : (
                                     <>
                                       <DownloadIcon className="size-3.5" />
-                                      {tr("下载并填入", "Download & use")}
+                                      {batch
+                                        ? tr("下载并解压整包", "Download & unpack all")
+                                        : tr("下载并填入", "Download & use")}
                                     </>
                                   )}
                                 </span>

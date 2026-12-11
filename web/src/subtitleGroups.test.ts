@@ -56,4 +56,34 @@ describe("groupOnlineSubtitles", () => {
     ]);
     expect(groups[0].items.map((i) => i.episode)).toEqual([1, 2]);
   });
+
+  it("splits a fansub group into language variants when episodes repeat", () => {
+    const groups = groupOnlineSubtitles(
+      [
+        item(
+          "[Nekomoe kissaten&VCB-Studio] Mushoku Tensei [01][Ma10p_1080p][x265_flac][CHS].ass",
+          1,
+        ),
+        item(
+          "[Nekomoe kissaten&VCB-Studio] Mushoku Tensei [01][Ma10p_1080p][x265_flac][CHS, JPN].ass",
+          1,
+        ),
+        item(
+          "[Nekomoe kissaten&VCB-Studio] Mushoku Tensei [02][Ma10p_1080p][x265_flac][CHS].ass",
+          2,
+        ),
+        item(
+          "[Nekomoe kissaten&VCB-Studio] Mushoku Tensei [02][Ma10p_1080p][x265_flac][CHS, JPN].ass",
+          2,
+        ),
+      ],
+      "其他",
+      "main",
+    );
+
+    expect(groups.map((g) => [g.label, g.items.length])).toEqual([
+      ["Nekomoe kissaten&VCB-Studio · [CHS, JPN]", 2],
+      ["Nekomoe kissaten&VCB-Studio · [CHS]", 2],
+    ]);
+  });
 });

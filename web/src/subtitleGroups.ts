@@ -53,10 +53,130 @@ function sortGroupItems(items: OnlineSubtitleItem[]): OnlineSubtitleItem[] {
   });
 }
 
-/** Group online subtitle results by fansub group (or shared unbracketed release pattern). */
+/** Replace only the episode number so different language/version variants inside the same fansub
+ * group keep distinct templates (e.g. `[CHS, JPN].ass` vs `[CHS].ass`). */
+function variantTemplate(name: string): string {
+  return name
+    .replace(/\bS(\d{1,2})\s*E\d{1,3}(?:v\d)?\b/gi, "S$1E##")
+    .replace(/\[\s*\d{1,3}(?:v\d)?\s*\]/g, "[##]")
+    .replace(/第\s*\d{1,3}\s*[話话集回]/g, "第##集")
+    .replace(/\b(?:EP?|#)\s?\d{1,3}(?:v\d)?\b/gi, "EP##")
+    .replace(/(?:\s+-\s+|\s+)\d{1,3}(?:v\d)?(?=\s|$|\.|\[)/g, " - ##");
+}
+
+function tokenizeTemplate(text: string): string[] {
+  return text
+    .split(/(\[[^\]]*\]|【[^】]*】|\([^)]*\)|（[^）]*）|\.[^.\s[\]()【】（）]+)/g)
+    .map((p) => p.trim())
+    .filter(Boolean);
+}
+
+/** Extract the short differing part across sibling variant templates (e.g. `[CHS, JPN]` vs `[CHS]`). */
+export function extractTemplateDiffs(templates: string[]): string[] {
+  if (templates.length <= 1) return templates;
+  const tokenized = templates.map(tokenizeTemplate);
+  let prefix = 0;
+  const minLen = Math.min(...tokenized.map((t) => t.length));
+  while (prefix < minLen && tokenized.every((t) => t[prefix] === tokenized[0][prefix])) {
+    prefix += 1;
+  }
+  let suffix = 0;
+  while (
+    suffix < minLen - prefix &&
+    tokenized.every(
+      (t) => t[t.length - 1 - suffix] === tokenized[0][tokenized[0].length - 1 - suffix],
+    )
+  ) {
+    suffix += 1;
+  }
+  return tokenized.map((tokens, idx) => {
+    const mid = tokens
+      .slice(prefix, tokens.length - suffix)
+      .join(" ")
+      .trim();
+    if (mid) return mid.replace(/^\.+|\.+$/g, "");
+    return templates[idx];
+  });
+}
+
+const HAS_JA = /\b(?:jp|jpn|ja|japanese)\b|日/i;
+const HAS_ZH = /\b(?:zh|chs|cht|sc|tc|gb|big5|chinese)\b|[中简繁簡]/i;
+
+function variantRank(label: string, items: OnlineSubtitleItem[], role: "main" | "display"): number {
+  const sample = `${label} ${items[0]?.name ?? ""}`;
+  const isJa = HAS_JA.test(sample) || items.some((i) => i.language.includes("ja"));
+  const isZh = HAS_ZH.test(sample) || items.some((i) => i.language.includes("zh"));
+  if (role === "main") return isJa ? 0 : 1;
+  return isZh ? 0 : 1;
+}
+
+function splitGroupVariants(
+  baseKey: string,
+  baseLabel: string,
+  items: OnlineSubtitleItem[],
+  role: "main" | "display",
+): SubtitleGroup[] {
+  const singleFiles = items.filter((i) => i.format !== "zip");
+  const epCounts = new Map<number, number>();
+  for (const item of singleFiles) {
+    if (item.episode !== null) epCounts.set(item.episode, (epCounts.get(item.episode) ?? 0) + 1);
+  }
+  const hasDuplicateEpisodes = [...epCounts.values()].some((count) => count >= 2);
+  if (!hasDuplicateEpisodes) {
+    return [{ key: baseKey, label: baseLabel, items: sortGroupItems(items) }];
+  }
+
+  const buckets = new Map<string, { template: string; items: OnlineSubtitleItem[] }>();
+  const extras: OnlineSubtitleItem[] = [];
+  for (const item of items) {
+    if (item.format === "zip") {
+      extras.push(item);
+      continue;
+    }
+    const tpl = variantTemplate(item.name);
+    const key = tpl.toLowerCase();
+    const existing = buckets.get(key);
+    if (existing) existing.items.push(item);
+    else buckets.set(key, { template: tpl, items: [item] });
+  }
+
+  const entries = [...buckets.values()];
+  if (entries.length <= 1) {
+    return [{ key: baseKey, label: baseLabel, items: sortGroupItems(items) }];
+  }
+
+  const diffs = extractTemplateDiffs(entries.map((e) => e.template));
+  const subGroups: SubtitleGroup[] = entries.map((entry, idx) => {
+    const tag = diffs[idx];
+    const label = tag && tag !== entry.template ? `${baseLabel} · ${tag}` : baseLabel;
+    return {
+      key: `${baseKey}:v${idx}`,
+      label,
+      items: sortGroupItems(entry.items),
+    };
+  });
+  subGroups.sort(
+    (a, b) =>
+      variantRank(a.label, a.items, role) - variantRank(b.label, b.items, role) ||
+      b.items.length - a.items.length ||
+      a.label.localeCompare(b.label),
+  );
+  if (extras.length > 0) {
+    subGroups.push({
+      key: `${baseKey}:zip`,
+      label: `${baseLabel} · ZIP`,
+      items: sortGroupItems(extras),
+    });
+  }
+  return subGroups;
+}
+
+/** Group online subtitle results by fansub group (or shared unbracketed release pattern),
+ * splitting groups that contain multiple language/version variants per episode. */
 export function groupOnlineSubtitles(
   items: OnlineSubtitleItem[],
   ungroupedLabel: string,
+  role: "main" | "display" = "main",
 ): SubtitleGroup[] {
   if (items.length === 0) return [];
 
@@ -91,11 +211,11 @@ export function groupOnlineSubtitles(
 
   const groups: SubtitleGroup[] = [];
   for (const [key, entry] of tagged) {
-    groups.push({ key, label: entry.label, items: sortGroupItems(entry.items) });
+    groups.push(...splitGroupVariants(key, entry.label, entry.items, role));
   }
   for (const [key, entry] of byTemplate) {
     if (entry.items.length >= 2) {
-      groups.push({ key, label: entry.label, items: sortGroupItems(entry.items) });
+      groups.push(...splitGroupVariants(key, entry.label, entry.items, role));
     } else {
       stray.push(...entry.items);
     }
