@@ -47,9 +47,12 @@ PURPOSES = ("tts", "audio")
 """What the voices can be collected for; see `AppState.purpose`."""
 GROUP_THRESHOLD = 0.70
 """The Groups view uses anime-va's threshold."""
-MAYBE_FLOOR = 0.05
+MAYBE_FLOOR = 0.15
 """The "possibly missed" list in the Characters view only includes clips whose chance of being the
 target is at least this number."""
+MAYBE_SIMILARITY_FLOOR = 0.35
+"""Minimum voiceprint similarity for the cold-start "possibly missed" list before
+`MIN_GUESS_LABELS`."""
 UNUSABLE = Words("人标了质量低", "marked low quality")
 """Why a clip someone marked low quality was skipped on export, as written in rejected.tsv."""
 MAYBE_LIMIT = 100
@@ -1346,8 +1349,11 @@ class WorkspaceService:
             )
             if not unchecked:
                 continue
+            sim = float(sims[clip.row])
+            if sim < MAYBE_SIMILARITY_FLOOR:
+                continue
             hinted = self.low.get(clip.id, 0.0) >= quality.HINT
-            candidates.append((hinted, -float(sims[clip.row]), clip))
+            candidates.append((hinted, -sim, clip))
         candidates.sort(key=lambda item: (item[0], item[1]))
         return [
             {
