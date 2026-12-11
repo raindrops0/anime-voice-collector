@@ -25,9 +25,11 @@ import { pct } from "../format";
 import { tr } from "../language";
 import { needsText } from "../purpose";
 import {
+  attachWarmAudio,
   AUDIO_PREROLL,
   CONTEXTS,
   playLog,
+  playWarm,
   releaseMedia,
   SPEEDS,
   type Player,
@@ -283,7 +285,8 @@ export function Stage({
           p.defaultPlaybackRate = speed;
           p.playbackRate = speed;
         }
-        p.play().catch(() => {});
+        if (p instanceof HTMLVideoElement) p.play().catch(() => {});
+        else playWarm(p);
       },
       pause: () => mediaRef.current?.pause(),
       frame: () => (mediaRef.current instanceof HTMLVideoElement ? mediaRef.current : null),
@@ -322,8 +325,10 @@ export function Stage({
         p.currentTime = Number.isFinite(p.duration)
           ? Math.min(rel, Math.max(0, p.duration - 0.01))
           : rel;
-        if (play) p.play().catch(() => {});
-        else p.pause();
+        if (play) {
+          if (p instanceof HTMLVideoElement) p.play().catch(() => {});
+          else playWarm(p);
+        } else p.pause();
       },
     };
   }, [
@@ -391,8 +396,10 @@ export function Stage({
       p.currentTime = Number.isFinite(p.duration)
         ? Math.min(rel, Math.max(0, p.duration - 0.01))
         : rel;
-      if (req.play) p.play().catch(() => {});
-      else p.pause();
+      if (req.play) {
+        if (p instanceof HTMLVideoElement) p.play().catch(() => {});
+        else playWarm(p);
+      } else p.pause();
     } else if (needsWiderCut) {
       const rel = Math.max(0, playStart - clipOrigin);
       p.currentTime = Number.isFinite(p.duration)
@@ -432,7 +439,7 @@ export function Stage({
         voice.playbackRate = speed;
       }
       playLog("sound on", picture.currentTime, lead);
-      voice.play().catch(() => {});
+      playWarm(voice);
     };
     if (at >= 0) start();
     else {
@@ -550,6 +557,7 @@ export function Stage({
               ref={(el) => {
                 audioRef.current = el;
                 mediaRef.current = el;
+                if (el) attachWarmAudio(el);
               }}
               key={cutKey}
               src={media("audio", clip.id, mediaContext, fresh, cutVersion)}

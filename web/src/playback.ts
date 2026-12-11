@@ -31,42 +31,121 @@ export const DRIFT = 0.3;
    instead of clipping or popping the opening syllables. */
 export const AUDIO_PREROLL = 0.08;
 
+/* Persistent warm Web Audio context and MediaElementAudioSourceNode routing.
+   Keeping one running AudioContext outputting digital silence while the page is active prevents
+   Windows WASAPI / audio drivers and Firefox's cubeb backend from tearing down and cold-starting
+   the OS audio endpoint on every short clip — which otherwise swallows the opening 100–300 ms of
+   audio. Routing <audio> elements through this shared context also avoids per-element cubeb_stream
+   creation in Firefox, and gives live output latency for `outputLag()` without opening a second
+   AudioContext. */
+let audioCtx: AudioContext | null = null;
+let hasUserGesture = false;
+const wired = new WeakMap<
+  HTMLMediaElement,
+  { source: MediaElementAudioSourceNode; gain: GainNode; muted: boolean }
+>();
+
+function ensureContext(): AudioContext | null {
+  if (typeof AudioContext === "undefined") return null;
+  if (!audioCtx) {
+    try {
+      const ctx = new AudioContext();
+      /* Continuous zero-amplitude keep-alive so the OS audio endpoint never enters sleep while
+         the user is labeling. */
+      const keepAlive = ctx.createConstantSource();
+      keepAlive.offset.value = 0;
+      const silent = ctx.createGain();
+      silent.gain.value = 0;
+      keepAlive.connect(silent);
+      silent.connect(ctx.destination);
+      keepAlive.start();
+      audioCtx = ctx;
+    } catch {
+      return null;
+    }
+  }
+  return audioCtx;
+}
+
+export function warmAudio() {
+  hasUserGesture = true;
+  const ctx = ensureContext();
+  if (ctx && ctx.state === "suspended") {
+    void ctx.resume().catch(() => {});
+  }
+}
+
 /* How long after the browser plays a moment of sound it comes out of the speakers: about 0.07 seconds on a
    desktop, more over Bluetooth. A player's time is the moment heard now, so by then this much more has already
    gone to the speakers, and pausing does not take it back: stopping at a line's end played the start of the next
-   person's voice. So the episode player stops and mutes this much early. Measured with a Web Audio context, which
-   can start only after the person has clicked or pressed a key; again on every later click or key, in case the
-   speakers changed, and kept at 0 when the browser cannot tell. */
-let lag = 0;
-let measuring: AudioContext | null = null;
-let measuringInFlight = false;
-let lastMeasuredAt = 0;
-const LAG_RECHECK_MS = 60_000;
-export const outputLag = () => lag;
-async function measureLag(force = false) {
-  if (typeof AudioContext === "undefined" || measuringInFlight) return;
-  const now = performance.now();
-  if (!force && lastMeasuredAt > 0 && now - lastMeasuredAt < LAG_RECHECK_MS) return;
-  measuringInFlight = true;
+   person's voice. So the episode player stops and mutes this much early. */
+export function outputLag(): number {
+  if (!audioCtx || audioCtx.state !== "running") return 0;
+  const seconds = (audioCtx.baseLatency || 0) + (audioCtx.outputLatency || 0);
+  return seconds > 0 ? Math.min(seconds, 0.3) : 0;
+}
+
+export function attachWarmAudio(el: HTMLMediaElement | null) {
+  if (!el || !hasUserGesture || wired.has(el)) return;
+  const ctx = ensureContext();
+  if (!ctx) return;
   try {
-    measuring ??= new AudioContext();
-    await measuring.resume();
-    /* The output's latency is known only once its stream runs for a moment. */
-    await new Promise((done) => setTimeout(done, 300));
-    const seconds = (measuring.baseLatency || 0) + (measuring.outputLatency || 0);
-    if (seconds > 0) lag = Math.min(seconds, 0.3);
-    lastMeasuredAt = performance.now();
-    await measuring.suspend();
+    const source = ctx.createMediaElementSource(el);
+    const gain = ctx.createGain();
+    const muted = el.muted;
+    gain.gain.value = muted ? 0 : 1;
+    /* Keep the element itself unmuted once routed through GainNode so Firefox/Chrome never
+       starve or suspend the MediaElementAudioSourceNode pull stream while muted. */
+    el.muted = false;
+    source.connect(gain);
+    gain.connect(ctx.destination);
+    wired.set(el, { source, gain, muted });
   } catch {
-    /* No measure: stop at the line's end as before. */
-  } finally {
-    measuringInFlight = false;
+    /* Fall back to direct HTMLMediaElement output if Web Audio routing fails. */
   }
 }
+
+export function isAudioMuted(el: HTMLMediaElement): boolean {
+  const node = wired.get(el);
+  return node ? node.muted : el.muted;
+}
+
+export function setAudioMuted(el: HTMLMediaElement, muted: boolean) {
+  const node = wired.get(el);
+  if (node && audioCtx) {
+    node.muted = muted;
+    node.gain.gain.setValueAtTime(muted ? 0 : 1, audioCtx.currentTime);
+    el.muted = false;
+  } else {
+    el.muted = muted;
+  }
+}
+
+export function playWarm(el: HTMLMediaElement) {
+  attachWarmAudio(el);
+  const ctx = audioCtx;
+  if (ctx && wired.has(el) && ctx.state === "suspended") {
+    ctx
+      .resume()
+      .then(() => {
+        if (el.isConnected) el.play().catch(() => {});
+      })
+      .catch(() => {
+        if (el.isConnected) el.play().catch(() => {});
+      });
+    return;
+  }
+  el.play().catch(() => {});
+}
+
 if (typeof window !== "undefined") {
-  window.addEventListener("pointerdown", () => void measureLag(), { capture: true });
-  window.addEventListener("keydown", () => void measureLag(), { capture: true });
-  navigator.mediaDevices?.addEventListener?.("devicechange", () => void measureLag(true));
+  window.addEventListener("pointerdown", warmAudio, { capture: true });
+  window.addEventListener("keydown", warmAudio, { capture: true });
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && hasUserGesture && audioCtx?.state === "suspended") {
+      void audioCtx.resume().catch(() => {});
+    }
+  });
 }
 
 /* When the sound starts, is muted and stops, written to the browser's console with the time it aimed for, to
@@ -91,6 +170,16 @@ export function playLog(what: string, at: number, aim?: number) {
    switching episodes, until all six per-host connections are taken and later requests stall. */
 export function releaseMedia(el: HTMLMediaElement | null) {
   if (!el) return;
+  const node = wired.get(el);
+  if (node) {
+    try {
+      node.source.disconnect();
+      node.gain.disconnect();
+    } catch {
+      /* Ignore already-disconnected nodes. */
+    }
+    wired.delete(el);
+  }
   el.pause();
   el.removeAttribute("src");
   el.load();

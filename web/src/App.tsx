@@ -62,7 +62,7 @@ import { TopBar, type View } from "./components/TopBar";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
 import { currentLanguage, lines, setLanguage, tr, type Language } from "./language";
-import { CONTEXTS, SPEEDS, type Player, type Sound } from "./playback";
+import { CONTEXTS, playWarm, SPEEDS, type Player, type Sound } from "./playback";
 import { currentPurpose, setPurpose, type Purpose } from "./purpose";
 import { fitStage, savedStageWidth } from "./stageWidth";
 import { AddDialog } from "./views/AddEpisode";
@@ -1076,7 +1076,7 @@ export function App() {
       audio.src = media("audio", pick.id);
       audio.defaultPlaybackRate = speed;
       audio.playbackRate = speed;
-      audio.play().catch(() => {});
+      playWarm(audio);
       showToast(
         tr(`参考音：${name}「${pick.text || "…"}」`, `Reference: ${name} "${pick.text || "…"}"`),
       );

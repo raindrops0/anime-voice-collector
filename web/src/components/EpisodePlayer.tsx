@@ -4,9 +4,12 @@ import { episodeMedia, media, type Clip } from "../api";
 import {
   AUDIO_PREROLL,
   DRIFT,
+  isAudioMuted,
   outputLag,
   playLog,
+  playWarm,
   releaseMedia,
+  setAudioMuted,
   type Player,
   type Sound,
 } from "../playback";
@@ -197,11 +200,11 @@ export function EpisodePlayer({
       a.defaultPlaybackRate = now.current.speed;
       a.playbackRate = now.current.speed;
     }
-    a.muted = !heard(audioEpisodeTime(a));
-    playLog(a.muted ? "start, muted," : "start", audioEpisodeTime(a), now.current.from);
+    setAudioMuted(a, !heard(audioEpisodeTime(a)));
+    playLog(isAudioMuted(a) ? "start, muted," : "start", audioEpisodeTime(a), now.current.from);
     now.current.onReady();
     if (wantPlay) {
-      a.play().catch(() => {});
+      playWarm(a);
     } else {
       setPlacedAt(now.current.place);
     }
@@ -334,8 +337,8 @@ export function EpisodePlayer({
                 a.defaultPlaybackRate = n.speed;
                 a.playbackRate = n.speed;
               }
-              a.muted = !heard(target);
-              a.play().catch(() => {});
+              setAudioMuted(a, !heard(target));
+              playWarm(a);
             }
           } else if (a.playbackRate !== n.speed) {
             a.defaultPlaybackRate = n.speed;
@@ -373,8 +376,8 @@ export function EpisodePlayer({
       return;
     }
     const muted = !heard(t);
-    if (a.muted !== muted) {
-      a.muted = muted;
+    if (isAudioMuted(a) !== muted) {
+      setAudioMuted(a, muted);
       playLog(muted ? "muted" : "sound on", t, muted ? n.heardTo : n.heardFrom);
     }
     const v = picture();
@@ -489,7 +492,7 @@ export function EpisodePlayer({
     const at = audioEpisodeTime(a);
     if (!a.paused) a.pause();
     else if (a.ended || at >= to - 0.05 || at < from - 0.5) jump();
-    else a.play().catch(() => {});
+    else playWarm(a);
   };
   const sounds = (
     <audio
