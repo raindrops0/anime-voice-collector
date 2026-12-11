@@ -28,6 +28,7 @@ from avoc.contracts import (
     ExportBody,
     ExportPreviewBody,
     ForgetBody,
+    ForkClipBody,
     JobView,
     LabelBody,
     PairsBody,
@@ -383,6 +384,10 @@ def create_app(
     @app.post("/api/clip/edit")
     def post_clip_edit(body: EditClipBody) -> dict[str, Any]:
         return state.operations.execute("edit_clip", body.model_dump())
+
+    @app.post("/api/clip/fork")
+    def post_clip_fork(body: ForkClipBody) -> dict[str, Any]:
+        return state.operations.execute("fork_clip", body.model_dump())
 
     @app.get("/api/clip/{clip_id}/waveform")
     def read_clip_waveform(clip_id: str, pad: float = 2.0, bins: int = 200) -> dict[str, Any]:

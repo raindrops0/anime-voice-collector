@@ -1358,6 +1358,60 @@ def test_groups_hint_includes_waiting_target_under_min_guess_labels(
         ws.close()
 
 
+def test_fork_clip_independent_trim_export_and_undo(tmp_path: Path) -> None:
+    """Forking a clip creates an independent sibling copy that can be trimmed, edited, labeled,
+    exported separately, and removed cleanly via Undo."""
+    import soundfile as sf
+
+    root = _workspace(tmp_path)
+    sf.write(root / "episodes/ep1/ep1.wav", np.zeros(44100 * 60), 44100)
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    orig = state.workspace.clips[0]
+    orig_count = len(state.workspace.clips)
+
+    forked = client.post("/api/clip/fork", json={"clip": orig.id})
+    assert forked.status_code == 200
+    fork_clip = forked.json()["clip"]
+    fork_id = fork_clip["id"]
+    assert fork_id == f"{orig.id}_f1"
+    assert len(state.workspace.clips) == orig_count + 1
+    assert state.workspace.clips[1].id == fork_id
+
+    # Independently trim orig to first half and fork to second half, with different text.
+    r1 = client.post(
+        "/api/clip/edit",
+        json={"clip": orig.id, "start": orig.start, "end": orig.start + 0.6, "text": "前半句"},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/clip/edit",
+        json={"clip": fork_id, "start": orig.start + 0.8, "end": orig.end, "text": "后半句"},
+    )
+    assert r2.status_code == 200
+    assert r1.json()["clip"]["text"] == "前半句"
+    assert r2.json()["clip"]["text"] == "后半句"
+
+    # Label both and export: both halves export as separate files.
+    client.post("/api/label", json={"clips": [orig.id, fork_id], "label": "A"})
+    exported = client.post(
+        "/api/export",
+        json={
+            "roles": ["A"],
+            "include_auto": False,
+            "form": "folder",
+            "out": str(tmp_path / "out-fork"),
+        },
+    ).json()
+    assert exported["files"] == 2
+
+    # Undo label, undo fork edit, undo orig edit, undo fork -> fork disappears cleanly.
+    for _ in range(4):
+        assert client.post("/api/undo", json={}).status_code == 200
+    assert fork_id not in state.workspace.by_id
+    assert len(state.workspace.clips) == orig_count
+
+
 def test_export_preview_and_purity_budget(tmp_path: Path) -> None:
     """`/api/export-preview` estimates counts, duration, and expected false positives under a
     calibrated purity budget, and `/api/export` enforces the same `min_purity` cutoff."""

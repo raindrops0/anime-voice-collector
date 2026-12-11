@@ -107,6 +107,7 @@ interface StageProps {
   onClear: () => void;
   trimSignal: number;
   onClipEdited: (clip: Clip, state: Summary) => void;
+  onClipForked?: (clip: Clip, state: Summary) => void;
   onError: (msg: string) => void;
   context: number;
   setContext: (context: number) => void;
@@ -143,6 +144,7 @@ export function Stage({
   onClear,
   trimSignal,
   onClipEdited,
+  onClipForked,
   onError,
   context,
   setContext,
@@ -695,6 +697,7 @@ export function Stage({
         toggleSignal={trimSignal}
         onDraftRange={handleDraftRange}
         onSaved={onClipEdited}
+        onForked={onClipForked}
         onError={onError}
       />
       <div className="mx-0.5 mt-2.5 mb-1 min-h-7 text-[19px] leading-normal">

@@ -715,6 +715,8 @@ export function App() {
      an effect clears it only after the order is computed: labeling the first line recomputes the order, and the
      line just labeled disappears from the list. */
   const setParts = (next: Set<Part>) => {
+    smartSeq.current++;
+    setSmartIds(null);
     stableOrder.current = null;
     setPartsState(next);
   };
@@ -1093,6 +1095,10 @@ export function App() {
         return i === -1 ? Number.MAX_SAFE_INTEGER : i;
       };
       setFocus(back.sort((a, b) => rank(a) - rank(b))[0]);
+    } else if (result && clips.some((c) => /_f\d+$/.test(c.id))) {
+      /* Undoing or reverting a clip fork removes a clip from the workspace; reload the active
+         list so removed forks disappear immediately. */
+      void reloadNow.current();
     }
   };
 
@@ -1642,6 +1648,35 @@ export function App() {
                 updatedClip.edited
                   ? tr("已保存精修", "Clip trim saved")
                   : tr("已还原原字幕切分", "Clip reset to original"),
+              );
+            }}
+            onClipForked={(forkedClip, nextState) => {
+              acceptState(nextState);
+              const parentId = current?.id;
+              setClips((prev) => {
+                if (prev.some((c) => c.id === forkedClip.id)) return prev;
+                const idx = parentId ? prev.findIndex((c) => c.id === parentId) : -1;
+                if (idx === -1) return [...prev, forkedClip];
+                return [...prev.slice(0, idx + 1), forkedClip, ...prev.slice(idx + 1)];
+              });
+              if (stableOrder.current && parentId) {
+                const idx = stableOrder.current.indexOf(parentId);
+                if (idx !== -1 && !stableOrder.current.includes(forkedClip.id)) {
+                  stableOrder.current = [
+                    ...stableOrder.current.slice(0, idx + 1),
+                    forkedClip.id,
+                    ...stableOrder.current.slice(idx + 1),
+                  ];
+                }
+              }
+              setFocus(forkedClip.id);
+              showToast(
+                tr(
+                  "已复制片段，可分别精修两条的起止时间和文字",
+                  "Clip duplicated; trim each copy's boundaries and text separately",
+                ),
+                false,
+                true,
               );
             }}
             onError={(msg) => showToast(msg, true)}

@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { RotateCcwIcon, SlidersHorizontalIcon } from "lucide-react";
+import { CopyPlusIcon, RotateCcwIcon, SlidersHorizontalIcon } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,6 +9,7 @@ import { stamp } from "../format";
 import { tr } from "../language";
 import type { Player } from "../playback";
 import { Tag } from "./Pills";
+import { Tip } from "./Tip";
 
 interface WaveformData {
   window_start: number;
@@ -40,6 +41,7 @@ interface WaveformTimelineProps {
   /* Reports live unsaved boundaries to Stage/EpisodePlayer so video + vocals preview in sync. */
   onDraftRange: (range: { start: number; end: number } | null) => void;
   onSaved: (clip: Clip, state: Summary) => void;
+  onForked?: (clip: Clip, state: Summary) => void;
   onError: (message: string) => void;
 }
 
@@ -49,6 +51,7 @@ export function WaveformTimeline({
   toggleSignal,
   onDraftRange,
   onSaved,
+  onForked,
   onError,
 }: WaveformTimelineProps) {
   const [winPad, setWinPad] = useState<2 | 5>(2);
@@ -65,6 +68,7 @@ export function WaveformTimeline({
     text: clip.spoken_problem ? "" : clip.spoken || clip.text,
   });
   const [saving, setSaving] = useState(false);
+  const [forking, setForking] = useState(false);
 
   /* Reset draft whenever the focused clip changes or its saved bounds/text update. */
   const baseText = clip.spoken_problem ? "" : clip.spoken || clip.text;
@@ -319,6 +323,24 @@ export function WaveformTimeline({
     }
   };
 
+  const fork = async () => {
+    if (!onForked || forking || saving) return;
+    setForking(true);
+    try {
+      const res = await call<EditClipResponse>("/api/clip/fork", { clip: clip.id });
+      setExpanded(true);
+      onForked(res.clip, res.state);
+    } catch (e) {
+      onError(
+        e instanceof Error
+          ? e.message
+          : tr("复制失败，请确认本地服务仍在运行后重试。", "Failed to duplicate clip."),
+      );
+    } finally {
+      setForking(false);
+    }
+  };
+
   const leftPct = toPct(start);
   const rightPct = toPct(end);
   const origLeftPct = toPct(clip.orig_start);
@@ -355,6 +377,26 @@ export function WaveformTimeline({
               </button>
             ))}
           </div>
+          {onForked && (
+            <Tip
+              text={tr(
+                "复制一条相同片段，便于把中间有杂音的句子分别精修成前半句和后半句",
+                "Duplicate this line so you can trim the two copies into clean halves around a mid-clip noise",
+              )}
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-6 gap-1 px-2 text-xs"
+                disabled={forking || saving}
+                onClick={() => void fork()}
+              >
+                <CopyPlusIcon className="size-3" />
+                {tr("复制", "Duplicate")}
+              </Button>
+            </Tip>
+          )}
           <Button
             type="button"
             variant={expanded || dirty ? "secondary" : "outline"}

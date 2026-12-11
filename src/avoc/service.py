@@ -247,6 +247,7 @@ class WorkspaceService:
             self.workspace.labels_dir,
             self.models,
             self.grouping_model,
+            forks=self.store.forks,
         )
         self.workspace = updated
         self._text_cache.clear()
@@ -765,6 +766,17 @@ class WorkspaceService:
             self._trained_revision = self.store.revision
         return {"clip": self.view(self.workspace.by_id[clip_id]), "state": self.summary()}
 
+    def fork_clip(self, clip_id: str) -> dict[str, Any]:
+        """Duplicate one clip in place (like process fork) so two clean segments around a noise
+        can be trimmed and edited independently. Fully undoable via Z / History."""
+        clip = self.workspace.by_id.get(clip_id)
+        if clip is None:
+            raise ValueError(say(f"找不到片段：{clip_id}", f"clip not found: {clip_id}"))
+        fork_id = self.store.fork_clip(clip_id)
+        self._apply_edit_overrides()
+        self.retrain()
+        return {"clip": self.view(self.workspace.by_id[fork_id]), "state": self.summary()}
+
     def _raw_text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
         """Unedited spoken text from the subtitles, ignoring any manual override."""
         from avoc.stages.text_subtitle import match_hits
@@ -1039,7 +1051,7 @@ class WorkspaceService:
                 return {"batch": None, "updated": [], "ripple": 0, "state": self.summary()}
             edited = False
             for change in batch["changes"]:
-                if "edit" in change:
+                if "edit" in change or "fork" in change:
                     self.playback.invalidate(change["clip"])
                     edited = True
             if edited:

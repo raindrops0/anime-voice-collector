@@ -1,3 +1,4 @@
+import { cn } from "cn";
 import {
   type CSSProperties,
   memo,
@@ -247,7 +248,9 @@ export function SceneView({
             <Kbd>F</Kbd>
           </Button>
         </div>
-        <div className="mt-1.5">
+        <div
+          className={cn("mt-1.5", smartOrder && "opacity-55 transition-opacity hover:opacity-100")}
+        >
           <PartFilter
             items={items}
             ticked={parts}

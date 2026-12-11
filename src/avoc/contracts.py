@@ -253,6 +253,10 @@ class EditClipBody(Input):
     reset: bool = False
 
 
+class ForkClipBody(Input):
+    clip: str
+
+
 Status = Literal["confirmed", "auto", "review", "unlabeled", "skipped", "ignored", "likely_low"]
 
 

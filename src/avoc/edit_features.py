@@ -126,18 +126,31 @@ def apply_overrides(
     labels_dir: Path,
     models: tuple[str, ...],
     grouping: str,
+    forks: dict[str, str] | None = None,
 ) -> tuple[Workspace, list[tuple[str, float, float]]]:
-    """Overlay edited clip bounds (overlap flags, cached voiceprints, and quality features) onto
-    a base `Workspace`. Returns `(updated_workspace, missing)` where `missing` lists edited clips
-    whose features are not cached yet."""
+    """Overlay forked clips and edited clip bounds (overlap flags, cached voiceprints, and quality
+    features) onto a base `Workspace`. Returns `(updated_workspace, missing)` where `missing` lists
+    edited clips whose features are not cached yet."""
     import numpy as np
 
-    if not edits:
+    forks = forks or {}
+    if not edits and not forks:
         return base, []
+
+    forks_by_parent: dict[str, list[str]] = {}
+    for fork_id, parent_id in sorted(forks.items()):
+        forks_by_parent.setdefault(parent_id, []).append(fork_id)
+
+    # Expand base clips with any forked copies positioned right after their parent.
+    expanded: list[tuple[Clip, Clip | None]] = []
+    for clip in base.clips:
+        expanded.append((clip, None))
+        for fork_id in forks_by_parent.get(clip.id, ()):
+            expanded.append((replace(clip, id=fork_id), clip))
 
     eff_bounds: dict[str, tuple[float, float]] = {}
     boundary_edited: dict[str, tuple[float, float]] = {}
-    for clip in base.clips:
+    for clip, _ in expanded:
         edit = edits.get(clip.id)
         if edit and (edit.get("start") is not None or edit.get("end") is not None):
             s = clip.start if edit.get("start") is None else float(edit["start"])
@@ -148,12 +161,12 @@ def apply_overrides(
         else:
             eff_bounds[clip.id] = (clip.start, clip.end)
 
-    if not boundary_edited:
+    if not boundary_edited and not forks:
         return base, []
 
     # Recompute per-episode overlap flags using effective bounds.
     by_episode: dict[str, list[tuple[float, float]]] = {}
-    for clip in base.clips:
+    for clip, _ in expanded:
         by_episode.setdefault(clip.episode, []).append(eff_bounds[clip.id])
     overlap_spans = {ep: overlapping(sorted(spans)) for ep, spans in by_episode.items()}
 
@@ -167,10 +180,24 @@ def apply_overrides(
 
     missing: list[tuple[str, float, float]] = []
     new_clips: list[Clip] = []
-    for clip in base.clips:
+    for clip, parent in expanded:
         bounds = eff_bounds[clip.id]
         new_overlap = bounds in overlap_spans[clip.episode]
         new_row = clip.row
+        # Give each fork its own independent row (copied from parent initially) so guesses and
+        # boundary edits never collide with the parent clip.
+        if parent is not None:
+            if parent.row is not None and len(features) > parent.row:
+                new_row = len(features) + len(extra_features)
+                extra_features.append(features[parent.row].copy())
+                extra_grouping.append(grouping_mat[parent.row].copy())
+            else:
+                new_row = None
+            parent_q = quality_rows.get(parent.id)
+            if parent_q is not None and quality_mat is not None and len(quality_mat) > parent_q:
+                quality_rows[clip.id] = len(quality_mat) + len(extra_quality)
+                extra_quality.append(quality_mat[parent_q].copy())
+
         if clip.id in boundary_edited:
             s, e = boundary_edited[clip.id]
             if e - s < MIN_SECONDS:
@@ -189,6 +216,16 @@ def apply_overrides(
                             features[new_row] = cached.features
                         if cached.grouping.shape == grouping_mat[new_row].shape:
                             grouping_mat[new_row] = cached.grouping
+                    elif (
+                        new_row is not None
+                        and new_row >= len(features)
+                        and new_row - len(features) < len(extra_features)
+                    ):
+                        ei = new_row - len(features)
+                        if cached.features.shape == extra_features[ei].shape:
+                            extra_features[ei] = cached.features
+                        if cached.grouping.shape == extra_grouping[ei].shape:
+                            extra_grouping[ei] = cached.grouping
                     elif (len(features) == 0 or cached.features.shape[0] == features.shape[1]) and (
                         len(grouping_mat) == 0 or cached.grouping.shape[0] == grouping_mat.shape[1]
                     ):
@@ -197,8 +234,20 @@ def apply_overrides(
                         extra_grouping.append(cached.grouping)
                     if cached.quality is not None and quality_mat is not None:
                         qrow = quality_rows.get(clip.id)
-                        if qrow is not None and cached.quality.shape == quality_mat[qrow].shape:
+                        if (
+                            qrow is not None
+                            and qrow < len(quality_mat)
+                            and cached.quality.shape == quality_mat[qrow].shape
+                        ):
                             quality_mat[qrow] = cached.quality
+                        elif (
+                            qrow is not None
+                            and qrow >= len(quality_mat)
+                            and qrow - len(quality_mat) < len(extra_quality)
+                        ):
+                            qi = qrow - len(quality_mat)
+                            if cached.quality.shape == extra_quality[qi].shape:
+                                extra_quality[qi] = cached.quality
                         elif (
                             len(quality_mat) == 0 or cached.quality.shape[0] == quality_mat.shape[1]
                         ):

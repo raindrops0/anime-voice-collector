@@ -203,6 +203,7 @@ class LabelStore:
         self.batches: list[dict[str, Any]] = []
         self.roles: list[dict[str, Any]] = []
         self.edits: dict[str, dict[str, Any]] = {}
+        self.forks: dict[str, str] = {}
 
     def _load(self, db: Any) -> None:
         version, roles = db.execute(
@@ -329,6 +330,24 @@ class LabelStore:
         return [r["name"] for r in self.roles if r.get("target")]
 
     @atomic
+    def fork_clip(self, parent_id: str) -> str:
+        """Create an undoable duplicate of `parent_id` under the same root clip, returning its new
+        clip ID."""
+        with self._lock:
+            root = self.forks.get(parent_id, parent_id)
+            used = set(self.forks)
+            for batch in self.batches:
+                for ch in batch["changes"]:
+                    if "fork" in ch:
+                        used.add(ch["clip"])
+            n = 1
+            while f"{root}_f{n}" in used:
+                n += 1
+            fork_id = f"{root}_f{n}"
+            self.apply([{"clip": fork_id, "fork": root}])
+            return fork_id
+
+    @atomic
     def set_clip_edit(
         self,
         clip_id: str,
@@ -435,6 +454,14 @@ class LabelStore:
             created: list[str] = []
             for change in changes:
                 clip = change["clip"]
+                if "fork" in change:
+                    before = self.forks.get(clip)
+                    after = change["fork"]
+                    if before != after:
+                        effective.append(
+                            {"clip": clip, "fork": True, "before": before, "after": after}
+                        )
+                    continue
                 if "edit" in change:
                     before = self.edits.get(clip)
                     after = change["edit"]
@@ -771,7 +798,13 @@ class LabelStore:
     def _replay(self, batch: dict[str, Any]) -> None:
         for change in batch["changes"]:
             clip = change["clip"]
-            if "edit" in change:
+            if "fork" in change:
+                after = change["after"]
+                if after is None:
+                    self.forks.pop(clip, None)
+                else:
+                    self.forks[clip] = str(after)
+            elif "edit" in change:
                 after = change["after"]
                 if after is None:
                     self.edits.pop(clip, None)
@@ -839,6 +872,12 @@ class _Pending:
         self.rejects: dict[tuple[str, str], bool] = {}
         self.flags: dict[tuple[str, str], bool] = {}
         self.edits: dict[str, dict[str, Any] | None] = {}
+        self.forks: dict[str, str | None] = {}
+
+    def fork(self, clip: str) -> str | None:
+        if clip in self.forks:
+            return self.forks[clip]
+        return self.store.forks.get(clip)
 
     def edit(self, clip: str) -> dict[str, Any] | None:
         if clip in self.edits:
@@ -875,6 +914,15 @@ class _Pending:
         """Put one recorded change back. False when the line was changed again since and keeps
         that later value, or when the character it would go back to is gone."""
         clip = change["clip"]
+        if "fork" in change:
+            before, after = change["before"], change["after"]
+            cur = self.fork(clip)
+            if cur == before:
+                return True
+            if cur != after:
+                return False
+            self.forks[clip] = before
+            return True
         if "edit" in change:
             before, after = change["before"], change["after"]
             cur = self.edit(clip)
@@ -925,6 +973,7 @@ class _Pending:
         out += [{"clip": c, "reject": n, "on": on} for (c, n), on in self.rejects.items()]
         out += [{"clip": c, flag: on} for (flag, c), on in self.flags.items()]
         out += [{"clip": c, "edit": e} for c, e in self.edits.items()]
+        out += [{"clip": c, "fork": f} for c, f in self.forks.items()]
         return out
 
 
@@ -940,7 +989,7 @@ def _account(batch: dict[str, Any]) -> dict[str, Any]:
     for change in batch["changes"]:
         if first_clip is None and change.get("clip"):
             first_clip = change["clip"]
-        if "edit" in change:
+        if "fork" in change or "edit" in change:
             edits += 1
             if change["clip"] not in lines:
                 lines.append(change["clip"])
