@@ -140,6 +140,34 @@ def test_cluster_mutual_knn_separates_three_speakers_cleanly() -> None:
         assert len(speakers) == 1
 
 
+def test_cluster_mutual_knn_merges_same_speaker_islands_without_false_merges() -> None:
+    rng = np.random.default_rng(7)
+    d = 24
+    # Speaker 0 has a main core (25 clips) plus a 4-clip mood island ~0.72 cosine from the core,
+    # while Speaker 1 is orthogonal (~0.0 cosine). With k=6, the island is disconnected in the
+    # raw mutual-kNN graph, and average-pairwise post-merging reunites it cleanly without touching
+    # Speaker 1.
+    v0 = np.eye(d)[0]
+    v0_alt = 0.72 * np.eye(d)[0] + np.sqrt(1.0 - 0.72**2) * np.eye(d)[2]
+    v1 = np.eye(d)[1]
+    s0_core = _unit_cluster(rng, v0, 25, noise=0.05)
+    s0_island = _unit_cluster(rng, v0_alt, 4, noise=0.03)
+    s1 = _unit_cluster(rng, v1, 15, noise=0.05)
+    feats = np.vstack([s0_core, s0_island, s1])
+    raw = cluster_mutual_knn(
+        feats, list(range(len(feats))), k=6, min_similarity=0.58, merge_similarity=0.0
+    )
+    merged = cluster_mutual_knn(
+        feats, list(range(len(feats))), k=6, min_similarity=0.58, merge_similarity=0.48
+    )
+    assert len(raw) >= 3
+    assert len(merged) == 2
+    assert sum(len(g) for g in merged) == sum(len(g) for g in raw)
+    for g in merged:
+        is_s1 = {r >= 29 for r in g}
+        assert len(is_s1) == 1
+
+
 def test_split_turn_acoustically_snaps_to_true_silence_valley() -> None:
     rate = 16_000
     t = np.arange(int(4.0 * rate)) / rate

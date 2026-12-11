@@ -59,7 +59,7 @@ const CARD_WIDTH = 340;
 const GAP = 14;
 
 const GUESSED_MOST = () =>
-  tr("模型在本组中预测最多的角色", "The character the machine guesses most often in this group");
+  tr("与本组声纹最接近的目标角色", "Target character whose voice is closest to this group");
 
 /* ───────────── Groups view: name a group of similar voices ───────────── */
 
@@ -146,7 +146,7 @@ export function GroupsView({
      keeps its old height here, so the cards below it don't jump to another column while the person works. The
      heights belong to one set of groups at one column width, and start again when either changes: a wider page
      makes the cards shorter, and kept heights would leave gaps between them. */
-  const shape = `${Math.round(column)}|${groups.map((g) => g.clips[0]?.id).join()}`;
+  const shape = `${Math.round(column)}|${groups.map((g) => `${g.key}:${g.clips.length}:${g.clips[0]?.id ?? ""}`).join()}`;
   const [measured, setMeasured] = useState<{ shape: string; sizes: Record<number, number> }>({
     shape: "",
     sizes: {},
@@ -154,6 +154,7 @@ export function GroupsView({
   const sizes = useMemo(() => (measured.shape === shape ? measured.sizes : {}), [measured, shape]);
   const shapeNow = useRef(shape);
   shapeNow.current = shape;
+  const cardNodes = useRef(new Map<number, HTMLDivElement>());
   const [watchCards] = useState(
     () =>
       new ResizeObserver((entries) =>
@@ -174,11 +175,28 @@ export function GroupsView({
       ),
   );
   useEffect(() => () => watchCards.disconnect(), [watchCards]);
+  /* When groups change (e.g. after regrouping), cards that kept their React key are not remounted
+     and ResizeObserver will not re-fire if their pixel height stayed the same. Re-measure every
+     mounted card synchronously so cards never fall back to underestimated guessed heights and
+     overlap. */
+  useLayoutEffect(() => {
+    const fresh: Record<number, number> = {};
+    for (const [key, node] of cardNodes.current) {
+      const h = node.offsetHeight;
+      if (h > 0) fresh[key] = h;
+    }
+    setMeasured({ shape, sizes: fresh });
+  }, [shape]);
   const measure = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
+      const key = Number(node.dataset.key);
+      cardNodes.current.set(key, node);
       watchCards.observe(node);
-      return () => watchCards.unobserve(node);
+      return () => {
+        if (cardNodes.current.get(key) === node) cardNodes.current.delete(key);
+        watchCards.unobserve(node);
+      };
     },
     [watchCards],
   );

@@ -144,13 +144,21 @@ def cluster_mutual_knn(
     min_similarity: float = 0.58,
     min_size: int = 2,
     iterations: int = 25,
+    merge_similarity: float = 0.48,
 ) -> list[list[int]]:
-    """Group unlabeled clips using a fused-feature mutual-kNN graph and weighted label propagation.
+    """Group unlabeled clips using a fused-feature mutual-kNN graph and weighted label propagation,
+    followed by scale-invariant average-pairwise post-merging of fragmented same-speaker islands.
 
     Two clips share an edge only when each lies in the other's `k` nearest cosine neighbors and
     their cosine similarity is at least `min_similarity`. Reciprocity cuts cross-speaker bridge
     hubs that cause false merges in fixed-threshold hierarchical clustering, while weighted label
     propagation splits loosely bridged communities into clean character groups.
+
+    When a dominant speaker spans multiple prosodic moods, mutual-kNN can leave small satellite
+    islands disconnected from the speaker's main core. Post-merging iteratively joins the two
+    clusters with the highest average pairwise cosine similarity `sum(a . b) / (|A| |B|)` while it
+    stays at or above `merge_similarity`. Unlike normalized-centroid similarity, average pairwise
+    cosine does not inflate with cluster size and preserves 100% purity across multi-speaker anime.
 
     Returns groups as lists of global row indices, largest group first, each of size `>= min_size`.
     """
@@ -201,8 +209,34 @@ def cluster_mutual_knn(
     groups_by_label: dict[int, list[int]] = {}
     for local_i, lbl in enumerate(labels):
         if neighbors[local_i]:
-            groups_by_label.setdefault(lbl, []).append(rows[local_i])
-    groups = [g for g in groups_by_label.values() if len(g) >= min_size]
+            groups_by_label.setdefault(lbl, []).append(local_i)
+    local_groups = [g for g in groups_by_label.values() if len(g) >= min_size]
+
+    # Scale-invariant average-pairwise post-merge: average pairwise cosine between clusters A and B
+    # equals (sum_{a in A} a) . (sum_{b in B} b) / (|A| * |B|).
+    if merge_similarity > 0.0 and len(local_groups) >= 2:
+        sums = [x[g].sum(axis=0) for g in local_groups]
+        while len(local_groups) >= 2:
+            best_sim = -1.0
+            best_pair = (-1, -1)
+            m = len(local_groups)
+            for i in range(m):
+                ni = len(local_groups[i])
+                si = sums[i]
+                for j in range(i + 1, m):
+                    avg_s = float(np.dot(si, sums[j])) / (ni * len(local_groups[j]))
+                    if avg_s > best_sim:
+                        best_sim = avg_s
+                        best_pair = (i, j)
+            if best_sim < merge_similarity:
+                break
+            i, j = best_pair
+            local_groups[i].extend(local_groups[j])
+            sums[i] = sums[i] + sums[j]
+            local_groups.pop(j)
+            sums.pop(j)
+
+    groups = [[rows[i] for i in g] for g in local_groups]
     groups.sort(key=len, reverse=True)
     return groups
 

@@ -1325,6 +1325,39 @@ def test_groups_include_other_clusters_confident_other_clips(
         ws.close()
 
 
+def test_groups_hint_includes_waiting_target_under_min_guess_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A target character with fewer than MIN_GUESS_LABELS confirmed lines (e.g. 4 < 10) still
+    appears as the group hint via voiceprint centroid similarity."""
+    from avoc.service import WorkspaceService
+
+    monkeypatch.setattr("avoc.service.MIN_GUESS_LABELS", 10)
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    a = np.array([1.0, 0.0, 0.0])
+    b = np.array([0.0, 1.0, 0.0])
+    c = np.array([0.0, 0.0, 1.0])
+    # A has 12 confirmed lines (>= 10, in classifier); B has 4 confirmed lines (< 10, waiting);
+    # 5 unlabeled lines of B should show hint "B" rather than "A" or None.
+    vecs = np.array([a] * 12 + [c] * 12 + [b] * 9, dtype=float)
+    spans = [{"start": 2.0 * i, "end": 2.0 * i + 1.5} for i in range(len(vecs))]
+    episode(root / "episodes", "ep1", vecs, spans)
+    ws = WorkspaceService(root, ("redimnet2-b6",), grouping="redimnet2-b6", background=False)
+    try:
+        clips = ws.workspace.clips
+        ws.operations.execute("label", {"clips": [x.id for x in clips[:12]], "label": "A"})
+        ws.operations.execute("label", {"clips": [x.id for x in clips[12:24]], "label": OTHER})
+        ws.operations.execute("label", {"clips": [x.id for x in clips[24:28]], "label": "B"})
+        assert "B" in ws.trained.get("waiting", {})
+        found = ws.groups("ep1", include_other=True)
+        assert len(found) == 1
+        assert found[0]["hint"] is not None
+        assert found[0]["hint"]["name"] == "B"
+    finally:
+        ws.close()
+
+
 def test_export_preview_and_purity_budget(tmp_path: Path) -> None:
     """`/api/export-preview` estimates counts, duration, and expected false positives under a
     calibrated purity budget, and `/api/export` enforces the same `min_purity` cutoff."""

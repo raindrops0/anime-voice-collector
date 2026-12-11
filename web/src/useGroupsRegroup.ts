@@ -27,6 +27,7 @@ interface UseGroupsRegroupOptions {
   focusNow: MutableRefObject<string | null>;
   setFocus: (id: string | undefined) => void;
   busy: boolean;
+  autoRefresh: boolean;
   roles: Role[];
 }
 
@@ -44,6 +45,7 @@ export function useGroupsRegroup({
   focusNow,
   setFocus,
   busy,
+  autoRefresh,
   roles,
 }: UseGroupsRegroupOptions) {
   const [pendingGroups, setPendingGroups] = useState<{ forKey: string; groups: Group[] } | null>(
@@ -62,6 +64,8 @@ export function useGroupsRegroup({
   groupsKeyNow.current = groupsKey;
   const rolesNow = useRef(roles);
   rolesNow.current = roles;
+  const autoRefreshNow = useRef(autoRefresh);
+  autoRefreshNow.current = autoRefresh;
 
   const resetForLoad = useCallback((count: number) => {
     nextKey.current = count;
@@ -86,7 +90,10 @@ export function useGroupsRegroup({
         result.state.roles,
       );
       tracker.current = next;
-      if (!shouldFetch) return;
+      /* When Auto is off, prepare pending groups after any labeling change so "Update list"
+         lights up right away without ever moving cards on its own. */
+      if (!shouldFetch && (autoRefreshNow.current || (labeledDelta === 0 && result.ripple === 0)))
+        return;
       const ep = episodeNow.current;
       const inc = includeOtherNow.current;
       const forKey = `groups|${ep}|${inc ? 1 : 0}`;
@@ -107,40 +114,51 @@ export function useGroupsRegroup({
     [viewNow],
   );
 
-  const applyPending = useCallback(() => {
-    if (!pendingGroups || pendingGroups.forKey !== groupsKeyNow.current) return;
-    const merged = mergeRegrouped(groups, pendingGroups.groups, nextKey.current);
-    nextKey.current = merged.nextKey;
-    setGroups(merged.groups);
-    setClips(merged.groups.flatMap((g) => g.clips));
-    setPicked({});
-    setPendingGroups(null);
-    tracker.current = createRegroupTracker(rolesNow.current);
-    const curFocus = focusNow.current;
-    if (!curFocus || !merged.groups.some((g) => g.clips.some((c) => c.id === curFocus))) {
-      const firstClip = merged.groups[0] ? orderedGroupClips(merged.groups[0])[0]?.id : undefined;
-      setFocus(firstClip);
-    }
-    const msg =
-      merged.movedCount > 0
-        ? tr(
-            `已自动重新分组，${merged.movedCount} 句已移至「角色」视图`,
-            `Regrouped automatically; ${lines(merged.movedCount)} moved to Characters`,
-          )
-        : tr("已按最新模型自动重新分组", "Regrouped automatically with the latest predictions");
-    toast(msg, { id: "regroup", duration: merged.movedCount > 0 ? 3800 : 3200 });
-  }, [focusNow, groups, pendingGroups, setClips, setFocus, setGroups, setPicked]);
+  const applyPending = useCallback(
+    (automatic = false) => {
+      if (!pendingGroups || pendingGroups.forKey !== groupsKeyNow.current) return;
+      const merged = mergeRegrouped(groups, pendingGroups.groups, nextKey.current);
+      nextKey.current = merged.nextKey;
+      setGroups(merged.groups);
+      setClips(merged.groups.flatMap((g) => g.clips));
+      setPicked({});
+      setPendingGroups(null);
+      tracker.current = createRegroupTracker(rolesNow.current);
+      const curFocus = focusNow.current;
+      if (!curFocus || !merged.groups.some((g) => g.clips.some((c) => c.id === curFocus))) {
+        const firstClip = merged.groups[0] ? orderedGroupClips(merged.groups[0])[0]?.id : undefined;
+        setFocus(firstClip);
+      }
+      const msg =
+        merged.movedCount > 0
+          ? automatic
+            ? tr(
+                `已自动重新分组，${merged.movedCount} 句已移至「角色」视图`,
+                `Regrouped automatically; ${lines(merged.movedCount)} moved to Characters`,
+              )
+            : tr(
+                `已更新分组，${merged.movedCount} 句已移至「角色」视图`,
+                `Groups updated; ${lines(merged.movedCount)} moved to Characters`,
+              )
+          : automatic
+            ? tr("已按最新模型自动重新分组", "Regrouped automatically with the latest predictions")
+            : tr("已按最新模型更新分组", "Groups updated with the latest predictions");
+      toast(msg, { id: "regroup", duration: merged.movedCount > 0 ? 3800 : 3200 });
+    },
+    [focusNow, groups, pendingGroups, setClips, setFocus, setGroups, setPicked],
+  );
 
   useEffect(() => {
     if (
+      autoRefresh &&
       view === "groups" &&
       pendingGroups &&
       pendingGroups.forKey === groupsKey &&
       isCalmMomentForRegroup(groups, picked, focus, busy)
     ) {
-      applyPending();
+      applyPending(true);
     }
-  }, [view, pendingGroups, groupsKey, groups, picked, focus, busy, applyPending]);
+  }, [autoRefresh, view, pendingGroups, groupsKey, groups, picked, focus, busy, applyPending]);
 
   return {
     hasPending: !!pendingGroups,

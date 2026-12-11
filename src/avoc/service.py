@@ -1100,6 +1100,7 @@ class WorkspaceService:
                 [c.row for c in pool if c.row is not None],
                 k=10 if multi_target else 12,
                 min_similarity=0.64 if multi_target else 0.58,
+                merge_similarity=0.50 if multi_target else 0.48,
             )
             grouped_ids = []
             for group_rows in row_groups:
@@ -1130,6 +1131,33 @@ class WorkspaceService:
             grouped_ids.sort(key=lambda ids: -len(ids))
             self._groups_cache = (cache_key, grouped_ids)
 
+        # Voiceprint centroids for all target characters with at least 1 confirmed line, so newly
+        # created targets with fewer than MIN_GUESS_LABELS lines (not yet in self.guesses) still
+        # appear as group hints when their voice is closest to a group.
+        target_centroids: dict[str, Any] = {}
+        waiting_targets = set(self.trained.get("waiting", ()))
+        if len(self.workspace.features) > 0:
+            for target_name in self.store.targets():
+                clean_rows = [
+                    c.row
+                    for c in self.workspace.clips
+                    if c.row is not None
+                    and self.store.labels.get(c.id) == target_name
+                    and c.id not in self.store.unusable
+                ]
+                pos_rows = clean_rows or [
+                    c.row
+                    for c in self.workspace.clips
+                    if c.row is not None and self.store.labels.get(c.id) == target_name
+                ]
+                if not pos_rows:
+                    continue
+                vecs = np.asarray(self.workspace.features[pos_rows], dtype=np.float32)
+                vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+                cent = vecs.mean(axis=0)
+                cent = cent / max(float(np.linalg.norm(cent)), 1e-12)
+                target_centroids[target_name] = cent
+
         result: list[dict[str, Any]] = []
         by_id = self.workspace.by_id
         for ids in grouped_ids:
@@ -1141,7 +1169,30 @@ class WorkspaceService:
                 for c in clips
                 if c.row in self.guesses and self.guesses[c.row].names[0] != OTHER
             ).most_common(1)
+            hint: dict[str, Any] | None = (
+                {"name": hints[0][0], "share": round(hints[0][1] / len(clips), 2)}
+                if hints
+                else None
+            )
             rows_in_group = [c.row for c in clips if c.row is not None]
+            if target_centroids and rows_in_group:
+                g_vecs = np.asarray(self.workspace.features[rows_in_group], dtype=np.float32)
+                g_vecs = g_vecs / np.maximum(np.linalg.norm(g_vecs, axis=1, keepdims=True), 1e-12)
+                g_cent = g_vecs.mean(axis=0)
+                g_cent = g_cent / max(float(np.linalg.norm(g_cent)), 1e-12)
+                sims = {
+                    name: float(np.dot(g_cent, cent)) for name, cent in target_centroids.items()
+                }
+                best_name, best_sim = max(sims.items(), key=lambda kv: kv[1])
+                if best_sim >= 0.45 and (
+                    hint is None
+                    or (
+                        best_name != hint["name"]
+                        and best_name in waiting_targets
+                        and best_sim > sims.get(hint["name"], -1.0)
+                    )
+                ):
+                    hint = {"name": best_name, "share": round(best_sim, 2)}
             rep_rows = pick_cluster_representatives(self.workspace.features, rows_in_group)
             row_to_cid = {c.row: c.id for c in clips if c.row is not None}
             rep_ids = [row_to_cid[r] for r in rep_rows if r in row_to_cid]
@@ -1149,9 +1200,7 @@ class WorkspaceService:
                 {
                     "size": len(clips),
                     "seconds": round(sum(self.clip_duration(c) for c in clips), 1),
-                    "hint": {"name": hints[0][0], "share": round(hints[0][1] / len(clips), 2)}
-                    if hints
-                    else None,
+                    "hint": hint,
                     "representatives": rep_ids,
                     "clips": [self.view(c) for c in clips],
                 }

@@ -378,6 +378,15 @@ export function App() {
       .catch((e: Error) => setError(e.message));
   }, [acceptState]);
 
+  /* "Auto" beside Update list: the list updates as soon as the machine guesses again. Kept on this machine. */
+  const [autoRefresh, setAutoRefreshState] = useState(
+    () => localStorage.getItem("auto-update") === "1",
+  );
+  const setAutoRefresh = (on: boolean) => {
+    localStorage.setItem("auto-update", on ? "1" : "0");
+    setAutoRefreshState(on);
+  };
+  const smartSeq = useRef(0);
   const { adding, setAdding } = useAddingStatus(acceptState, showToast);
   const {
     hasPending: hasPendingGroups,
@@ -399,6 +408,7 @@ export function App() {
     focusNow,
     setFocus,
     busy,
+    autoRefresh,
     roles: state?.roles ?? [],
   });
   /* The first episode added from the welcome page: open it, starting in Groups. */
@@ -578,7 +588,9 @@ export function App() {
     if ((view !== "scene" && view !== "roles") || listLoading) return null;
     const fresh =
       view === "scene"
-        ? clips.filter((c) => parts.has(partOf(c))).map((c) => c.id)
+        ? smartIds !== null
+          ? clips.filter((c) => WORK_PARTS.includes(partOf(c))).map((c) => c.id)
+          : clips.filter((c) => parts.has(partOf(c))).map((c) => c.id)
         : roleIds(roleFresh(), role, roleParts);
     const now = new Set(order);
     const next = new Set(fresh);
@@ -597,12 +609,46 @@ export function App() {
     const moved = order.filter((id) => next.has(id)).some((id, i) => id !== keptNext[i]);
     return join || leave || moved ? { join, leave } : null;
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- `roleFresh` reads only clips, incoming, missedNext and role
-  }, [placed, incoming, missedNext, view, clips, parts, role, roleParts, order, listLoading]);
+  }, [
+    placed,
+    incoming,
+    missedNext,
+    view,
+    clips,
+    parts,
+    role,
+    roleParts,
+    order,
+    listLoading,
+    smartIds,
+  ]);
   /* Lay the list out again with the new guesses. The open line stays open if it is still in the list, else the
      next one after it that is. */
   const loadHeld = () => {
     if (view === "groups") {
-      applyPendingGroups();
+      applyPendingGroups(false);
+      return;
+    }
+    if (view === "scene" && smartIds !== null && episode) {
+      const before = order;
+      const at = focusNow.current ? before.indexOf(focusNow.current) : -1;
+      const seq = ++smartSeq.current;
+      const ep = episode;
+      setPlaced({});
+      setIncoming([]);
+      setMissedNext(null);
+      call<Clip[]>(`/api/active?episode=${encodeURIComponent(ep)}&limit=80`)
+        .then((list) => {
+          if (seq !== smartSeq.current || viewNow.current !== "scene") return;
+          const ids = list.map((c) => c.id);
+          setSmartIds(ids);
+          stableOrder.current = null;
+          if (focusNow.current && !ids.includes(focusNow.current)) {
+            const keep = new Set(ids);
+            setFocus(before.slice(at + 1).find((id) => keep.has(id)) ?? ids[0]);
+          }
+        })
+        .catch((e) => showToast(String(e), true));
       return;
     }
     const before = order;
@@ -630,14 +676,6 @@ export function App() {
   /* The message on screen speaks of changes waiting in the list. */
   const heldSaid = useRef(false);
   const heldKey = held ? `${held.join}|${held.leave}` : null;
-  /* "Auto" beside Update list: the list updates as soon as the machine guesses again. Kept on this machine. */
-  const [autoRefresh, setAutoRefreshState] = useState(
-    () => localStorage.getItem("auto-update") === "1",
-  );
-  const setAutoRefresh = (on: boolean) => {
-    localStorage.setItem("auto-update", on ? "1" : "0");
-    setAutoRefreshState(on);
-  };
   useEffect(() => {
     if (autoRefresh && held) {
       /* Update at once, and say what changed; there is nothing left to click. */
@@ -683,6 +721,7 @@ export function App() {
   const onlyWork = parts.size === WORK_PARTS.length && WORK_PARTS.every((p) => parts.has(p));
   /* F: only the lines still to do, and back to the parts ticked before. */
   const toggleOnlyWork = () => {
+    smartSeq.current++;
     setSmartIds(null);
     if (onlyWork) setParts(partsBefore.current);
     else {
@@ -691,6 +730,7 @@ export function App() {
     }
   };
   const toggleSmartOrder = () => {
+    const seq = ++smartSeq.current;
     if (smartIds !== null) {
       setSmartIds(null);
       stableOrder.current = null;
@@ -699,6 +739,7 @@ export function App() {
     if (!episode) return;
     call<Clip[]>(`/api/active?episode=${encodeURIComponent(episode)}&limit=80`)
       .then((list) => {
+        if (seq !== smartSeq.current || viewNow.current !== "scene") return;
         const ids = list.map((c) => c.id);
         setSmartIds(ids);
         stableOrder.current = null;
