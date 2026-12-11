@@ -576,6 +576,7 @@ def fit_mil(
     strength: float = MIL_STRENGTH,
     starter: MILModel | None = None,
     start: MILModel | None = None,
+    maxiter: int = 300,
 ) -> MILModel:
     """Train an end-to-end window-mean MIL logistic regression with LogSumExp inside the loss.
 
@@ -643,9 +644,93 @@ def fit_mil(
         return value, np.append(grad_w, grad_b)
 
     found = minimize(
-        loss, init, jac=True, method="L-BFGS-B", options={"maxiter": 300, "gtol": 1e-6}
+        loss, init, jac=True, method="L-BFGS-B", options={"maxiter": maxiter, "gtol": 1e-6}
     )
     return MILModel(mean, scale, found.x[:-1], float(found.x[-1]), temperature=t)
+
+
+def calibrate(
+    features: Any,
+    low: Any,
+    *,
+    starter: Starter | None = None,
+    windows: MILWindows | None = None,
+    full_model: Starter | None = None,
+    full_mil: MILModel | None = None,
+    folds: int = 5,
+) -> tuple[float, float]:
+    """Fit out-of-fold Platt scaling `(a, b)` so `expit(a * logit + b)` is a calibrated posterior.
+
+    Both `fit` and `fit_mil` train with balanced class weights (an artificial 50/50 prior) so
+    ranking stays sharp on imbalanced anime, which inflates raw logits when true low-quality clips
+    are a minority (typically 15%–30%). Calibrating `(a, b)` on stratified out-of-fold logits
+    corrects both the prior shift and logit overconfidence automatically per workspace.
+    """
+    import numpy as np
+    from scipy.optimize import minimize
+
+    y = np.asarray(low, dtype=np.float64)
+    n = len(y)
+    if n < 10:
+        return (1.0, 0.0)
+    n_low = int(y.sum())
+    n_clean = n - n_low
+    # Beta(2.5, 7.5) prior (mean 25%) smoothly converges to the workspace's empirical low rate.
+    pi = (n_low + 2.5) / (n + 10.0)
+    b_prior = float(np.log(pi / (1.0 - pi)))
+    min_class = min(n_low, n_clean)
+    if min_class < 5:
+        return (1.0, b_prior)
+
+    x = np.asarray(features, dtype=np.float64)
+    k = min(folds, min_class)
+    # Deterministic stratified round-robin folds (no sklearn dependency needed).
+    fold_id = np.empty(n, dtype=np.int32)
+    for cls in (0, 1):
+        idx = np.flatnonzero((y > 0.5) == bool(cls))
+        fold_id[idx] = np.arange(len(idx)) % k
+
+    use_mil = windows is not None and len(windows) == n
+    oof_s = np.empty(n, dtype=np.float64)
+    for f in range(k):
+        te = np.flatnonzero(fold_id == f)
+        tr = np.flatnonzero(fold_id != f)
+        m = fit(x[tr], y[tr], starter=starter, start=full_model)
+        g = logits(m, x[te])
+        if use_mil and windows is not None:
+            tr_low = int(y[tr].sum())
+            tr_clean = len(tr) - tr_low
+            if min(tr_low, tr_clean) >= MIN_EACH:
+                mm = fit_mil(
+                    windows.subset(tr.tolist()),
+                    y[tr],
+                    start=full_mil,
+                    maxiter=60,
+                )
+                g = 0.5 * g + 0.5 * mil_scores(mm, windows.subset(te.tolist()))
+        oof_s[te] = g
+
+    def nll(ab: Any) -> tuple[float, Any]:
+        a, b = float(ab[0]), float(ab[1])
+        s = a * oof_s + b
+        each = np.logaddexp(0.0, s) - y * s
+        # Gradient of expit(s) - y without overflow.
+        p = np.where(s >= 0, 1.0 / (1.0 + np.exp(-s)), np.exp(s) / (1.0 + np.exp(s)))
+        diff = (p - y) / n
+        reg = 0.05
+        val = float(each.mean()) + reg * ((a - 1.0) ** 2 + (b - b_prior) ** 2)
+        grad_a = float(np.dot(diff, oof_s)) + 2.0 * reg * (a - 1.0)
+        grad_b = float(diff.sum()) + 2.0 * reg * (b - b_prior)
+        return val, np.array([grad_a, grad_b], dtype=np.float64)
+
+    res = minimize(
+        nll,
+        np.array([1.0, b_prior], dtype=np.float64),
+        jac=True,
+        method="L-BFGS-B",
+        bounds=[(0.2, 2.0), (-5.0, 5.0)],
+    )
+    return (float(res.x[0]), float(res.x[1]))
 
 
 def mil_scores(model: MILModel, windows: MILWindows) -> Any:

@@ -124,6 +124,9 @@ class WorkspaceService:
         self._starter: quality.Starter | None = None
         self._quality_model: quality.Starter | None = None
         self._mil_model: quality.MILModel | None = None
+        self._quality_cal: tuple[float, float] = (1.0, 0.0)
+        self._quality_cal_count: int = -1
+        self._quality_cal_mil: bool = False
         self._temp_cache: tuple[tuple[str, ...], int, float] | None = None
         self._whitened_cache: tuple[int, Any] | None = None
         self._subspace_cache: tuple[int, tuple[str, ...], int, Any, Any] | None = None
@@ -217,6 +220,9 @@ class WorkspaceService:
             self.low = {}
             self._quality_model = None
             self._mil_model = None
+            self._quality_cal = (1.0, 0.0)
+            self._quality_cal_count = -1
+            self._quality_cal_mil = False
             self._temp_cache = None
             self._whitened_cache = None
             self._subspace_cache = None
@@ -578,11 +584,12 @@ class WorkspaceService:
         of each kind."""
         ws = self.workspace
         names = {r["name"] for r in self.store.roles}
-        picked = sorted(
-            (row, clip_id in self.store.unusable)
+        picked_full = sorted(
+            (row, clip_id, clip_id in self.store.unusable)
             for clip_id, name in self.store.labels.items()
             if name in names and (row := ws.quality_rows.get(clip_id)) is not None
         )
+        picked = [(row, low) for row, _, low in picked_full]
         # Train again only when the workspace, the labels used or the starter changed.
         last = self._quality_key
         if last and last[0] is ws and last[1] == picked and last[2] is self._starter:
@@ -605,11 +612,12 @@ class WorkspaceService:
             self.low = {}
             return
         model = self._starter
+        rows = [row for row, _ in picked]
+        labels_low = [low for _, low in picked]
         if picked:
-            rows = [row for row, _ in picked]
             model = quality.fit(
                 ws.quality[rows],
-                [low for _, low in picked],
+                labels_low,
                 self._starter,
                 start=self._quality_model,
             )
@@ -634,19 +642,51 @@ class WorkspaceService:
                     start=self._mil_model,
                 )
                 mil_all = quality.mil_scores(self._mil_model, ws.quality_windows)
+
+        has_mil = mil_all is not None
+        need_cal = (
+            self._quality_cal_count < 0
+            or has_mil != self._quality_cal_mil
+            or min(lows, cleans) < 5
+            or abs(len(picked) - self._quality_cal_count) >= max(10, self._quality_cal_count // 10)
+        )
+        if need_cal:
+            cal_windows = None
+            if has_mil and ws.quality_windows is not None and ws.quality_window_rows:
+                w_rows = [ws.quality_window_rows.get(cid) for _, cid, _ in picked_full]
+                if all(r is not None for r in w_rows):
+                    cal_windows = ws.quality_windows.subset(
+                        [int(r) for r in w_rows if r is not None]
+                    )
+            self._quality_cal = quality.calibrate(
+                ws.quality[rows] if picked else ws.quality[:0],
+                labels_low,
+                starter=self._starter,
+                windows=cal_windows,
+                full_model=model,
+                full_mil=self._mil_model if has_mil else None,
+            )
+            self._quality_cal_count = len(picked)
+            self._quality_cal_mil = has_mil
+
+        cal_a, cal_b = self._quality_cal
         if mil_all is not None:
             self.low = {
                 clip_id: float(
                     expit(
-                        0.5 * global_logits[row] + 0.5 * mil_all[w_row]
-                        if (w_row := ws.quality_window_rows.get(clip_id)) is not None
-                        else global_logits[row]
+                        cal_a
+                        * (
+                            0.5 * global_logits[row] + 0.5 * mil_all[w_row]
+                            if (w_row := ws.quality_window_rows.get(clip_id)) is not None
+                            else global_logits[row]
+                        )
+                        + cal_b
                     )
                 )
                 for clip_id, row in ws.quality_rows.items()
             }
         else:
-            chances = expit(global_logits)
+            chances = expit(cal_a * global_logits + cal_b)
             self.low = {clip_id: float(chances[row]) for clip_id, row in ws.quality_rows.items()}
 
     def _find_tags(self, targets: set[str]) -> None:

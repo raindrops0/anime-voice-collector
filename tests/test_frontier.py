@@ -499,3 +499,35 @@ def test_select_by_purity_budget_monotonic_prefix_and_floor() -> None:
     # Unreachable purity target returns empty rather than violating the guarantee.
     impossible = select_by_purity_budget([("a", 0.92), ("b", 0.91)], 0.99)
     assert impossible == []
+
+
+def test_quality_calibrate_corrects_balanced_prior_inflation() -> None:
+    from scipy.special import expit
+
+    from avoc.quality import calibrate, fit, logits
+
+    rng = np.random.default_rng(7)
+    # 15% low quality, 85% clean with overlapping Gaussian distributions.
+    n_clean, n_low = 170, 30
+    d = 16
+    x_clean = rng.normal(0.0, 1.0, (n_clean, d))
+    x_low = rng.normal(0.0, 1.0, (n_low, d))
+    x_low[:, 0] += 2.2
+    x = np.vstack([x_clean, x_low])
+    y = np.array([0] * n_clean + [1] * n_low)
+
+    # Fewer than 10 labels keeps identity calibration.
+    assert calibrate(x[:8], y[:8]) == (1.0, 0.0)
+    # Enough total labels but < 5 in minority class returns Beta-smoothed prior shift.
+    a_small, b_small = calibrate(x[:20], y[:20])
+    assert a_small == 1.0 and b_small < 0.0
+
+    model = fit(x, y)
+    a, b = calibrate(x, y, full_model=model)
+    assert b < 0.0
+
+    # On held-out test data from the same distribution, calibration cuts clean FPR at 0.5.
+    xt_clean = rng.normal(0.0, 1.0, (400, d))
+    raw_p = expit(logits(model, xt_clean))
+    cal_p = expit(a * logits(model, xt_clean) + b)
+    assert float((cal_p >= 0.5).mean()) < float((raw_p >= 0.5).mean())
