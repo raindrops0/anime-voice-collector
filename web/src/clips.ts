@@ -36,8 +36,8 @@ export const noVoiceprintTip = () =>
   );
 export const skippedTip = () =>
   tr(
-    "规则：短于 1 秒，或台词不超过 2 个音节（如「あっ」「うおーっ」），通常对训练帮助不大，默认忽略且不计入待处理。手动标注后可照常参与训练与导出，标为低质量则不导出",
-    "Rule: shorter than 1 second, or at most 2 syllables of text (such as あっ or うおーっ): usually of little use for training, so ignored by default and not work to do. You can still label one: then it is exported and used for training like any other line, and low quality is still left out",
+    "规则：短于 0.7 秒，或台词不超过 2 个音节（如「あっ」「うおーっ」），通常对训练帮助不大，默认忽略且不计入待处理。手动标注后可照常参与训练与导出，标为低质量则不导出",
+    "Rule: shorter than 0.7 seconds, or at most 2 syllables of text (such as あっ or うおーっ): usually of little use for training, so ignored by default and not work to do. You can still label one: then it is exported and used for training like any other line, and low quality is still left out",
   );
 
 export const ignoredTip = () =>

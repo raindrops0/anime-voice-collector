@@ -276,11 +276,12 @@ def test_short_clips_and_clips_of_few_syllables_are_skipped() -> None:
     def clip(end: float, syllables: int | None) -> Clip:
         return Clip("x", "ep1", 0.0, end, "", 0, None, syllables=syllables)
 
-    assert clip(0.8, 10).skipped
-    assert clip(0.8, None).skipped
+    assert clip(0.6, 10).skipped
+    assert clip(0.6, None).skipped
     assert clip(2.0, 2).skipped
+    assert not clip(0.7, 3).skipped
     assert not clip(2.0, 3).skipped
-    assert not clip(1.0, None).skipped
+    assert not clip(0.7, None).skipped
 
 
 def test_syllables_are_counted_by_sound_not_by_letter() -> None:
@@ -808,7 +809,7 @@ def test_skipped_clips_stay_out_of_the_work_lists_until_someone_labels_them(
     # The test set's clips are 1 second long, so all need a person to label them. Make the last
     # one too short.
     assert not any(c.skipped for c in state.workspace.clips)
-    lonely = replace(state.workspace.clips[-1], end=state.workspace.clips[-1].start + 0.8)
+    lonely = replace(state.workspace.clips[-1], end=state.workspace.clips[-1].start + 0.6)
     state.workspace.clips[-1] = lonely
     state.workspace.by_id[lonely.id] = lonely
     client = TestClient(create_app(state))

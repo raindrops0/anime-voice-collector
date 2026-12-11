@@ -42,7 +42,7 @@ Where these lines are listed: [Scenes](scenes.md) and [Characters](characters.md
 
 When you cannot tell who a line is, for example a passer-by voiced by a target's voice actor, press X ("Ignore line"). It moves to "Ignored", is not used for training and is not exported. Backspace or Z takes it back.
 
-Lines shorter than 1 second, and lines of only one or two syllables such as あっ, are marked "Too short, ignored" ([terms](../HOW_IT_WORKS.md#glossary)) and do not count as work to do. You can still label them: a labeled short line is exported and used for training like any other, and one marked low quality is still left out.
+Lines shorter than 0.7 seconds, and lines of only one or two syllables such as あっ, are marked "Too short, ignored" ([terms](../HOW_IT_WORKS.md#glossary)) and do not count as work to do. You can still label them: a labeled short line is exported and used for training like any other, and one marked low quality is still left out.
 
 ## When the machine guesses again
 
