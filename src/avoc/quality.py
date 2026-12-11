@@ -657,6 +657,7 @@ def calibrate(
     windows: MILWindows | None = None,
     full_model: Starter | None = None,
     full_mil: MILModel | None = None,
+    mil_starter: MILModel | None = None,
     folds: int = 5,
 ) -> tuple[float, float]:
     """Fit out-of-fold Platt scaling `(a, b)` so `expit(a * logit + b)` is a calibrated posterior.
@@ -668,6 +669,7 @@ def calibrate(
     """
     import numpy as np
     from scipy.optimize import minimize
+    from scipy.special import expit
 
     y = np.asarray(low, dtype=np.float64)
     n = len(y)
@@ -691,6 +693,7 @@ def calibrate(
         fold_id[idx] = np.arange(len(idx)) % k
 
     use_mil = windows is not None and len(windows) == n
+    fold_mil_min = max(2, (MIN_EACH * (k - 1)) // k)
     oof_s = np.empty(n, dtype=np.float64)
     for f in range(k):
         te = np.flatnonzero(fold_id == f)
@@ -700,12 +703,12 @@ def calibrate(
         if use_mil and windows is not None:
             tr_low = int(y[tr].sum())
             tr_clean = len(tr) - tr_low
-            if min(tr_low, tr_clean) >= MIN_EACH:
+            if min(tr_low, tr_clean) >= fold_mil_min:
                 mm = fit_mil(
                     windows.subset(tr.tolist()),
                     y[tr],
-                    start=full_mil,
-                    maxiter=60,
+                    starter=mil_starter,
+                    maxiter=80,
                 )
                 g = 0.5 * g + 0.5 * mil_scores(mm, windows.subset(te.tolist()))
         oof_s[te] = g
@@ -714,8 +717,7 @@ def calibrate(
         a, b = float(ab[0]), float(ab[1])
         s = a * oof_s + b
         each = np.logaddexp(0.0, s) - y * s
-        # Gradient of expit(s) - y without overflow.
-        p = np.where(s >= 0, 1.0 / (1.0 + np.exp(-s)), np.exp(s) / (1.0 + np.exp(s)))
+        p = expit(s)
         diff = (p - y) / n
         reg = 0.05
         val = float(each.mean()) + reg * ((a - 1.0) ** 2 + (b - b_prior) ** 2)

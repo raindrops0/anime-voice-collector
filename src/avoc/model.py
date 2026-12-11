@@ -367,7 +367,9 @@ def whiten_features(
     import numpy as np
 
     x = np.asarray(features, dtype=np.float64)
-    if len(x) < 30 or x.ndim != 2 or x.shape[1] == 0:
+    if x.ndim != 2 or len(x) == 0 or x.shape[1] == 0:
+        return np.asarray(features, dtype=np.float32)
+    if len(x) < 30:
         norms = np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
         return (x / norms).astype(np.float32)
     _, s, vt = np.linalg.svd(x, full_matrices=False)
@@ -547,11 +549,18 @@ def calibrate_temperature(
     if n < max(15, folds * 3):
         return 1.0
     oof_scores = np.zeros((n, choices.shape[1]), dtype=np.float64)
-    indices = np.arange(n)
+    # Deterministic per-class stratified round-robin folds so small targets stay represented.
+    fold_id = np.empty(n, dtype=np.int32)
+    single_mask = choices.sum(axis=1) == 1
+    for c in range(choices.shape[1]):
+        idx = np.flatnonzero(single_mask & choices[:, c])
+        fold_id[idx] = np.arange(len(idx)) % folds
+    multi_idx = np.flatnonzero(~single_mask)
+    if len(multi_idx):
+        fold_id[multi_idx] = np.arange(len(multi_idx)) % folds
     use_full = all_features is not None and train_rows is not None
-    # Deterministic interleaved folds so every class stays represented across folds.
     for fold in range(folds):
-        val_mask = (indices % folds) == fold
+        val_mask = fold_id == fold
         tr_mask = ~val_mask
         if not tr_mask.any() or not val_mask.any():
             continue
@@ -675,12 +684,14 @@ def train_and_predict(
     # A confirmed clip is not compared with itself. Each target with enough confirmed clips gets
     # its own bar so an expressive character and a steady one do not skew each other; smaller
     # targets fall back to the pooled bar.
+    x_f = np.asarray(features, dtype=np.float32)
+    x_f = x_f / np.maximum(np.linalg.norm(x_f, axis=1, keepdims=True), 1e-12)
     nearest = np.full((len(features), len(guessed)), -1.0)
     per_target: dict[str, float] = {}
     pos_stds: list[float] = []
     for k, target in enumerate(guessed):
         pos = positives[target]
-        similarity = features @ features[pos].T
+        similarity = x_f @ x_f[pos].T
         similarity[pos, np.arange(len(pos))] = -np.inf
         topk = _topk_count(len(pos) - 1) if len(pos) > 1 else 1
         nearest[:, k] = _topk_mean(similarity, topk)
@@ -691,8 +702,6 @@ def train_and_predict(
     if open_set_weight > 0.0 and len(features) >= 20:
         # Fold local target-manifold deficit and background density ratio directly into logits
         # so unseen speakers naturally receive lower target posterior probability.
-        x_f = np.asarray(features, dtype=np.float32)
-        x_f = x_f / np.maximum(np.linalg.norm(x_f, axis=1, keepdims=True), 1e-12)
         bg_k = min(15, len(x_f) - 1)
         bg_sim = np.empty(len(x_f), dtype=np.float64)
         for st in range(0, len(x_f), 1024):

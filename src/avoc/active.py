@@ -25,9 +25,10 @@ def active_learning_order(
     Each candidate's base value combines four signals:
     - Top-2 margin uncertainty `1 - (p1 - p2)`, focusing directly on the boundary between the two
       most plausible speakers instead of multi-way ambiguous noise.
-    - Asymmetric target-risk weight (`1.5` when a target character is in the top-2, `0.7` when
-      only non-targets compete), reflecting that a wrong speaker exported into a voice-cloning
-      dataset is far costlier than missing one line.
+    - Asymmetric target-risk weight (`1.5` when top-1 is a target character, `1.0` when top-1 is
+      non-target but a target is a plausible runner-up `p2 >= 0.15`, `0.7` otherwise), reflecting
+      that a wrong speaker exported into a voice-cloning dataset is far costlier than missing one
+      line.
     - Optional class-scarcity weight `sqrt((max_count + 2) / (count + 2))` from `class_counts` so
       under-labeled targets in multi-character shows are never starved.
     - Local unlabeled graph density `(0.35 + 0.65 * density)` measuring how many neighboring clips
@@ -47,9 +48,10 @@ def active_learning_order(
         if 0 <= r < n_total:
             unlabeled_mask[r] = 1.0
 
-    if graph is not None and n_total > 0:
+    valid_rows = [r for r in candidate_rows if 0 <= r < n_total]
+    if graph is not None and n_total > 0 and valid_rows:
         density_all = np.asarray(graph @ unlabeled_mask).ravel()
-        max_d = float(density_all[candidate_rows].max()) if candidate_rows else 0.0
+        max_d = float(density_all[valid_rows].max())
         if max_d > 1e-12:
             density_all = density_all / max_d
     else:
@@ -78,7 +80,14 @@ def active_learning_order(
             names = getattr(guess, "names", ())
             c1 = names[0] if len(names) > 0 else other_name
             c2 = names[1] if len(names) > 1 else other_name
-            asym = (1.5 if (c1 != other_name or c2 != other_name) else 0.7) if names else 1.0
+            if not names:
+                asym = 1.0
+            elif c1 != other_name:
+                asym = 1.5
+            elif c2 != other_name and p2 >= 0.15:
+                asym = 1.0
+            else:
+                asym = 0.7
             scarce = 1.0
             if class_counts:
                 for cname in (c1, c2):
@@ -125,14 +134,15 @@ def active_learning_order(
         selected.append((best_row, round(best_score, 4)))
         remaining[best_local] = -1.0
         # Suppress close graph neighbors of the selected clip.
-        start_ptr = graph.indptr[best_row]
-        end_ptr = graph.indptr[best_row + 1]
-        for col, weight in zip(
-            graph.indices[start_ptr:end_ptr], graph.data[start_ptr:end_ptr], strict=True
-        ):
-            local_nb = row_to_local.get(int(col))
-            if local_nb is not None and remaining[local_nb] > 0.0:
-                remaining[local_nb] *= max(0.0, 1.0 - diversity_penalty * float(weight))
+        if 0 <= best_row < n_total:
+            start_ptr = graph.indptr[best_row]
+            end_ptr = graph.indptr[best_row + 1]
+            for col, weight in zip(
+                graph.indices[start_ptr:end_ptr], graph.data[start_ptr:end_ptr], strict=True
+            ):
+                local_nb = row_to_local.get(int(col))
+                if local_nb is not None and remaining[local_nb] > 0.0:
+                    remaining[local_nb] *= max(0.0, 1.0 - diversity_penalty * float(weight))
     return selected
 
 
@@ -215,16 +225,19 @@ def cluster_mutual_knn(
     # Scale-invariant average-pairwise post-merge: average pairwise cosine between clusters A and B
     # equals (sum_{a in A} a) . (sum_{b in B} b) / (|A| * |B|).
     if merge_similarity > 0.0 and len(local_groups) >= 2:
-        sums = [x[g].sum(axis=0) for g in local_groups]
-        while len(local_groups) >= 2:
+        sum_mat = np.stack([x[g].sum(axis=0) for g in local_groups]).astype(np.float64)
+        dots = sum_mat @ sum_mat.T
+        sizes = [len(g) for g in local_groups]
+        alive = list(range(len(local_groups)))
+        while len(alive) >= 2:
             best_sim = -1.0
             best_pair = (-1, -1)
-            m = len(local_groups)
-            for i in range(m):
-                ni = len(local_groups[i])
-                si = sums[i]
-                for j in range(i + 1, m):
-                    avg_s = float(np.dot(si, sums[j])) / (ni * len(local_groups[j]))
+            for ai_pos in range(len(alive)):
+                i = alive[ai_pos]
+                ni = sizes[i]
+                for aj_pos in range(ai_pos + 1, len(alive)):
+                    j = alive[aj_pos]
+                    avg_s = float(dots[i, j]) / (ni * sizes[j])
                     if avg_s > best_sim:
                         best_sim = avg_s
                         best_pair = (i, j)
@@ -232,9 +245,11 @@ def cluster_mutual_knn(
                 break
             i, j = best_pair
             local_groups[i].extend(local_groups[j])
-            sums[i] = sums[i] + sums[j]
-            local_groups.pop(j)
-            sums.pop(j)
+            sizes[i] += sizes[j]
+            dots[i, :] += dots[j, :]
+            dots[:, i] += dots[:, j]
+            alive.remove(j)
+        local_groups = [local_groups[i] for i in alive]
 
     groups = [[rows[i] for i in g] for g in local_groups]
     groups.sort(key=len, reverse=True)

@@ -401,6 +401,7 @@ def prepare(
             spoken,
             skip_separation=skip_separation,
             move_vocals=move_vocals,
+            move_audio=move_audio,
         )
     )
 
@@ -811,7 +812,17 @@ def workspace_command(
             result = getattr(state.jobs, operation)(fields["id"])
         else:
             if (
-                operation in {"label", "changes", "role", "undo", "revert", "accept", "edit_clip"}
+                operation
+                in {
+                    "label",
+                    "changes",
+                    "role",
+                    "undo",
+                    "revert",
+                    "accept",
+                    "edit_clip",
+                    "fork_clip",
+                }
                 and not confirmed
             ):
                 raise ValueError("A person must check this change and pass --confirmed")

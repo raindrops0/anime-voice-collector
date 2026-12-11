@@ -177,6 +177,12 @@ def export(
                 mono = data.mean(axis=1)
                 scaled, before, gain = _normalize(mono, rate)
                 scaled, out_rate = _downsample(scaled, rate, sample_rate)
+                if out_rate != rate and len(scaled):
+                    peak = float(np.max(np.abs(scaled)))
+                    ceiling = 10.0 ** (PEAK_CEILING / 20.0)
+                    if peak > ceiling:
+                        scaled = scaled * (ceiling / peak)
+                        gain += 20.0 * float(np.log10(ceiling / peak))
                 base_name = f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}"
                 out = folder / f"{base_name}.wav"
                 if out.exists():

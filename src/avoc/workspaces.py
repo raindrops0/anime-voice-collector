@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import tempfile
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -99,9 +101,12 @@ def _load_registry() -> dict[str, dict[str, Any]]:
 def _save_registry(data: dict[str, dict[str, Any]]) -> None:
     path = registry_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".part")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def remember_workspace(root: Path) -> None:
@@ -170,21 +175,7 @@ def summarize_workspace(
     targets: list[dict[str, Any]] = []
     db_path = root / "labels" / "workspace.sqlite3"
     if db_path.is_file():
-        try:
-            from avoc.labels import LabelStore
-
-            store = LabelStore(root / "labels")
-            counts: dict[str, int] = {}
-            for label in store.labels.values():
-                if label:
-                    counts[label] = counts.get(label, 0) + 1
-            for role in store.roles:
-                if role.get("target"):
-                    rname = str(role["name"])
-                    targets.append({"name": rname, "confirmed": counts.get(rname, 0)})
-            targets.sort(key=lambda t: (-t["confirmed"], t["name"]))
-        except Exception:
-            targets = []
+        targets = _read_targets_readonly(db_path)
 
     return {
         "path": str(resolved),
@@ -196,6 +187,55 @@ def summarize_workspace(
         "clips": clips,
         "targets": targets,
     }
+
+
+def _read_targets_readonly(db_path: Path) -> list[dict[str, Any]]:
+    """Read target role names and confirmed counts using a read-only SQLite connection so we never
+    trigger migrations or block on another process's write lock."""
+    from avoc.labels import current, flag_of, undone_by
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        state_row = conn.execute("SELECT roles FROM state WHERE singleton = 1").fetchone()
+        if not state_row:
+            return []
+        roles = json.loads(state_row[0])
+        if not isinstance(roles, list):
+            return []
+        batch_rows = conn.execute("SELECT body FROM batches ORDER BY number").fetchall()
+    except (sqlite3.Error, ValueError, OSError):
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+    batches = [json.loads(r[0]) for r in batch_rows]
+    undone: set[int] = set()
+    for batch in batches:
+        undone.update(undone_by(batch))
+
+    labels: dict[str, str | None] = {}
+    for batch in batches:
+        if batch.get("batch") in undone or undone_by(batch):
+            continue
+        for change in batch.get("changes", ()):
+            if "fork" in change or "reject" in change or flag_of(change) is not None:
+                continue
+            if "clip" in change and "to" in change:
+                labels[change["clip"]] = current(change["to"])
+
+    counts: dict[str, int] = {}
+    for label in labels.values():
+        if label:
+            counts[label] = counts.get(label, 0) + 1
+    targets: list[dict[str, Any]] = []
+    for role in roles:
+        if isinstance(role, dict) and role.get("target"):
+            rname = str(role["name"])
+            targets.append({"name": rname, "confirmed": counts.get(rname, 0)})
+    targets.sort(key=lambda t: (-t["confirmed"], t["name"]))
+    return targets
 
 
 def list_workspaces(active_root: Path) -> list[dict[str, Any]]:

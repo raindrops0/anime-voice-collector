@@ -231,24 +231,22 @@ export function EpisodePlayer({
     tryStart();
   };
 
-  useEffect(() => {
-    now.current = {
-      clipId: clip.id,
-      place,
-      placedAt,
-      from,
-      to,
-      heardFrom,
-      heardTo,
-      muteOutside,
-      ownCut,
-      shift,
-      speed,
-      onEnded,
-      onReady,
-      onPlaying,
-    };
-  });
+  now.current = {
+    clipId: clip.id,
+    place,
+    placedAt,
+    from,
+    to,
+    heardFrom,
+    heardTo,
+    muteOutside,
+    ownCut,
+    shift,
+    speed,
+    onEnded,
+    onReady,
+    onPlaying,
+  };
 
   /* A new line, saved trim, more context or another sound: go to the line's start and play it. */
   useEffect(() => {

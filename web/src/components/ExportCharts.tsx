@@ -57,7 +57,7 @@ function probToNormX(p: number): number {
   return 1;
 }
 
-function normXToProb(nx: number): number {
+function normXToProb(nx: number, minProb = 0.6): number {
   const bins = CONF_EDGES.length - 1;
   const clamped = Math.max(0, Math.min(1, nx));
   const scaled = clamped * bins;
@@ -68,7 +68,8 @@ function normXToProb(nx: number): number {
   const raw = lo + frac * (hi - lo);
   // Snap cleanly to 0.001 above 0.99, and 0.005 below 0.99 for pleasant dragging.
   const step = raw >= 0.99 ? 0.001 : 0.005;
-  return Math.max(0.6, Math.min(0.999, Math.round(raw / step) * step));
+  const floor = Math.max(0.6, Math.min(0.999, minProb));
+  return Math.max(floor, Math.min(0.999, Math.round(raw / step) * step));
 }
 
 interface ConfidenceChartProps {
@@ -127,7 +128,7 @@ export function ConfidenceChart({
     if (!rect || rect.width <= 0) return cutoff;
     const svgX = ((clientX - rect.left) / rect.width) * width;
     const nx = (svgX - padL) / plotW;
-    return normXToProb(nx);
+    return normXToProb(nx, viz.auto_confidence);
   };
 
   const onPointerDown = (e: PointerEvent<SVGSVGElement>) => {

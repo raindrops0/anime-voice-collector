@@ -162,6 +162,10 @@ class ForgetBody(Input):
     episode: str
 
 
+class WorkspacePathBody(Input):
+    path: str
+
+
 class SubtitleStylesBody(Input):
     path: str
 

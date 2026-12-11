@@ -273,6 +273,15 @@ export function SceneView({
           <Empty>
             <Spinner className="mx-auto size-6" />
           </Empty>
+        ) : smartOrder ? (
+          <Empty title={tr("当前没有待优先标注的片段", "No high-priority lines left")}>
+            <p>
+              {tr(
+                "可关闭「智能排序」按时间顺序浏览或复查已标注台词。",
+                'Turn off "Smart order" to browse or review lines in episode order.',
+              )}
+            </p>
+          </Empty>
         ) : parts.size === 0 ? (
           <Empty title={tr("未勾选筛选条件", "Nothing ticked")}>
             <p>{tr("请在上方勾选需要查看的类别。", "Tick the parts you want to see above.")}</p>

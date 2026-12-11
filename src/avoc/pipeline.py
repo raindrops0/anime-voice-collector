@@ -946,6 +946,8 @@ def separate_media(
     from avoc.audio import (
         MODELS_DIR,
         PRECISIONS,
+        SEPARATION_MODEL,
+        SEPARATION_MODEL_CPU,
         audio_info,
         audio_tracks,
         can_read,
@@ -985,6 +987,7 @@ def separate_media(
 
     resolved_device = resolve_device(device)
     chosen_precision = precision or ("fp16" if resolved_device == "cuda" else "fp32")
+    sep_model = SEPARATION_MODEL if resolved_device == "cuda" else SEPARATION_MODEL_CPU
     target_dir.mkdir(parents=True, exist_ok=True)
 
     done: list[str] = []
@@ -1005,7 +1008,7 @@ def separate_media(
             )
         )
     if pending:
-        download_separation_model(report, MODELS_DIR)
+        download_separation_model(report, MODELS_DIR, model=sep_model)
 
     from concurrent.futures import Future, ThreadPoolExecutor
 
@@ -1055,6 +1058,7 @@ def separate_media(
                         tmp_path / "out",
                         MODELS_DIR,
                         sample_rate,
+                        model_filename=sep_model,
                         precision=chosen_precision,
                     )
                     shutil.move(str(produced), str(dest))

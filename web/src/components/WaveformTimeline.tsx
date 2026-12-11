@@ -8,14 +8,9 @@ import { call, type Clip, type Summary } from "../api";
 import { stamp } from "../format";
 import { tr } from "../language";
 import type { Player } from "../playback";
+import { cacheWaveform, getCachedWaveform, type WaveformData } from "../waveformCache";
 import { Tag } from "./Pills";
 import { Tip } from "./Tip";
-
-interface WaveformData {
-  window_start: number;
-  window_end: number;
-  peaks: number[];
-}
 
 interface EditClipResponse {
   clip: Clip;
@@ -23,15 +18,6 @@ interface EditClipResponse {
 }
 
 const MIN_LEN = 0.05;
-const WAVE_CACHE = new Map<string, WaveformData>();
-
-function cacheWaveform(key: string, data: WaveformData) {
-  if (WAVE_CACHE.size > 120) {
-    const first = WAVE_CACHE.keys().next().value;
-    if (first !== undefined) WAVE_CACHE.delete(first);
-  }
-  WAVE_CACHE.set(key, data);
-}
 
 interface WaveformTimelineProps {
   clip: Clip;
@@ -107,10 +93,10 @@ export function WaveformTimeline({
     error?: string;
   }>(() => ({
     key: cacheKey,
-    data: WAVE_CACHE.get(cacheKey) ?? null,
+    data: getCachedWaveform(cacheKey) ?? null,
   }));
   useEffect(() => {
-    const cached = WAVE_CACHE.get(cacheKey);
+    const cached = getCachedWaveform(cacheKey);
     if (cached) {
       setWaveState({ key: cacheKey, data: cached });
       return;

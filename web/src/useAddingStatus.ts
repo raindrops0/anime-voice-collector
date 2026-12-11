@@ -3,6 +3,7 @@ import { call, type Adding, type Summary } from "./api";
 import { tr } from "./language";
 
 export function useAddingStatus(
+  workspace: string | undefined,
   acceptState: (next: Summary) => void,
   showToast: (message: string, isError?: boolean) => void,
 ) {
@@ -11,10 +12,17 @@ export function useAddingStatus(
   /* Follow an episode being added. When it ends, the overview is fetched again, since the server has reloaded the
      workspace with the new episode. */
   useEffect(() => {
+    let active = true;
+    setAdding(null);
     call<Adding>("/api/add")
-      .then(setAdding)
+      .then((next) => {
+        if (active) setAdding(next);
+      })
       .catch(() => {});
-  }, []);
+    return () => {
+      active = false;
+    };
+  }, [workspace]);
 
   const addingState = adding?.state;
   /* Between two episodes of a queue the job is briefly not running; it is still followed while some wait. */

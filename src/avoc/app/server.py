@@ -53,6 +53,7 @@ from avoc.contracts import (
     SummaryView,
     UpdateSettingsBody,
     UpdateStatusView,
+    WorkspacePathBody,
 )
 from avoc.contracts import (
     QueuedEpisode as QueuedEpisode,
@@ -311,25 +312,25 @@ def create_app(
         from avoc.workspaces import list_workspaces
 
         with state.lock:
-            return list_workspaces(state.workspace.root)
+            active_root = state.workspace.root
+        return list_workspaces(active_root)
 
     @app.post("/api/workspaces/switch", response_model=SummaryView)
-    def post_switch_workspace(body: dict[str, Any]) -> dict[str, Any]:
-        raw = str(body.get("path") or "").strip()
-        if not raw:
+    def post_switch_workspace(body: WorkspacePathBody) -> dict[str, Any]:
+        if not body.path.strip():
             raise ValueError(say("请提供工作区路径", "Please provide a workspace path"))
-        return state.switch_workspace(Path(raw))
+        return state.switch_workspace(clean_path(body.path))
 
     @app.post("/api/workspaces/forget")
-    def post_forget_workspace(body: dict[str, Any]) -> list[dict[str, Any]]:
+    def post_forget_workspace(body: WorkspacePathBody) -> list[dict[str, Any]]:
         from avoc.workspaces import forget_workspace, list_workspaces
 
-        raw = str(body.get("path") or "").strip()
-        if not raw:
+        if not body.path.strip():
             raise ValueError(say("请提供工作区路径", "Please provide a workspace path"))
-        forget_workspace(raw)
+        forget_workspace(str(clean_path(body.path)))
         with state.lock:
-            return list_workspaces(state.workspace.root)
+            active_root = state.workspace.root
+        return list_workspaces(active_root)
 
     @app.get("/api/state", response_model=SummaryView)
     def read_state() -> dict[str, Any]:

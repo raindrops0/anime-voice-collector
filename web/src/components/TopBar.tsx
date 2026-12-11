@@ -21,8 +21,8 @@ import { Tip } from "./Tip";
 /* Characters has no episode picker beside it; its hint says why. */
 const allHint = () =>
   tr(
-    "看的是全部集数，不受左边选的集影响。",
-    "Covers all episodes, whatever episode is picked on the left. ",
+    "看的是全部集数，不受左边选的集影响",
+    "Covers all episodes, whatever episode is picked on the left",
   );
 
 /* The tab says "Groups"; its hint says who made them. */
@@ -116,7 +116,7 @@ export function TopBar(p: TopBarProps) {
         text={withKeys(
           (v === "groups" ? groupsHint() : "") +
             tr(`快捷键 [${key}]`, `Shortcut [${key}]`) +
-            (v === "roles" || v === "groups" ? `。${allHint()}` : "") +
+            (v === "roles" || v === "groups" ? tr(`。${allHint()}`, `. ${allHint()}`) : "") +
             (v === "scene" ? workHint : v === "roles" ? checkHint : ""),
         )}
       >

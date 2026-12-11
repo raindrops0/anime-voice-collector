@@ -92,19 +92,17 @@ class WorkspaceService:
         self.models, self.grouping_model = models, grouping
         self.device = resolve_device(device)
         """Where the classifier is trained: "cuda" or "cpu"."""
-        self._weights: Weights | None = None
-        """The last training's answer, the starting point of the next one."""
         self.code_stamp = _code_stamp()
         self._base_workspace = load_workspace(root, models, grouping)
         self.workspace = self._base_workspace
+        self._workspace_version = 1
+        self._workspace_epoch = 1
         self.store = LabelStore(self.workspace.labels_dir)
-
-        def _on_episode_added(name: str) -> None:
-            self.reload()
-            if self.background and name in self.workspace.episodes:
-                self.playback.want_copy(name)
-
-        self.adding = Adding(root, _on_episode_added)
+        self.background = background
+        self.demo = False
+        """Set by the online demo (avoc.app.demo): adding episodes and exporting are turned off,
+        and the page says it is a demo."""
+        self.adding = Adding(root, self._on_episode_added)
         self.adding.drop_records(set(self.workspace.episodes))
         self.lock = threading.RLock()
         self._reembed_cond = threading.Condition(threading.Lock())
@@ -118,30 +116,8 @@ class WorkspaceService:
         from avoc.jobs import Jobs
 
         self.jobs = Jobs(self.store.path, self.adding if background else None)
-        self._trained_revision = -1
-        self.guesses: dict[int, Guess] = {}
-        self.trained: dict[str, Any] = {}
-        self.tags: dict[str, str | None] = {}
-        self.low: dict[str, float] = {}
-        """Clip ID to the chance it is low quality (see quality.py). Empty until the hint works."""
         self._starter: quality.Starter | None = None
-        self._quality_model: quality.Starter | None = None
-        self._mil_model: quality.MILModel | None = None
-        self._quality_cal: tuple[float, float] = (1.0, 0.0)
-        self._quality_cal_count: int = -1
-        self._quality_cal_mil: bool = False
-        self._temp_cache: tuple[tuple[str, ...], int, float] | None = None
-        self._whitened_cache: tuple[int, Any] | None = None
-        self._subspace_cache: tuple[int, tuple[str, ...], int, Any, Any] | None = None
-        self._quality_key: Any = None
-        self._text_cache: dict[tuple[str, str | None], tuple[str, str | None]] = {}
-        self._groups_cache: tuple[Any, list[list[str]]] | None = None
-        self._graph_cache: tuple[int, Any] | None = None
-        self.quality_info: dict[str, Any] = {}
-        self.background = background
-        self.demo = False
-        """Set by the online demo (avoc.app.demo): adding episodes and exporting are turned off,
-        and the page says it is a demo."""
+        self._reset_model_and_caches()
         from avoc.playback import Playback
 
         self.playback = Playback(self)
@@ -155,17 +131,34 @@ class WorkspaceService:
         if background:
             threading.Thread(target=self._quality_setup, daemon=True).start()
 
-    def switch_workspace(self, new_root: Path) -> dict[str, Any]:
-        """Switch the running server in-place to another workspace folder. Refuses if an episode
-        import or background job is currently active so work is never silently interrupted."""
-        from avoc.jobs import Jobs
-        from avoc.playback import Playback
-        from avoc.workspace import detect_workspace_models
-        from avoc.workspaces import remember_workspace
+    def _on_episode_added(self, name: str) -> None:
+        self.reload()
+        if self.background and name in self.workspace.episodes:
+            self.playback.want_copy(name)
 
-        if self.demo:
-            raise ValueError(say("试用版不支持切换工作区", "The demo cannot switch workspaces"))
-        if self.adding.status()["state"] == "running":
+    def _reset_model_and_caches(self) -> None:
+        self._weights: Weights | None = None
+        self._trained_revision = -1
+        self.guesses: dict[int, Guess] = {}
+        self.trained: dict[str, Any] = {}
+        self.tags: dict[str, str | None] = {}
+        self.low: dict[str, float] = {}
+        self._quality_model: quality.Starter | None = None
+        self._mil_model: quality.MILModel | None = None
+        self._quality_cal: tuple[float, float] = (1.0, 0.0)
+        self._quality_cal_count: int = -1
+        self._quality_cal_mil: bool = False
+        self._temp_cache: tuple[tuple[str, ...], int, float] | None = None
+        self._whitened_cache: tuple[int, Any] | None = None
+        self._subspace_cache: tuple[int, tuple[str, ...], int, Any, Any] | None = None
+        self._quality_key: Any = None
+        self._text_cache: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+        self._groups_cache: tuple[Any, list[list[str]]] | None = None
+        self._graph_cache: tuple[int, Any] | None = None
+        self.quality_info: dict[str, Any] = {}
+
+    def _check_idle_for_switch(self) -> None:
+        if self.adding.status()["state"] == "running" or bool(self.adding.waiting):
             raise ValueError(
                 say(
                     "正在导入剧集，请等待完成或先停止后再切换工作区",
@@ -180,22 +173,38 @@ class WorkspaceService:
                         "A background job is running; wait for it to finish before switching",
                     )
                 )
-        resolved = new_root.expanduser().resolve()
-        if not resolved.is_dir():
-            raise ValueError(
-                say(
-                    f"工作区文件夹不存在：{resolved}",
-                    f"Workspace folder does not exist: {resolved}",
+
+    def switch_workspace(self, new_root: Path) -> dict[str, Any]:
+        """Switch the running server in-place to another workspace folder. Refuses if an episode
+        import or background job is currently active so work is never silently interrupted."""
+        from avoc.jobs import Jobs
+        from avoc.playback import Playback
+        from avoc.workspace import detect_workspace_models
+        from avoc.workspaces import remember_workspace
+
+        if self.demo:
+            raise ValueError(say("试用版不支持切换工作区", "The demo cannot switch workspaces"))
+        with self.lock:
+            self._check_idle_for_switch()
+            resolved = new_root.expanduser().resolve()
+            if not resolved.is_dir():
+                raise ValueError(
+                    say(
+                        f"工作区文件夹不存在：{resolved}",
+                        f"Workspace folder does not exist: {resolved}",
+                    )
                 )
-            )
-        if resolved == self.workspace.root.resolve():
-            remember_workspace(resolved)
-            return self.summary()
+            if resolved == self.workspace.root.resolve():
+                with contextlib.suppress(OSError):
+                    remember_workspace(resolved)
+                return self.summary()
 
         models = detect_workspace_models(resolved)
         base = load_workspace(resolved, models, self.grouping_model)
         with self.lock:
+            self._check_idle_for_switch()
             with self._reembed_cond:
+                self._workspace_epoch += 1
                 self._reembed_pending.clear()
                 proc = self._reembed_proc
             if proc is not None:
@@ -204,41 +213,19 @@ class WorkspaceService:
             self.models = models
             self._base_workspace = base
             self.workspace = base
+            self._workspace_version += 1
             self.store = LabelStore(self.workspace.labels_dir)
-
-            def _on_episode_added(name: str) -> None:
-                self.reload()
-                if self.background and name in self.workspace.episodes:
-                    self.playback.want_copy(name)
-
-            self.adding = Adding(resolved, _on_episode_added)
+            self.adding = Adding(resolved, self._on_episode_added)
             self.adding.drop_records(set(self.workspace.episodes))
             self.jobs = Jobs(self.store.path, self.adding if self.background else None)
             self.playback = Playback(self)
-            self._weights = None
-            self._trained_revision = -1
-            self.guesses = {}
-            self.trained = {}
-            self.tags = {}
-            self.low = {}
-            self._quality_model = None
-            self._mil_model = None
-            self._quality_cal = (1.0, 0.0)
-            self._quality_cal_count = -1
-            self._quality_cal_mil = False
-            self._temp_cache = None
-            self._whitened_cache = None
-            self._subspace_cache = None
-            self._quality_key = None
-            self._text_cache.clear()
-            self._groups_cache = None
-            self._graph_cache = None
-            self.quality_info = {}
+            self._reset_model_and_caches()
             self._apply_edit_overrides()
             self.retrain()
+            summary = self.summary()
         with contextlib.suppress(OSError):
             remember_workspace(resolved)
-        return self.summary()
+        return summary
 
     def reload(self) -> None:
         """Load the workspace again after an episode was added. Labels are kept as they are."""
@@ -259,9 +246,12 @@ class WorkspaceService:
             forks=self.store.forks,
         )
         self.workspace = updated
+        self._workspace_version += 1
         self._text_cache.clear()
         self._groups_cache = None
         self._graph_cache = None
+        self._whitened_cache = None
+        self._subspace_cache = None
         if requeue and missing and self.background and not self.demo:
             self._queue_reembed(missing)
 
@@ -286,11 +276,16 @@ class WorkspaceService:
                     return
                 batch = dict(self._reembed_pending)
                 self._reembed_pending.clear()
+                epoch = self._workspace_epoch
             items: list[dict[str, Any]] = []
             with self.lock:
+                if epoch != self._workspace_epoch:
+                    continue
                 missing_quality = set(self._base_workspace.quality_missing)
                 for clip_id, (start, end) in batch.items():
-                    clip = self._base_workspace.by_id.get(clip_id)
+                    clip = self.workspace.by_id.get(clip_id) or self._base_workspace.by_id.get(
+                        clip_id
+                    )
                     if clip is None:
                         continue
                     episode = self._base_workspace.episodes.get(clip.episode)
@@ -328,9 +323,11 @@ class WorkspaceService:
             except OSError:
                 continue
             with self._reembed_cond:
-                if self._reembed_stop:
+                if self._reembed_stop or epoch != self._workspace_epoch:
                     proc.terminate()
-                    return
+                    if self._reembed_stop:
+                        return
+                    continue
                 self._reembed_proc = proc
             try:
                 proc.communicate(json.dumps(payload))
@@ -343,6 +340,8 @@ class WorkspaceService:
             if self._reembed_stop or proc.returncode != 0:
                 continue
             with self.lock:
+                if epoch != self._workspace_epoch:
+                    continue
                 self._apply_edit_overrides(requeue=False)
                 self.retrain()
 
@@ -372,20 +371,20 @@ class WorkspaceService:
         ws = self.workspace
         if len(ws.features) < 30:
             return None
-        ws_id = id(ws)
-        if self._graph_cache is not None and self._graph_cache[0] == ws_id:
+        ws_ver = self._workspace_version
+        if self._graph_cache is not None and self._graph_cache[0] == ws_ver:
             return self._graph_cache[1]
         graph = build_affinity_graph(ws.features, scene_edges=self._scene_edges())
-        self._graph_cache = (ws_id, graph)
+        self._graph_cache = (ws_ver, graph)
         return graph
 
     def _whitened_features(self) -> Any:
         ws = self.workspace
-        ws_id = id(ws)
-        if self._whitened_cache is not None and self._whitened_cache[0] == ws_id:
+        ws_ver = self._workspace_version
+        if self._whitened_cache is not None and self._whitened_cache[0] == ws_ver:
             return self._whitened_cache[1]
         whitened = whiten_features(ws.features)
-        self._whitened_cache = (ws_id, whitened)
+        self._whitened_cache = (ws_ver, whitened)
         return whitened
 
     def retrain_if_changed(self) -> None:
@@ -448,7 +447,7 @@ class WorkspaceService:
         active_features = self.workspace.features
         active_graph = graph
         if use_frontier:
-            ws_id = id(self.workspace)
+            ws_ver = self._workspace_version
             guessed_key = tuple(guessed)
             n_ans = len(answers)
             need_cal = (
@@ -456,7 +455,7 @@ class WorkspaceService:
                 or self._temp_cache[0] != guessed_key
                 or abs(n_ans - self._temp_cache[1]) >= max(10, self._temp_cache[1] // 5)
                 or self._subspace_cache is None
-                or self._subspace_cache[0] != ws_id
+                or self._subspace_cache[0] != ws_ver
                 or self._subspace_cache[1] != guessed_key
             )
             if need_cal and n_ans >= 15:
@@ -500,7 +499,7 @@ class WorkspaceService:
                     between_boost=0.3,
                 )
                 adapted_graph = build_affinity_graph(adapted, scene_edges=self._scene_edges())
-                self._subspace_cache = (ws_id, guessed_key, n_ans, adapted, adapted_graph)
+                self._subspace_cache = (ws_ver, guessed_key, n_ans, adapted, adapted_graph)
 
                 cal_rows, cal_choices = [], []
                 for row, may in answers.items():
@@ -525,7 +524,7 @@ class WorkspaceService:
                     self._temp_cache = (guessed_key, n_ans, temp)
             if (
                 self._subspace_cache is not None
-                and self._subspace_cache[0] == ws_id
+                and self._subspace_cache[0] == ws_ver
                 and self._subspace_cache[1] == guessed_key
             ):
                 active_features = self._subspace_cache[3]
@@ -1143,13 +1142,13 @@ class WorkspaceService:
         if len(pool) < 2:
             return []
 
-        cache_key = (id(self.workspace), tuple(c.id for c in pool))
+        multi_target = len(self.store.targets()) >= 3
+        cache_key = (self._workspace_version, multi_target, tuple(c.id for c in pool))
         cached = self._groups_cache
         if cached is not None and cached[0] == cache_key:
             grouped_ids = cached[1]
         elif len(pool) >= 30:
             row_to_clip = {c.row: c for c in pool if c.row is not None}
-            multi_target = len(self.store.targets()) >= 3
             row_groups = cluster_mutual_knn(
                 self.workspace.features,
                 [c.row for c in pool if c.row is not None],
@@ -1545,6 +1544,7 @@ class WorkspaceService:
         touching disk."""
         import numpy as np
 
+        self.retrain_if_changed()
         role_set = set(roles)
         confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
         for clip in self.workspace.clips:
@@ -1676,6 +1676,7 @@ class WorkspaceService:
         """Confidence distribution, duration data, and 2D speaker-cluster projection for Export."""
         import numpy as np
 
+        self.retrain_if_changed()
         wanted = set(roles)
         role_index = {name: i for i, name in enumerate(roles)}
         confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
@@ -1868,6 +1869,7 @@ class WorkspaceService:
         sample_rate: int | None = None,
     ) -> dict[str, Any]:
         """Capture exactly which clips and text to export before the slow file writes."""
+        self.retrain_if_changed()
         if form not in ("gpt-sovits", "fish-speech", "jsonl", "folder"):
             raise ValueError(say("不认识的导出格式", "unknown export format"))
         if sample_rate is not None and sample_rate not in (24_000, 32_000, 44_100):
@@ -1971,6 +1973,7 @@ class WorkspaceService:
         from avoc.exporting import run_export
 
         with self.lock:
+            root = self.workspace.root
             plan = self.plan_export(
                 roles,
                 include_auto,
@@ -1980,4 +1983,4 @@ class WorkspaceService:
                 sample_rate=sample_rate,
             )
         result = run_export(plan)
-        return {**result, "next": str(free_export_folder(self.workspace.root))}
+        return {**result, "next": str(free_export_folder(root))}

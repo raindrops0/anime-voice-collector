@@ -531,3 +531,106 @@ def test_quality_calibrate_corrects_balanced_prior_inflation() -> None:
     raw_p = expit(logits(model, xt_clean))
     cal_p = expit(a * logits(model, xt_clean) + b)
     assert float((cal_p >= 0.5).mean()) < float((raw_p >= 0.5).mean())
+
+
+def test_active_learning_asymmetric_target_risk_and_whiten_edge_cases() -> None:
+    from avoc.model import Guess, whiten_features
+
+    # Top-1 target clip should score higher than top-1 non-target clip with identical margin.
+    guesses = {
+        0: Guess(
+            names=("Hero", "__other__"), probabilities=(0.6, 0.4), similarity=0.8, familiar=True
+        ),
+        1: Guess(
+            names=("__other__", "Hero"), probabilities=(0.6, 0.4), similarity=0.8, familiar=True
+        ),
+        2: Guess(
+            names=("__other__", "Hero"), probabilities=(0.9, 0.1), similarity=0.8, familiar=True
+        ),
+    }
+    ranked = dict(active_learning_order(guesses, None, [0, 1, 2], other_name="__other__"))
+    assert ranked[0] > ranked[1] > ranked[2]
+
+    # whiten_features handles 1D and empty inputs without crashing.
+    empty = whiten_features(np.zeros((0, 4), dtype=np.float32))
+    assert empty.shape == (0, 4)
+    one_d = whiten_features(np.array([1.0, 2.0, 3.0], dtype=np.float32))
+    assert one_d.shape == (3,)
+
+
+def test_fork_inherits_unmutated_parent_and_short_fork_leaves_no_orphan_row(
+    tmp_path: Path,
+) -> None:
+    from avoc.edit_features import EditedFeatures, apply_overrides, save_cached
+    from avoc.workspace import Clip, Workspace
+
+    parent = Clip(
+        id="ep01_0001",
+        episode="ep01",
+        start=1.0,
+        end=4.0,
+        line_start=1.0,
+        line_end=4.0,
+        text="hello",
+        display="",
+        scene=0,
+        overlap=False,
+        row=0,
+    )
+    orig_feat = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    orig_grp = np.array([[1.0, 0.0]], dtype=np.float32)
+    orig_q = np.array([[0.5, 0.5]], dtype=np.float32)
+    ws = Workspace(
+        root=tmp_path,
+        episodes={"ep01": {"name": "ep01"}},
+        clips=[parent],
+        features=orig_feat,
+        grouping=orig_grp,
+        models=("m1",),
+        skipped=set(),
+        spoken={"ep01": "ja"},
+        quality=orig_q,
+        quality_rows={"ep01_0001": 0},
+        quality_windows=None,
+        quality_window_rows={"ep01_0001": 0},
+        quality_missing=set(),
+    )
+    labels_dir = tmp_path / "labels"
+    labels_dir.mkdir()
+    # Pre-populate edited cache for the parent clip with completely different features.
+    save_cached(
+        labels_dir,
+        "ep01_0001",
+        1.2,
+        3.8,
+        ("m1",),
+        "m1",
+        EditedFeatures(
+            too_short=False,
+            features=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            grouping=np.array([0.0, 1.0], dtype=np.float32),
+            quality=np.array([9.0, 9.0], dtype=np.float32),
+        ),
+    )
+
+    edits = {
+        "ep01_0001": {"start": 1.2, "end": 3.8, "text": None},
+        "ep01_0001_f2": {"start": 1.0, "end": 1.2, "text": None},  # < MIN_SECONDS (0.5s)
+    }
+    forks = {
+        "ep01_0001_f1": "ep01_0001",
+        "ep01_0001_f2": "ep01_0001",
+    }
+    updated, missing = apply_overrides(ws, edits, labels_dir, ("m1",), "m1", forks=forks)
+    assert missing == []
+    # Only parent (row 0) + unedited fork f1 (row 1); short fork f2 must NOT allocate an orphan row.
+    assert len(updated.features) == 2
+    assert updated.by_id["ep01_0001"].row == 0
+    assert updated.by_id["ep01_0001_f1"].row == 1
+    assert updated.by_id["ep01_0001_f2"].row is None
+    # Unedited fork f1 must keep original unmutated parent vector, not parent's edited vector.
+    assert np.allclose(updated.features[0], [0.0, 1.0, 0.0, 0.0])
+    assert np.allclose(updated.features[1], [1.0, 0.0, 0.0, 0.0])
+    assert updated.quality is not None
+    assert np.allclose(updated.quality[updated.quality_rows["ep01_0001_f1"]], [0.5, 0.5])
+    assert updated.quality_window_rows["ep01_0001_f1"] == 0

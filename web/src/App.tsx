@@ -61,6 +61,7 @@ import { Stage } from "./components/Stage";
 import { TopBar, type View } from "./components/TopBar";
 import { UpdateDialog } from "./components/UpdateDialog";
 import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
+import { clearWaveformCache } from "./waveformCache";
 import { currentLanguage, lines, setLanguage, tr, type Language } from "./language";
 import { CONTEXTS, playWarm, SPEEDS, type Player, type Sound } from "./playback";
 import { currentPurpose, setPurpose, type Purpose } from "./purpose";
@@ -166,6 +167,9 @@ export function App() {
   roleNow.current = role;
   const viewNow = useRef(view);
   viewNow.current = view;
+  const episodeNow = useRef(episode);
+  episodeNow.current = episode;
+  const workspaceNow = useRef<string | null>(null);
   const [groups, setGroups] = useState<KeyedGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupIncludeOther, setGroupIncludeOther] = useState(false);
@@ -345,6 +349,8 @@ export function App() {
   );
 
   const acceptState = useCallback((next: Summary) => {
+    if (workspaceNow.current !== null && next.workspace !== workspaceNow.current) return;
+    workspaceNow.current = next.workspace;
     if (next.revision >= (revisionNow.current ?? -1)) {
       revisionNow.current = next.revision;
       setState(next);
@@ -387,7 +393,7 @@ export function App() {
     setAutoRefreshState(on);
   };
   const smartSeq = useRef(0);
-  const { adding, setAdding } = useAddingStatus(acceptState, showToast);
+  const { adding, setAdding } = useAddingStatus(state?.workspace, acceptState, showToast);
   const {
     hasPending: hasPendingGroups,
     resetForLoad: resetGroupsRegroup,
@@ -425,12 +431,13 @@ export function App() {
   /* Fetch the list again on a new episode, view or character. Once fetched its order stays fixed: labeled lines
      stay where they are instead of jumping away. */
   const hasState = !!state;
+  const workspaceKey = state?.workspace ?? null;
   /* Which list `clips` holds: Groups' or Scenes' episode, or Characters' character. Until the one shown has come,
      its counts would all read 0 and Scenes would say the episode is done, so the views wait instead. */
   const [listFor, setListFor] = useState<string | null>(null);
   const listLoading = listFor !== (view === "scene" ? `scene|${episode}` : `roles|${role}`);
   const load = useCallback(async () => {
-    if (!hasState) return;
+    if (!workspaceKey) return;
     /* Use only the latest request: an earlier one that comes back later must not overwrite an episode, view
        or character that has already changed. */
     const seq = ++loadSeq.current;
@@ -440,6 +447,7 @@ export function App() {
       return result;
     };
     if (view === "scene" && episode) {
+      smartSeq.current++;
       setSmartIds(null);
       const list = await get<Clip[]>(`/api/clips?episode=${encodeURIComponent(episode)}`);
       setClips(list);
@@ -509,7 +517,7 @@ export function App() {
     view,
     episode,
     role,
-    hasState,
+    workspaceKey,
     groupIncludeOther,
     setFocus,
     setPicked,
@@ -531,7 +539,7 @@ export function App() {
     setPlaced((p) => (Object.keys(p).length ? {} : p));
     setIncoming((c) => (c.length ? [] : c));
     setMissedNext(null);
-  }, [view, episode, role, cancelGroupsRegroup]);
+  }, [view, episode, role, groupIncludeOther, cancelGroupsRegroup]);
   useEffect(() => {
     reload();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- `load` changes exactly when the list must be fetched
@@ -636,7 +644,8 @@ export function App() {
       setMissedNext(null);
       call<Clip[]>(`/api/active?episode=${encodeURIComponent(ep)}&limit=80`)
         .then((list) => {
-          if (seq !== smartSeq.current || viewNow.current !== "scene") return;
+          if (seq !== smartSeq.current || viewNow.current !== "scene" || episodeNow.current !== ep)
+            return;
           const ids = list.map((c) => c.id);
           setSmartIds(ids);
           stableOrder.current = null;
@@ -736,9 +745,11 @@ export function App() {
       return;
     }
     if (!episode) return;
-    call<Clip[]>(`/api/active?episode=${encodeURIComponent(episode)}&limit=80`)
+    const ep = episode;
+    call<Clip[]>(`/api/active?episode=${encodeURIComponent(ep)}&limit=80`)
       .then((list) => {
-        if (seq !== smartSeq.current || viewNow.current !== "scene") return;
+        if (seq !== smartSeq.current || viewNow.current !== "scene" || episodeNow.current !== ep)
+          return;
         const ids = list.map((c) => c.id);
         setSmartIds(ids);
         stableOrder.current = null;
@@ -938,7 +949,7 @@ export function App() {
     }
   };
 
-  useWorkspaceSync(state?.revision, busy, (fresh, updated) => {
+  useWorkspaceSync(state?.workspace, state?.revision, busy, (fresh, updated) => {
     applyResult({ batch: null, updated, ripple: updated.length, state: fresh }, "");
   });
 
@@ -1366,7 +1377,15 @@ export function App() {
   };
 
   const handleWorkspaceSwitched = (next: Summary) => {
+    workspaceNow.current = next.workspace;
     revisionNow.current = next.revision;
+    loadSeq.current++;
+    smartSeq.current++;
+    cancelGroupsRegroup();
+    clearWaveformCache();
+    stableOrder.current = null;
+    dockOrder.current = [];
+    renamedTo.current.clear();
     setState(next);
     setClips([]);
     setGroups([]);
@@ -1627,8 +1646,7 @@ export function App() {
             onClear={clear}
             trimSignal={trimSignal}
             onClipEdited={(updatedClip, nextState) => {
-              revisionNow.current = nextState.revision;
-              setState(nextState);
+              acceptState(nextState);
               setClips((list) =>
                 list.map((c) =>
                   c.id === updatedClip.id
@@ -1681,6 +1699,24 @@ export function App() {
                   ];
                 }
               }
+              setGroups((gs) =>
+                gs.map((g) => {
+                  if (!parentId || g.clips.some((c) => c.id === forkedClip.id)) return g;
+                  const idx = g.clips.findIndex((c) => c.id === parentId);
+                  if (idx === -1) return g;
+                  const nextClips = [
+                    ...g.clips.slice(0, idx + 1),
+                    forkedClip,
+                    ...g.clips.slice(idx + 1),
+                  ];
+                  return {
+                    ...g,
+                    clips: nextClips,
+                    size: nextClips.length,
+                    seconds: Math.round(nextClips.reduce((s, x) => s + x.duration, 0) * 10) / 10,
+                  };
+                }),
+              );
               setFocus(forkedClip.id);
               showToast(
                 tr(
@@ -1780,7 +1816,9 @@ export function App() {
               onGo={setView}
             />
           )}
-          {view === "export" && <ExportView state={state} setState={setState} toast={showToast} />}
+          {view === "export" && (
+            <ExportView state={state} setState={acceptState} toast={showToast} />
+          )}
         </main>
       </div>
 

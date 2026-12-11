@@ -180,23 +180,15 @@ def apply_overrides(
 
     missing: list[tuple[str, float, float]] = []
     new_clips: list[Clip] = []
+    quality_window_rows = {
+        cid: idx
+        for cid, idx in base.quality_window_rows.items()
+        if cid not in edits or (edits[cid].get("start") is None and edits[cid].get("end") is None)
+    }
     for clip, parent in expanded:
         bounds = eff_bounds[clip.id]
         new_overlap = bounds in overlap_spans[clip.episode]
         new_row = clip.row
-        # Give each fork its own independent row (copied from parent initially) so guesses and
-        # boundary edits never collide with the parent clip.
-        if parent is not None:
-            if parent.row is not None and len(features) > parent.row:
-                new_row = len(features) + len(extra_features)
-                extra_features.append(features[parent.row].copy())
-                extra_grouping.append(grouping_mat[parent.row].copy())
-            else:
-                new_row = None
-            parent_q = quality_rows.get(parent.id)
-            if parent_q is not None and quality_mat is not None and len(quality_mat) > parent_q:
-                quality_rows[clip.id] = len(quality_mat) + len(extra_quality)
-                extra_quality.append(quality_mat[parent_q].copy())
 
         if clip.id in boundary_edited:
             s, e = boundary_edited[clip.id]
@@ -207,25 +199,34 @@ def apply_overrides(
                 cached = load_cached(labels_dir, clip.id, s, e, models, grouping)
                 if cached is None:
                     missing.append((clip.id, s, e))
+                    # Until re-embedding finishes, a fork borrows its unedited parent's base rows.
+                    if parent is not None:
+                        if parent.row is not None and len(base.features) > parent.row:
+                            new_row = len(features) + len(extra_features)
+                            extra_features.append(base.features[parent.row].copy())
+                            extra_grouping.append(base.grouping[parent.row].copy())
+                        else:
+                            new_row = None
+                        parent_q = base.quality_rows.get(parent.id)
+                        if (
+                            parent_q is not None
+                            and base.quality is not None
+                            and quality_mat is not None
+                            and len(base.quality) > parent_q
+                        ):
+                            quality_rows[clip.id] = len(quality_mat) + len(extra_quality)
+                            extra_quality.append(base.quality[parent_q].copy())
                 elif cached.too_short:
                     new_row = None
                     quality_rows.pop(clip.id, None)
                 else:
+                    if parent is not None:
+                        new_row = None
                     if new_row is not None and len(features) > new_row:
                         if cached.features.shape == features[new_row].shape:
                             features[new_row] = cached.features
                         if cached.grouping.shape == grouping_mat[new_row].shape:
                             grouping_mat[new_row] = cached.grouping
-                    elif (
-                        new_row is not None
-                        and new_row >= len(features)
-                        and new_row - len(features) < len(extra_features)
-                    ):
-                        ei = new_row - len(features)
-                        if cached.features.shape == extra_features[ei].shape:
-                            extra_features[ei] = cached.features
-                        if cached.grouping.shape == extra_grouping[ei].shape:
-                            extra_grouping[ei] = cached.grouping
                     elif (len(features) == 0 or cached.features.shape[0] == features.shape[1]) and (
                         len(grouping_mat) == 0 or cached.grouping.shape[0] == grouping_mat.shape[1]
                     ):
@@ -233,7 +234,7 @@ def apply_overrides(
                         extra_features.append(cached.features)
                         extra_grouping.append(cached.grouping)
                     if cached.quality is not None and quality_mat is not None:
-                        qrow = quality_rows.get(clip.id)
+                        qrow = None if parent is not None else quality_rows.get(clip.id)
                         if (
                             qrow is not None
                             and qrow < len(quality_mat)
@@ -241,18 +242,31 @@ def apply_overrides(
                         ):
                             quality_mat[qrow] = cached.quality
                         elif (
-                            qrow is not None
-                            and qrow >= len(quality_mat)
-                            and qrow - len(quality_mat) < len(extra_quality)
-                        ):
-                            qi = qrow - len(quality_mat)
-                            if cached.quality.shape == extra_quality[qi].shape:
-                                extra_quality[qi] = cached.quality
-                        elif (
                             len(quality_mat) == 0 or cached.quality.shape[0] == quality_mat.shape[1]
                         ):
                             quality_rows[clip.id] = len(quality_mat) + len(extra_quality)
                             extra_quality.append(cached.quality)
+        elif parent is not None:
+            # Unedited fork gets its own independent row copied from the unmutated base parent
+            # so parent edits never leak into the fork.
+            if parent.row is not None and len(base.features) > parent.row:
+                new_row = len(features) + len(extra_features)
+                extra_features.append(base.features[parent.row].copy())
+                extra_grouping.append(base.grouping[parent.row].copy())
+            else:
+                new_row = None
+            parent_q = base.quality_rows.get(parent.id)
+            if (
+                parent_q is not None
+                and base.quality is not None
+                and quality_mat is not None
+                and len(base.quality) > parent_q
+            ):
+                quality_rows[clip.id] = len(quality_mat) + len(extra_quality)
+                extra_quality.append(base.quality[parent_q].copy())
+            parent_qw = base.quality_window_rows.get(parent.id)
+            if parent_qw is not None:
+                quality_window_rows[clip.id] = parent_qw
         if new_row != clip.row or new_overlap != clip.overlap:
             clip = replace(clip, row=new_row, overlap=new_overlap)
         new_clips.append(clip)
@@ -278,12 +292,7 @@ def apply_overrides(
         quality=quality_mat,
         quality_rows=quality_rows,
         quality_windows=base.quality_windows,
-        quality_window_rows={
-            cid: idx
-            for cid, idx in base.quality_window_rows.items()
-            if cid not in edits
-            or (edits[cid].get("start") is None and edits[cid].get("end") is None)
-        },
+        quality_window_rows=quality_window_rows,
         quality_missing=base.quality_missing,
     )
     return updated, missing

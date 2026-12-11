@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import type { Clip } from "./api";
 import { IGNORED, OTHER } from "./clips";
 import type { View } from "./components/TopBar";
@@ -49,9 +49,12 @@ export interface ShortcutHandlers {
   setPlaying: (on: boolean) => void;
 }
 
-export function useKeyboardShortcuts(h: ShortcutHandlers) {
+export function useKeyboardShortcuts(handlers: ShortcutHandlers) {
+  const latest = useRef(handlers);
+  latest.current = handlers;
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const h = latest.current;
       if (!h.enabled || h.blocked) return;
       if (h.help || h.addOpen) {
         if (e.key === "Escape") {
@@ -176,5 +179,5 @@ export function useKeyboardShortcuts(h: ShortcutHandlers) {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, []);
 }

@@ -330,15 +330,24 @@ def test_no_guess_before_anyone_is_known_not_to_be_the_target() -> None:
 
 
 def test_no_guess_before_enough_of_the_targets_lines_are_confirmed() -> None:
-    features = np.eye(2)[[0] * 12 + [1] * 3]
-    few = _answers(A=list(range(9)), other=[12, 13, 14])
+    from avoc.model import MIN_GUESS_LABELS
+
+    features = np.eye(2)[[0] * (MIN_GUESS_LABELS + 2) + [1] * 3]
+    other_start = MIN_GUESS_LABELS + 2
+    few = _answers(
+        A=list(range(MIN_GUESS_LABELS - 1)),
+        other=[other_start, other_start + 1, other_start + 2],
+    )
     assert train_and_predict(features, ["A"], few, {}).guesses == {}
-    enough = _answers(A=list(range(10)), other=[13, 14])
-    assert train_and_predict(features, ["A"], enough, {}).guesses[11].names[0] == "A"
+    enough = _answers(A=list(range(MIN_GUESS_LABELS)), other=[other_start + 1, other_start + 2])
+    probe = MIN_GUESS_LABELS + 1
+    assert train_and_predict(features, ["A"], enough, {}).guesses[probe].names[0] == "A"
     # A target still waiting does not stop another from being guessed.
-    guesses = train_and_predict(features, ["A", "B"], enough | _answers(B=[12]), {}).guesses
-    assert guesses[11].names[0] == "A"
-    assert guesses[11].p("B") == 0.0
+    guesses = train_and_predict(
+        features, ["A", "B"], enough | _answers(B=[other_start]), {}
+    ).guesses
+    assert guesses[probe].names[0] == "A"
+    assert guesses[probe].p("B") == 0.0
 
 
 def test_chances_add_up_to_one_and_a_rejected_name_gets_none() -> None:

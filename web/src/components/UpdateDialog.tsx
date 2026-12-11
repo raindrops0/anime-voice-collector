@@ -47,13 +47,17 @@ export function UpdateDialog({ open, onOpenChange, status, onChange }: UpdateDia
   const [copied, setCopied] = useState(false);
   const [reconnecting, setReconnecting] = useState(status?.phase === "applying");
 
+  const statusMirror = status?.mirror;
   useEffect(() => {
-    if (!open || !status) return;
-    const mode = mirrorModeOf(status.mirror);
+    if (!open || statusMirror === undefined) return;
+    const mode = mirrorModeOf(statusMirror);
     setMirrorChoice(mode);
-    setCustomMirror(mode === "custom" ? status.mirror : "");
-    setLocalError(null);
-  }, [open, status]);
+    setCustomMirror(mode === "custom" ? statusMirror : "");
+  }, [open, statusMirror]);
+
+  useEffect(() => {
+    if (open) setLocalError(null);
+  }, [open]);
 
   const activePhase =
     status?.phase === "checking" ||
@@ -279,9 +283,7 @@ export function UpdateDialog({ open, onOpenChange, status, onChange }: UpdateDia
                   </div>
                 )}
 
-                {status.busy_reason && (
-                  <p className="text-xs text-amber-600 dark:text-amber-400">{status.busy_reason}</p>
-                )}
+                {status.busy_reason && <p className="text-xs text-warning">{status.busy_reason}</p>}
 
                 {status.install_mode === "portable" ? (
                   <div className="flex flex-wrap items-center gap-2">

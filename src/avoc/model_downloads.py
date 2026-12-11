@@ -15,7 +15,9 @@ import hashlib
 import json
 import os
 import re
+import threading
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,9 @@ from avoc.language import say
 
 CHECKSUMS_FILE = "checksums.json"
 _CONTENT_RANGE_TOTAL = re.compile(r"bytes\s+(?:\d+-\d+|\*)/(\d+)")
+_CONTENT_RANGE_START = re.compile(r"bytes\s+(\d+)-\d+/(?:\d+|\*)")
 _CHUNK_SIZE = 1 << 16
+_CHECKSUM_LOCK = threading.Lock()
 
 
 def sha256_file(path: Path) -> str:
@@ -50,8 +54,9 @@ def resolve_download_urls(url: str, mirror: str | None = None) -> list[str]:
             return raw_url.replace("https://huggingface.co", clean, 1)
         return f"{clean}/{raw_url}"
 
-    if chosen and chosen.lower() != "direct":
-        candidates.append(_apply_mirror(url, chosen))
+    if chosen:
+        if chosen.lower() != "direct":
+            candidates.append(_apply_mirror(url, chosen))
     else:
         hf_endpoint = (os.environ.get("HF_ENDPOINT") or "").strip()
         gh_mirror = (os.environ.get("AVOC_GITHUB_MIRROR") or "").strip()
@@ -78,18 +83,22 @@ def _load_checksums(models_dir: Path) -> dict[str, dict[str, Any]]:
 def _save_checksums(models_dir: Path, data: dict[str, dict[str, Any]]) -> None:
     models_dir.mkdir(parents=True, exist_ok=True)
     path = models_dir / CHECKSUMS_FILE
-    tmp = path.with_suffix(".part")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
-    tmp.replace(path)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.part")
+    try:
+        tmp.write_text(json.dumps(data, indent=2, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def record_checksum(target: Path, sha256: str | None = None) -> dict[str, Any]:
     """Record a downloaded model file's size and SHA-256 in `<dir>/checksums.json`."""
     digest = sha256 or sha256_file(target)
     entry = {"sha256": digest, "size": target.stat().st_size}
-    data = _load_checksums(target.parent)
-    data[target.name] = entry
-    _save_checksums(target.parent, data)
+    with _CHECKSUM_LOCK:
+        data = _load_checksums(target.parent)
+        data[target.name] = entry
+        _save_checksums(target.parent, data)
     return entry
 
 
@@ -173,6 +182,7 @@ def download_resumable(
     announced = False
 
     for candidate in urls:
+        already_complete = False
         for attempt in range(1, max_retries + 1):
             existing = part.stat().st_size if part.is_file() else 0
             headers = {"Range": f"bytes={existing}-"} if existing > 0 else {}
@@ -182,6 +192,7 @@ def download_resumable(
                     if status == 416:
                         total = _parse_total_from_range(resp.headers.get("content-range"))
                         if total > 0 and existing == total:
+                            already_complete = True
                             break
                         # Stale oversized .part file: reset and retry from 0.
                         part.unlink(missing_ok=True)
@@ -190,14 +201,28 @@ def download_resumable(
                         raise RuntimeError(f"Failed to download {candidate}: HTTP {status}")
 
                     encoding = (resp.headers.get("content-encoding") or "").strip().lower()
-                    content_len = (
-                        int(resp.headers.get("content-length", 0))
-                        if encoding in ("", "identity")
-                        else 0
-                    )
+                    content_len = 0
+                    if encoding in ("", "identity"):
+                        raw_len = (resp.headers.get("content-length") or "").strip()
+                        if raw_len:
+                            try:
+                                content_len = max(0, int(raw_len))
+                            except ValueError:
+                                content_len = 0
+                    content_range = resp.headers.get("content-range")
                     resuming = status == 206 and existing > 0
+                    if resuming and content_range:
+                        start_match = _CONTENT_RANGE_START.search(content_range)
+                        if start_match:
+                            range_start = int(start_match.group(1))
+                            if range_start == 0:
+                                resuming = False
+                            elif range_start != existing:
+                                raise RuntimeError(
+                                    f"Unexpected Content-Range start {range_start} != {existing}"
+                                )
                     if resuming:
-                        total = _parse_total_from_range(resp.headers.get("content-range")) or (
+                        total = _parse_total_from_range(content_range) or (
                             existing + content_len if content_len > 0 else 0
                         )
                         mode = "ab"
@@ -259,30 +284,32 @@ def download_resumable(
                 actual_sha = sha256_file(part)
                 if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
                     part.unlink(missing_ok=True)
-                    raise ValueError(
+                    last_error = ValueError(
                         say(
                             f"模型校验失败：{target.name} SHA-256 不匹配，已删除损坏文件",
                             f"Checksum mismatch for {target.name}; deleted corrupt partial file",
                         )
                     )
+                    break
                 part.replace(target)
                 record_checksum(target, actual_sha)
                 return target
-            except ValueError:
-                raise
             except Exception as exc:
                 last_error = exc
                 if attempt < max_retries and retry_delay > 0:
                     time.sleep(retry_delay * attempt)
 
         # If 416 detected an already-complete .part file, finalize it here.
-        if part.is_file() and last_error is None:
+        if already_complete and part.is_file():
             actual_sha = sha256_file(part)
             if expected_sha256 and actual_sha.lower() != expected_sha256.lower():
                 part.unlink(missing_ok=True)
-                raise ValueError(f"Checksum mismatch for {target.name}")
+                last_error = ValueError(f"Checksum mismatch for {target.name}")
+                continue
             part.replace(target)
             record_checksum(target, actual_sha)
             return target
 
+    if isinstance(last_error, ValueError):
+        raise last_error
     raise RuntimeError(str(last_error or f"Failed to download {url}"))

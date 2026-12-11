@@ -299,82 +299,89 @@ def run_season_pipeline(
             except Exception as exc:
                 _record(EpisodeOutcome(name=ep.name, ok=False, error=str(exc)))
 
-    with (
-        ThreadPoolExecutor(max_workers=1, thread_name_prefix="avoc-season-extract") as ext_pool,
-        ThreadPoolExecutor(max_workers=1, thread_name_prefix="avoc-season-cpu") as cpu_pool,
-    ):
-        next_ext: Future[_Extracted] | None = None
-        if not (cancel is not None and cancel.is_set()):
-            first = episodes[0]
-            if not (workspace / "episodes" / first.name / "episode.json").exists():
-                next_ext = ext_pool.submit(do_extract, first, staging_root)
+    try:
+        with (
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="avoc-season-extract") as ext_pool,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="avoc-season-cpu") as cpu_pool,
+        ):
+            next_ext: Future[_Extracted] | None = None
+            if not (cancel is not None and cancel.is_set()):
+                first = episodes[0]
+                if not (workspace / "episodes" / first.name / "episode.json").exists():
+                    next_ext = ext_pool.submit(do_extract, first, staging_root)
 
-        try:
-            for idx, ep in enumerate(episodes):
-                if cancel is not None and cancel.is_set():
-                    break
+            try:
+                for idx, ep in enumerate(episodes):
+                    if cancel is not None and cancel.is_set():
+                        break
 
-                # Finalize any already-CPU-prepared episode before starting new GPU sep.
-                _drain_cpu_ready(wait_all=False)
+                    # Finalize any already-CPU-prepared episode before starting new GPU sep.
+                    _drain_cpu_ready(wait_all=False)
 
-                ep_dir = workspace / "episodes" / ep.name
-                already_cut = (ep_dir / "episode.json").exists()
+                    ep_dir = workspace / "episodes" / ep.name
+                    already_cut = (ep_dir / "episode.json").exists()
 
-                # Kick off CPU audio pre-extraction for episode N+1 right before episode N uses GPU.
-                cur_ext = next_ext
-                next_ext = None
-                if idx + 1 < len(episodes) and not (cancel is not None and cancel.is_set()):
-                    nxt = episodes[idx + 1]
-                    if not (workspace / "episodes" / nxt.name / "episode.json").exists():
-                        next_ext = ext_pool.submit(do_extract, nxt, staging_root)
+                    # Pre-extract episode N+1 audio on CPU right before episode N uses GPU.
+                    cur_ext = next_ext
+                    next_ext = None
+                    if idx + 1 < len(episodes) and not (cancel is not None and cancel.is_set()):
+                        nxt = episodes[idx + 1]
+                        if not (workspace / "episodes" / nxt.name / "episode.json").exists():
+                            next_ext = ext_pool.submit(do_extract, nxt, staging_root)
 
-                if already_cut:
+                    if already_cut:
+                        try:
+                            res = do_gpu_finalize(workspace, ep, ep_dir, resolved_device, report)
+                            _record(EpisodeOutcome(name=ep.name, ok=True, result=res))
+                        except Exception as exc:
+                            _record(EpisodeOutcome(name=ep.name, ok=False, error=str(exc)))
+                        continue
+
+                    if cur_ext is None:
+                        cur_ext = ext_pool.submit(do_extract, ep, staging_root)
+
                     try:
-                        res = do_gpu_finalize(workspace, ep, ep_dir, resolved_device, report)
-                        _record(EpisodeOutcome(name=ep.name, ok=True, result=res))
+                        extracted = cur_ext.result()
                     except Exception as exc:
                         _record(EpisodeOutcome(name=ep.name, ok=False, error=str(exc)))
-                    continue
+                        continue
 
-                if cur_ext is None:
-                    cur_ext = ext_pool.submit(do_extract, ep, staging_root)
+                    if cancel is not None and cancel.is_set():
+                        if extracted.scratch_dir is not None:
+                            shutil.rmtree(extracted.scratch_dir, ignore_errors=True)
+                        break
 
-                try:
-                    extracted = cur_ext.result()
-                except Exception as exc:
-                    _record(EpisodeOutcome(name=ep.name, ok=False, error=str(exc)))
-                    continue
+                    try:
+                        separated = do_separate(extracted, resolved_device, report)
+                    except Exception as exc:
+                        if extracted.scratch_dir is not None:
+                            shutil.rmtree(extracted.scratch_dir, ignore_errors=True)
+                        _record(EpisodeOutcome(name=ep.name, ok=False, error=str(exc)))
+                        continue
 
-                if cancel is not None and cancel.is_set():
-                    if extracted.scratch_dir is not None:
-                        shutil.rmtree(extracted.scratch_dir, ignore_errors=True)
-                    break
+                    if cancel is not None and cancel.is_set():
+                        if separated.scratch_dir is not None:
+                            shutil.rmtree(separated.scratch_dir, ignore_errors=True)
+                        break
 
-                try:
-                    separated = do_separate(extracted, resolved_device, report)
-                except Exception as exc:
-                    if extracted.scratch_dir is not None:
-                        shutil.rmtree(extracted.scratch_dir, ignore_errors=True)
-                    _record(EpisodeOutcome(name=ep.name, ok=False, error=str(exc)))
-                    continue
+                    # Hand off CPU VAD + subtitle alignment + trimming while GPU moves on.
+                    cpu_fut = cpu_pool.submit(
+                        do_cpu_prepare, workspace, separated, resolved_device, report
+                    )
+                    pending_cpu.append((ep, cpu_fut))
 
-                # Hand off CPU VAD + subtitle alignment + trimming while GPU moves on.
-                cpu_fut = cpu_pool.submit(
-                    do_cpu_prepare, workspace, separated, resolved_device, report
-                )
-                pending_cpu.append((ep, cpu_fut))
-
-            _drain_cpu_ready(wait_all=True)
-        finally:
-            if next_ext is not None and not next_ext.cancel():
-                try:
-                    leftover = next_ext.result()
-                    if leftover.scratch_dir is not None:
-                        shutil.rmtree(leftover.scratch_dir, ignore_errors=True)
-                except BaseException:
-                    pass
-            for _, fut in pending_cpu:
-                fut.cancel()
-            shutil.rmtree(staging_root, ignore_errors=True)
+                _drain_cpu_ready(wait_all=True)
+            finally:
+                if next_ext is not None and not next_ext.cancel():
+                    try:
+                        leftover = next_ext.result()
+                        if leftover.scratch_dir is not None:
+                            shutil.rmtree(leftover.scratch_dir, ignore_errors=True)
+                    except BaseException:
+                        pass
+                for _, fut in pending_cpu:
+                    fut.cancel()
+    finally:
+        shutil.rmtree(staging_root, ignore_errors=True)
 
     return [outcomes[ep.name] for ep in episodes if ep.name in outcomes]

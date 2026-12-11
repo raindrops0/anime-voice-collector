@@ -190,6 +190,7 @@ export function ExportView({
     let autoSec = 0;
     let expectedFp = 0;
     const autoByRole: Record<string, number> = {};
+    for (const r of viz.roles) autoByRole[r.name] = 0;
     for (const c of viz.candidates) {
       if (c.p >= liveCutoff) {
         auto += 1;

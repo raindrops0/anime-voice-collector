@@ -147,9 +147,10 @@ class Adding:
         """Whether to pre-extract the next queued episode's audio on CPU while the current
         episode runs on GPU."""
         self._prefetch_lock = threading.Lock()
-        self._prefetch_done: dict[str, Path] = {}
+        self._prefetch_done: dict[str, tuple[Path, str, str | None]] = {}
         self._prefetch_active: set[str] = set()
-        self._prefetch_cancel = threading.Event()
+        self._prefetch_tokens: set[threading.Event] = set()
+        self._prefetch_tls = threading.local()
 
     def _folder(self, name: str) -> Path:
         return self.workspace / "episodes" / name
@@ -417,10 +418,14 @@ class Adding:
         prefetched: Path | None = None
         if not self._cut(name):
             with self._prefetch_lock:
-                candidate = self._prefetch_done.pop(name, None)
-            if candidate is not None and candidate.is_file():
-                prefetched = candidate
-                command += ["--audio", str(prefetched), "--move-audio"]
+                entry = self._prefetch_done.pop(name, None)
+            if entry is not None:
+                candidate, cached_video, cached_spoken = entry
+                if candidate.is_file() and cached_video == str(video) and cached_spoken == spoken:
+                    prefetched = candidate
+                    command += ["--audio", str(prefetched), "--move-audio"]
+                else:
+                    candidate.unlink(missing_ok=True)
         if skip_separation:
             command += ["--skip-separation"]
         if offset is not None:
@@ -454,6 +459,8 @@ class Adding:
                 (job_id_val,),
             ).fetchall()
             if any(alive(pid) for (pid,) in running):
+                if prefetched is not None:
+                    prefetched.unlink(missing_ok=True)
                 raise ValueError("Another process is adding an episode to this workspace")
             db.execute(
                 "INSERT OR IGNORE INTO jobs(id,kind,state,body) VALUES (?,'add','queued',?)",
@@ -481,6 +488,8 @@ class Adding:
                 creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0,
             )
         except OSError as exc:
+            if prefetched is not None:
+                prefetched.unlink(missing_ok=True)
             db = connect(self.workspace / "labels" / "workspace.sqlite3")
             try:
                 db.execute(
@@ -511,7 +520,8 @@ class Adding:
         from avoc.audio import audio_tracks, extract_audio
         from avoc.pipeline import choose_track
 
-        if self._prefetch_cancel.is_set() or not video.is_file():
+        cancel: threading.Event | None = getattr(self._prefetch_tls, "cancel", None)
+        if (cancel is not None and cancel.is_set()) or not video.is_file():
             return None
         tracks = audio_tracks(video)
         if not tracks:
@@ -519,11 +529,12 @@ class Adding:
         track, _, _ = choose_track(tracks, spoken)
         prefetch_dir = self.workspace / ".prefetch"
         prefetch_dir.mkdir(parents=True, exist_ok=True)
-        part = prefetch_dir / f"{name}.part.flac"
-        dest = prefetch_dir / f"{name}.source.flac"
+        tag = uuid4().hex[:8]
+        part = prefetch_dir / f"{name}.{tag}.part.flac"
+        dest = prefetch_dir / f"{name}.{tag}.source.flac"
         try:
             extract_audio(video, part, track or 0)
-            if self._prefetch_cancel.is_set():
+            if cancel is not None and cancel.is_set():
                 part.unlink(missing_ok=True)
                 return None
             part.replace(dest)
@@ -542,21 +553,23 @@ class Adding:
         record = self._records().get(next_name)
         if not record or not record.get("video"):
             return
+        cancel = threading.Event()
         with self._prefetch_lock:
             if next_name in self._prefetch_done or next_name in self._prefetch_active:
                 return
             self._prefetch_active.add(next_name)
-        self._prefetch_cancel.clear()
+            self._prefetch_tokens.add(cancel)
         video = Path(record["video"])
         spoken = record.get("spoken")
 
         def _worker() -> None:
+            self._prefetch_tls.cancel = cancel
             try:
                 produced = self._prefetch_audio(next_name, video, spoken)
                 if produced is not None:
                     with self._prefetch_lock:
-                        if not self._prefetch_cancel.is_set():
-                            self._prefetch_done[next_name] = produced
+                        if not cancel.is_set():
+                            self._prefetch_done[next_name] = (produced, str(video), spoken)
                         else:
                             produced.unlink(missing_ok=True)
             except Exception:
@@ -564,6 +577,7 @@ class Adding:
             finally:
                 with self._prefetch_lock:
                     self._prefetch_active.discard(next_name)
+                    self._prefetch_tokens.discard(cancel)
 
         threading.Thread(target=_worker, daemon=True, name=f"avoc-prefetch-{next_name}").start()
 
@@ -842,9 +856,10 @@ class Adding:
                 self.state = "stopped"
             elif not waiting:
                 return self.status()
-        self._prefetch_cancel.set()
         with self._prefetch_lock:
-            for path in self._prefetch_done.values():
+            for token in self._prefetch_tokens:
+                token.set()
+            for path, _, _ in self._prefetch_done.values():
                 path.unlink(missing_ok=True)
             self._prefetch_done.clear()
         shutil.rmtree(self.workspace / ".prefetch", ignore_errors=True)

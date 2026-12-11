@@ -161,7 +161,7 @@ export function Help({ open, onOpenChange, onGuide }: HelpProps) {
             <Note>
               {tr(
                 "每次标注都会立即保存并重新训练模型。标注、精修、新建、重命名和合并角色均支持撤销；头像与目标角色开关不属于标注记录，直接修改即可。",
-                "Every label is saved at once and retrains the machine. Labeling, making, renaming and merging characters can all be undone; avatars and target settings are not labels, just change them back.",
+                "Every label is saved at once and retrains the machine. Labeling, trimming, making, renaming and merging characters can all be undone; avatars and target settings are not labels, just change them back.",
               )}
             </Note>
             <Note>

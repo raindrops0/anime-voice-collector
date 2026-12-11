@@ -184,3 +184,42 @@ def test_verify_model_cache_detects_missing_corrupt_and_untracked(tmp_path: Path
     assert res["missing"] == ["missing.onnx"]
     assert [c["file"] for c in res["corrupt"]] == ["corrupt.onnx"]
     assert res["untracked"] == ["untracked.onnx"]
+
+
+def test_direct_mirror_ignores_env_and_corrupt_mirror_falls_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HF_ENDPOINT", "https://hf-mirror.com")
+    url = "https://huggingface.co/org/repo/resolve/main/m.bin"
+    assert resolve_download_urls(url, mirror="direct") == [url]
+
+    good_payload = b"valid-origin-weights"
+    good_sha = hashlib.sha256(good_payload).hexdigest()
+    seen: list[str] = []
+
+    class _CorruptMirrorSession:
+        def get(
+            self, req_url: str, headers: dict[str, str], stream: bool, timeout: int
+        ) -> _FakeResponse:
+            seen.append(req_url)
+            if "bad-mirror" in req_url:
+                return _FakeResponse(200, b"corrupted-bytes", headers={"content-length": "15"})
+            return _FakeResponse(
+                200, good_payload, headers={"content-length": str(len(good_payload))}
+            )
+
+    target = tmp_path / "m.bin"
+    out = download_resumable(
+        url,
+        target,
+        mirror="https://bad-mirror.invalid",
+        expected_sha256=good_sha,
+        max_retries=1,
+        retry_delay=0.0,
+        session=_CorruptMirrorSession(),
+    )
+    assert out == target
+    assert target.read_bytes() == good_payload
+    assert len(seen) == 2
+    assert "bad-mirror.invalid" in seen[0]
+    assert seen[1] == url
