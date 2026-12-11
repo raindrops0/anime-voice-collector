@@ -271,6 +271,16 @@ def test_prepare_move_vocals_moves_only_on_success(tmp_path: Path, monkeypatch: 
 
     monkeypatch.setattr(pipeline, "video_seconds", lambda _: 4.0)
 
+    def fake_analysis_copy(_src: Path, dest: Path) -> Path:
+        sr16 = 16_000
+        a = np.zeros(sr16 * 4, dtype=np.float32)
+        a[sr16 : sr16 * 3] = 0.2 * np.sin(2 * np.pi * 440 * np.arange(sr16 * 2) / sr16)
+        sf.write(dest, a, sr16)
+        return dest
+
+    monkeypatch.setattr("avoc.audio.make_analysis_copy", fake_analysis_copy)
+    monkeypatch.setattr("avoc.audio.shutil.which", lambda _: None)
+
     sr = 44_100
     samples = np.zeros(sr * 4, dtype=np.float32)
     samples[sr : sr * 3] = 0.2 * np.sin(2 * np.pi * 440 * np.arange(sr * 2) / sr)
@@ -441,6 +451,7 @@ def test_carry_on_after_cut_with_skip_separation_does_not_pass_vocals(
         seen["kwargs"] = kwargs
         return {"state": "running", "episode": "ep01"}
 
+    monkeypatch.setattr("avoc.adding.shutil.which", lambda _: "ffmpeg")
     monkeypatch.setattr(adding, "_launch", fake_launch)
     result = adding.carry_on("ep01")
     assert result["episode"] == "ep01"
