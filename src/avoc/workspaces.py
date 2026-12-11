@@ -38,8 +38,11 @@ def _save_registry(data: dict[str, dict[str, Any]]) -> None:
 
 
 def remember_workspace(root: Path) -> None:
-    """Record `root` as opened right now."""
+    """Record `root` as opened right now (ignoring pytest temporary directories unless a custom
+    registry file is explicitly configured for tests)."""
     key = str(root.resolve())
+    if not os.environ.get("AVOC_WORKSPACES_FILE") and "pytest-of-" in key.lower():
+        return
     data = _load_registry()
     data[key] = {"last_opened": datetime.now(UTC).isoformat(timespec="seconds")}
     _save_registry(data)

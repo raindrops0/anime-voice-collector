@@ -139,10 +139,11 @@ class WorkspaceService:
         from avoc.playback import Playback
 
         self.playback = Playback(self)
-        from avoc.workspaces import remember_workspace
+        if self.background and not self.demo:
+            from avoc.workspaces import remember_workspace
 
-        with contextlib.suppress(OSError):
-            remember_workspace(root)
+            with contextlib.suppress(OSError):
+                remember_workspace(root)
         self._apply_edit_overrides()
         self.retrain()
         if background:

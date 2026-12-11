@@ -24,7 +24,7 @@ interface WorkspaceSwitcherProps {
   toast: Toast;
 }
 
-function shortenPath(path: string, max = 54): string {
+function shortenPath(path: string, max = 88): string {
   if (path.length <= max) return path;
   const keep = Math.floor((max - 1) / 2);
   return `${path.slice(0, keep)}…${path.slice(-keep)}`;
@@ -91,7 +91,7 @@ export function WorkspaceSwitcher({ open, onClose, onSwitched, toast }: Workspac
 
   return (
     <Dialog open={open} onOpenChange={(v) => !v && onClose()}>
-      <DialogContent className="top-[8vh] flex max-h-[84vh] w-[min(92vw,38rem)] max-w-none translate-y-0 grid-cols-[minmax(0,1fr)] flex-col overflow-hidden">
+      <DialogContent className="top-[8vh] flex max-h-[82vh] w-full translate-y-0 grid-cols-[minmax(0,1fr)] flex-col overflow-hidden p-5 sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <FolderOpenIcon className="size-4" />
@@ -134,7 +134,7 @@ export function WorkspaceSwitcher({ open, onClose, onSwitched, toast }: Workspac
                     : undefined
                 }
                 className={cn(
-                  "flex items-start gap-2.5 rounded-lg border px-3 py-2.5 text-sm transition-colors",
+                  "group flex items-start gap-3 rounded-lg border px-3.5 py-3 text-sm transition-colors",
                   ws.active
                     ? "border-primary/40 bg-accent/60"
                     : ws.missing
@@ -182,12 +182,16 @@ export function WorkspaceSwitcher({ open, onClose, onSwitched, toast }: Workspac
                     </div>
                   )}
                 </div>
-                {ws.missing && (
+                {!ws.active && (
                   <Tip text={tr("从列表中移除", "Remove from list")}>
                     <Button
                       variant="ghost"
                       size="icon-xs"
-                      className="shrink-0"
+                      className={cn(
+                        "shrink-0",
+                        !ws.missing &&
+                          "opacity-0 group-focus-within:opacity-100 group-hover:opacity-100",
+                      )}
                       disabled={!!busyPath}
                       onClick={(e) => {
                         e.stopPropagation();
