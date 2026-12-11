@@ -4,7 +4,7 @@
 
 **English** · [简体中文](README.zh.md)
 
-**Turn anime episodes into a clean voice dataset of one character, ready for GPT-SoVITS or RVC.<br>Label 10 of their lines, and it sorts the rest for you.**
+**Turn anime episodes into a clean voice dataset of one character, ready for GPT-SoVITS or RVC.<br>Label a few lines to start sorting the rest.**
 
 [![CI](https://github.com/raindrops0/anime-voice-collector/actions/workflows/ci.yml/badge.svg)](https://github.com/raindrops0/anime-voice-collector/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -95,7 +95,7 @@ You only name the characters you want (the target characters). Everyone else is 
 | **Characters** | `O` | Everything the machine gave one character, least sure first. Fix the wrong ones, confirm the rest with `Shift+Enter`, then check the lines it may have missed. |
 | **Export** | `E` | Write the dataset. |
 
-Once a character has 10 confirmed lines and a few others are "Not a target", the machine starts guessing, and every label after that retrains it in a moment. `Z` undoes, `?` lists every key, and the Guide button runs the walk-through again. The full walk-through is [Your first dataset](docs/guide/first-dataset.md).
+Once a character has 5 confirmed lines and at least one line is known to be someone else’s, the machine starts guessing, and every label after that retrains it in a moment. `Z` undoes, `?` lists every key, and the Guide button runs the walk-through again. The full walk-through is [Your first dataset](docs/guide/first-dataset.md).
 
 ## What you get
 

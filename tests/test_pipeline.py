@@ -269,11 +269,11 @@ def test_prepare_without_offset_uses_detect_speech(tmp_path: Path, monkeypatch: 
     monkeypatch.setattr(audio, "make_analysis_copy", tone_copy())
     called: list[Path] = []
 
-    def fake_vad(wav: Path) -> list[tuple[float, float]]:
+    def fake_vad(wav: Path) -> tuple[list[tuple[float, float]], Any]:
         called.append(wav)
-        return [(0.5, 2.5), (3.5, 4.0)]
+        return [(0.5, 2.5), (3.5, 4.0)], None
 
-    monkeypatch.setattr(audio, "detect_speech", fake_vad)
+    monkeypatch.setattr(audio, "detect_speech_with_probs", fake_vad)
     video = tmp_path / "ep1.mp4"
     video.write_bytes(b"video")
     monkeypatch.setattr(pipeline, "video_seconds", lambda path: audio.audio_info(source).duration)
@@ -309,7 +309,7 @@ def test_add_names_the_next_episode_and_resumes_after_a_failure(
     embedded: list[str] = []
 
     def embed_then_fail(directory: Path, model: str, device: str) -> Any:
-        if model == "anime-char" and "anime-char" not in embedded:
+        if model == "kyaraembed" and "kyaraembed" not in embedded:
             embedded.append(model)
             raise RuntimeError("not enough GPU memory")
         embedded.append(model)
@@ -320,7 +320,7 @@ def test_add_names_the_next_episode_and_resumes_after_a_failure(
     result = pipeline.add_episode(workspace, video, subtitles, device="cpu")
     assert result["episode"] == "ep04"
     assert prepared == ["ep04"]
-    assert embedded == ["anime-va", "anime-char", "anime-va", "anime-char", "redimnet2-b6"]
+    assert embedded == ["anime-va", "kyaraembed", "anime-va", "kyaraembed", "redimnet2-plus"]
 
     other = tmp_path / "b.mp4"
     other.write_bytes(b"video")
@@ -391,7 +391,7 @@ def test_add_cuts_a_bilingual_file_from_the_spoken_language_style(
     monkeypatch.setattr(pipeline, "prepare", prepare)
     monkeypatch.setattr(pipeline, "embed", lambda *args: None)
     monkeypatch.setattr(avoc.audio, "audio_tracks", lambda path: [])
-    monkeypatch.setattr(avoc.audio, "download_separation_model", lambda report: None)
+    monkeypatch.setattr(avoc.audio, "download_separation_model", lambda *_a, **_kw: None)
     lines: list[str] = []
     pipeline.add_episode(tmp_path / "ws", video, subtitles, device="cpu", report=lines.append)
     assert chosen == [["JP"]]

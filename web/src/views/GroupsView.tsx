@@ -15,7 +15,7 @@ import { Checkbox } from "@/components/ui/checkbox";
 import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
 import type { Clip, Group, Roles } from "../api";
-import type { LabelText } from "../clips";
+import { orderedGroupClips, type LabelText } from "../clips";
 import { EpisodeProgress, type Progress } from "../components/EpisodeProgress";
 import { Empty } from "../components/Notes";
 import { Closest, Tag } from "../components/Pills";
@@ -59,7 +59,7 @@ const CARD_WIDTH = 340;
 const GAP = 14;
 
 const GUESSED_MOST = () =>
-  tr("模型在本组中预测最多的角色", "The character the machine guesses most often in this group");
+  tr("与本组声纹最接近的目标角色", "Target character whose voice is closest to this group");
 
 /* ───────────── Groups view: name a group of similar voices ───────────── */
 
@@ -146,7 +146,7 @@ export function GroupsView({
      keeps its old height here, so the cards below it don't jump to another column while the person works. The
      heights belong to one set of groups at one column width, and start again when either changes: a wider page
      makes the cards shorter, and kept heights would leave gaps between them. */
-  const shape = `${Math.round(column)}|${groups.map((g) => g.clips[0]?.id).join()}`;
+  const shape = `${Math.round(column)}|${groups.map((g) => `${g.key}:${g.clips.length}:${g.clips[0]?.id ?? ""}`).join()}`;
   const [measured, setMeasured] = useState<{ shape: string; sizes: Record<number, number> }>({
     shape: "",
     sizes: {},
@@ -154,6 +154,7 @@ export function GroupsView({
   const sizes = useMemo(() => (measured.shape === shape ? measured.sizes : {}), [measured, shape]);
   const shapeNow = useRef(shape);
   shapeNow.current = shape;
+  const cardNodes = useRef(new Map<number, HTMLDivElement>());
   const [watchCards] = useState(
     () =>
       new ResizeObserver((entries) =>
@@ -174,11 +175,28 @@ export function GroupsView({
       ),
   );
   useEffect(() => () => watchCards.disconnect(), [watchCards]);
+  /* When groups change (e.g. after regrouping), cards that kept their React key are not remounted
+     and ResizeObserver will not re-fire if their pixel height stayed the same. Re-measure every
+     mounted card synchronously so cards never fall back to underestimated guessed heights and
+     overlap. */
+  useLayoutEffect(() => {
+    const fresh: Record<number, number> = {};
+    for (const [key, node] of cardNodes.current) {
+      const h = node.offsetHeight;
+      if (h > 0) fresh[key] = h;
+    }
+    setMeasured({ shape, sizes: fresh });
+  }, [shape]);
   const measure = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
+      const key = Number(node.dataset.key);
+      cardNodes.current.set(key, node);
       watchCards.observe(node);
-      return () => watchCards.unobserve(node);
+      return () => {
+        if (cardNodes.current.get(key) === node) cardNodes.current.delete(key);
+        watchCards.unobserve(node);
+      };
     },
     [watchCards],
   );
@@ -230,7 +248,7 @@ export function GroupsView({
         ref={summaryRef}
         className="sticky -top-2 z-[3] flex flex-wrap items-center gap-2.5 border-b bg-background px-1 pt-3 pb-2"
       >
-        <h2 className="text-base font-semibold">{episode}</h2>
+        <h2 className="text-base font-semibold">{episode ?? tr("全部集数", "All episodes")}</h2>
         <EpisodeProgress progress={progress} />
         <Tip
           text={
@@ -269,8 +287,8 @@ export function GroupsView({
         {groups.length > 0 && (
           <p className="m-0 basis-full text-xs text-muted-foreground">
             {tr(
-              "按声纹自动聚类：同组片段声音接近，但仍可能混入其他说话人。",
-              "The machine made these groups by itself, by voice: each sounds like one person, but may mix in others.",
+              "跨全部集数按声纹自动聚类：同组片段声音接近，但仍可能混入其他说话人。",
+              "Grouped by voice across all episodes: each group sounds like one person, but may mix in others.",
             )}
           </p>
         )}
@@ -421,8 +439,11 @@ const GroupCard = memo(function GroupCard({
   act,
 }: GroupCardProps) {
   const ticked = given || new Set<string>();
+  const ordered = orderedGroupClips(g);
+  const showReps = g.clips.length > 3 && (g.representatives?.length ?? 0) > 0;
+  const repIndex = new Map((showReps ? g.representatives || [] : []).map((id, idx) => [id, idx]));
   /* Labeled lines stay in the group for you to see, but can't be ticked. */
-  const open = g.clips.filter((c) => !c.label);
+  const open = ordered.filter((c) => !c.label);
   const keep = open.filter((c) => ticked.has(c.id));
   const all = open.length > 0 && keep.length === open.length;
   const done = open.length === 0;
@@ -468,71 +489,106 @@ const GroupCard = memo(function GroupCard({
         </span>
         {g.hint && <Closest roles={roles} name={g.hint.name} title={GUESSED_MOST()} />}
       </h3>
-      {/* Columns: tick box (blank once labeled), text, label, time. */}
+      {/* Columns: tick box (blank once labeled), text, label or rep pill, time. */}
       <div ref={listRef} className="flex max-h-[210px] flex-col gap-0.5 overflow-y-auto">
-        {g.clips.map((c) => (
-          <div
-            key={c.id}
-            data-id={c.id}
-            className={cn(
-              "grid grid-cols-[28px_1fr_auto_auto] items-center gap-2 rounded-md border border-transparent px-1.5 py-[3px] text-[13px] hover:bg-muted/60",
-              c.id === focus && SELECTED_ROW,
-            )}
-            onClick={() => setFocus(c.id)}
-          >
-            {c.label ? (
-              <span></span>
-            ) : (
-              /* The tick box only selects; the rest of the row plays the line. The whole left end
-                         of the row, top to bottom, counts as the box, so it is easy to hit; only this part
-                         shows the hand and its own hover color, so it is clear where it ends. It clips the
-                         box's own larger click area, which reached past the row and gave short groups a
-                         scroll bar. */
-              <span
-                className="-my-[3px] -ml-1.5 flex cursor-pointer items-center justify-center self-stretch overflow-hidden rounded-l-md pl-1.5 hover:bg-muted"
-                onClick={(e) => tick(c, e)}
-                onMouseDown={(e) => e.preventDefault()}
-              >
-                <Checkbox
-                  aria-label={c.text}
-                  checked={ticked.has(c.id)}
-                  className="pointer-events-none"
-                />
-              </span>
-            )}
-            <span
+        {ordered.map((c) => {
+          const repRank = repIndex.get(c.id);
+          return (
+            <div
+              key={c.id}
+              data-id={c.id}
               className={cn(
-                ticked.has(c.id) && !c.label && "font-semibold",
-                c.label && "text-muted-foreground",
+                "grid grid-cols-[28px_1fr_auto_auto] items-center gap-2 rounded-md border border-transparent px-1.5 py-[3px] text-[13px] hover:bg-muted/60",
+                c.id === focus && SELECTED_ROW,
               )}
+              onClick={() => setFocus(c.id)}
             >
-              {c.text || tr("（无字幕文本）", "(no subtitle text)")}
-              {/* The secondary subtitle line, small under it. */}
-              {c.display && c.display !== c.text && (
-                <span className="block text-xs font-normal text-muted-foreground">{c.display}</span>
+              {c.label ? (
+                <span></span>
+              ) : (
+                /* The tick box only selects; the rest of the row plays the line. The whole left end
+                           of the row, top to bottom, counts as the box, so it is easy to hit; only this part
+                           shows the hand and its own hover color, so it is clear where it ends. It clips the
+                           box's own larger click area, which reached past the row and gave short groups a
+                           scroll bar. */
+                <span
+                  className="-my-[3px] -ml-1.5 flex cursor-pointer items-center justify-center self-stretch overflow-hidden rounded-l-md pl-1.5 hover:bg-muted"
+                  onClick={(e) => tick(c, e)}
+                  onMouseDown={(e) => e.preventDefault()}
+                >
+                  <Checkbox
+                    aria-label={c.text}
+                    checked={ticked.has(c.id)}
+                    className="pointer-events-none"
+                  />
+                </span>
               )}
-            </span>
-            {c.label ? (
-              <Tag
-                look="done"
-                tip={withKeys(
-                  tr(
-                    "已标注；按 [Z] 撤销或在左侧修改",
-                    "Already labeled. Press [Z] to undo, or change it on the left",
-                  ),
+              <span
+                className={cn(
+                  ticked.has(c.id) && !c.label && "font-semibold",
+                  c.label && "text-muted-foreground",
                 )}
               >
-                {labelText[c.label] || c.label}
-                {c.unusable ? tr("·质量低", " · low quality") : ""}
-              </Tag>
-            ) : (
-              <span></span>
-            )}
-            <span className="text-[11px] text-muted-foreground tabular-nums">
-              {c.episode} {stamp(c.start)}
-            </span>
-          </div>
-        ))}
+                {c.text || tr("（无字幕文本）", "(no subtitle text)")}
+                {/* The secondary subtitle line, small under it. */}
+                {c.display && c.display !== c.text && (
+                  <span className="block text-xs font-normal text-muted-foreground">
+                    {c.display}
+                  </span>
+                )}
+              </span>
+              {c.label ? (
+                <Tag
+                  look="done"
+                  tip={withKeys(
+                    tr(
+                      "已标注；按 [Z] 撤销或在左侧修改",
+                      "Already labeled. Press [Z] to undo, or change it on the left",
+                    ),
+                  )}
+                >
+                  {labelText[c.label] || c.label}
+                  {c.unusable ? tr("·质量低", " · low quality") : ""}
+                </Tag>
+              ) : repRank === 0 ? (
+                <Tag
+                  look="auto"
+                  tip={tr(
+                    "本组最接近平均声纹的句子，用来确认主角是谁",
+                    "Closest to the group's average voice; confirms the main speaker",
+                  )}
+                >
+                  {tr("核心", "Core")}
+                </Tag>
+              ) : repRank === 1 ? (
+                <Tag
+                  look="maybe"
+                  tip={tr(
+                    "本组最偏离中心的句子，用来确认没有混进其他说话人",
+                    "Farthest from the group's center; confirms no stray speaker merged in",
+                  )}
+                >
+                  {tr("边缘", "Edge")}
+                </Tag>
+              ) : repRank === 2 ? (
+                <Tag
+                  look="auto"
+                  tip={tr(
+                    "本组中位代表句，用来抽检不同语气下的一致性",
+                    "Middle representative; checks consistency across moods",
+                  )}
+                >
+                  {tr("抽检", "Mid")}
+                </Tag>
+              ) : (
+                <span></span>
+              )}
+              <span className="text-[11px] text-muted-foreground tabular-nums">
+                {c.episode} {stamp(c.start)}
+              </span>
+            </div>
+          );
+        })}
       </div>
       {/* Labels are picked in the bottom bar or with its keys, which label the ticked lines. This row stays when
           the group is done, so the card keeps its height and leaves no gap above the cards below. */}
@@ -550,10 +606,15 @@ const GroupCard = memo(function GroupCard({
                     `${lines(keep.length)} ticked; pick who in the bottom bar, or press [1]–[9], [Q] or [N]`,
                   ),
                 )
-              : tr(
-                  "勾选同一说话人的片段后，在底栏指定角色",
-                  "Tick the lines of one person first, then pick who in the bottom bar",
-                )}
+              : showReps
+                ? tr(
+                    "可先听置顶的 3 句代表句（核心、边缘、抽检），确认同一人后点全选",
+                    "Listen to the top 3 representative lines (Core, Edge, Mid), then Select all if they match",
+                  )
+                : tr(
+                    "勾选同一说话人的片段后，在底栏指定角色",
+                    "Tick the lines of one person first, then pick who in the bottom bar",
+                  )}
         </span>
       </div>
     </Card>

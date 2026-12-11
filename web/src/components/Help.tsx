@@ -1,11 +1,19 @@
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Kbd } from "@/components/ui/kbd";
+import { Popover, PopoverContent, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 
 import { tr } from "../language";
 import { withKeys } from "./Keys";
 import { Note } from "./Notes";
+import { Tip } from "./Tip";
 
-export function Help({ onClose, onGuide }: { onClose: () => void; onGuide: () => void }) {
+interface HelpProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onGuide: () => void;
+}
+
+export function Help({ open, onOpenChange, onGuide }: HelpProps) {
   const rows = [
     [
       tr("[J] / [↓]，[K] / [↑]", "[J] / [↓], [K] / [↑]"),
@@ -111,45 +119,67 @@ export function Help({ onClose, onGuide }: { onClose: () => void; onGuide: () =>
     ],
   ];
   return (
-    <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="sm:max-w-[620px]">
-        <DialogHeader>
-          <DialogTitle className="font-semibold">{tr("快捷键", "Keyboard shortcuts")}</DialogTitle>
-        </DialogHeader>
-        <table className="w-full border-collapse text-[13px]">
-          <tbody>
-            {rows.map(([k, v]) => (
-              <tr key={k}>
-                <td className="w-[170px] border-t px-1 py-[5px] text-muted-foreground">
-                  {withKeys(k)}
-                </td>
-                <td className="border-t px-1 py-[5px]">{withKeys(v)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <div className="flex flex-col gap-2">
-          <Note>
-            {tr(
-              "每次标注都会立即保存并重新训练模型。标注、精修、新建、重命名和合并角色均支持撤销；头像与目标角色开关不属于标注记录，直接修改即可。",
-              "Every label is saved at once and retrains the machine. Labeling, making, renaming and merging characters can all be undone; avatars and target settings are not labels, just change them back.",
-            )}
-          </Note>
-          <Note>
+    <Popover open={open} onOpenChange={onOpenChange}>
+      <Tip text={tr("全部快捷键", "All shortcuts")}>
+        <PopoverTrigger
+          render={
             <Button
               variant="ghost"
               size="sm"
-              className="h-auto justify-start py-1 text-left whitespace-normal"
-              onClick={onGuide}
-            >
-              {tr(
-                "再走一遍指南：主要界面和基础操作",
-                "Run the walk-through again: the main parts and the basic steps",
-              )}
-            </Button>
-          </Note>
+              className="flex-none"
+              aria-label={tr("全部快捷键", "All shortcuts")}
+            />
+          }
+        >
+          <Kbd>?</Kbd>
+        </PopoverTrigger>
+      </Tip>
+      <PopoverContent
+        side="bottom"
+        align="end"
+        sideOffset={6}
+        finalFocus={false}
+        className="flex max-h-[min(82vh,var(--available-height))] w-[min(38rem,calc(100vw-2rem))] flex-col overflow-hidden"
+      >
+        <div className="border-b px-4 py-2.5">
+          <PopoverTitle>{tr("快捷键", "Keyboard shortcuts")}</PopoverTitle>
         </div>
-      </DialogContent>
-    </Dialog>
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-3">
+          <table className="w-full border-collapse text-[13px]">
+            <tbody>
+              {rows.map(([k, v]) => (
+                <tr key={k}>
+                  <td className="w-[170px] border-t px-1 py-[5px] text-muted-foreground first:border-t-0">
+                    {withKeys(k)}
+                  </td>
+                  <td className="border-t px-1 py-[5px]">{withKeys(v)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <div className="flex flex-col gap-2">
+            <Note>
+              {tr(
+                "每次标注都会立即保存并重新训练模型。标注、精修、新建、重命名和合并角色均支持撤销；头像与目标角色开关不属于标注记录，直接修改即可。",
+                "Every label is saved at once and retrains the machine. Labeling, trimming, making, renaming and merging characters can all be undone; avatars and target settings are not labels, just change them back.",
+              )}
+            </Note>
+            <Note>
+              <Button
+                variant="ghost"
+                size="sm"
+                className="h-auto justify-start py-1 text-left whitespace-normal"
+                onClick={onGuide}
+              >
+                {tr(
+                  "再走一遍指南：主要界面和基础操作",
+                  "Run the walk-through again: the main parts and the basic steps",
+                )}
+              </Button>
+            </Note>
+          </div>
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }

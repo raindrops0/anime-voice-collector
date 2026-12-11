@@ -8,6 +8,7 @@ Run from the repository root: uv run python web/e2e/server.py PORT
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -91,6 +92,7 @@ def main() -> None:
     port = int(sys.argv[1])
     with tempfile.TemporaryDirectory(prefix="avoc-e2e-") as temporary:
         root = Path(temporary)
+        os.environ.setdefault("AVOC_WORKSPACES_FILE", str(root / "workspaces.json"))
         for number in (1, 2):
             episode(root / "episodes", f"ep{number:02d}", number)
         state = AppState(root, (MODEL,), grouping=MODEL)

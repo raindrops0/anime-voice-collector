@@ -14,6 +14,7 @@ from avoc.contracts import (
     ChangesBody,
     EditClipBody,
     ExportBody,
+    ForkClipBody,
     LabelBody,
     RevertBody,
     RoleBody,
@@ -141,6 +142,9 @@ class Operations:
                 text=edit_body.text,
                 reset=edit_body.reset,
             )
+        if operation == "fork_clip":
+            fork_body = ForkClipBody.model_validate(payload)
+            return ws.fork_clip(fork_body.clip)
         if operation in ("undo", "revert"):
             report: dict[str, Any] = {"skipped": [], "kept": 0}
 
@@ -199,6 +203,8 @@ class Operations:
                 export_body.include_auto,
                 export_body.form,
                 clean_path(export_body.out),
+                min_purity=export_body.min_purity,
+                sample_rate=export_body.sample_rate,
             )
             return ws.jobs.create("export", plan, ws.store._db)
         if operation == "suggest":

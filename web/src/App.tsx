@@ -1,3 +1,7 @@
+import { useAddingStatus } from "./useAddingStatus";
+import { useGroupsRegroup } from "./useGroupsRegroup";
+import { useKeyboardShortcuts } from "./useKeyboardShortcuts";
+import { useUpdateStatus } from "./useUpdateStatus";
 import { useWorkspaceSync } from "./useWorkspaceSync";
 import { MutationQueue } from "./mutationQueue";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -7,18 +11,17 @@ import {
   command,
   media,
   warm,
-  type Adding,
   type ChangeResult,
   type Clip,
   type Group,
   type Roles,
   type Summary,
-  type UpdateStatus,
 } from "./api";
 import {
   DONE_PARTS,
   IGNORED,
   NEEDS_WORK,
+  orderedGroupClips,
   otherName,
   OTHER,
   PARTS,
@@ -45,7 +48,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Cropper } from "./components/Cropper";
 import { Divider } from "./components/Divider";
 import { Dock } from "./components/Dock";
-import { type Flash, LOW_KEY, NEW_KEY, UNDO_KEY } from "./flash";
+import { type Flash } from "./flash";
 import { Guide, GUIDE_SEEN } from "./components/Guide";
 import { autoText, heldText } from "./held";
 import { Help } from "./components/Help";
@@ -57,8 +60,10 @@ import { Empty } from "./components/Notes";
 import { Stage } from "./components/Stage";
 import { TopBar, type View } from "./components/TopBar";
 import { UpdateDialog } from "./components/UpdateDialog";
+import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
+import { clearWaveformCache } from "./waveformCache";
 import { currentLanguage, lines, setLanguage, tr, type Language } from "./language";
-import { CONTEXTS, SPEEDS, type Player, type Sound } from "./playback";
+import { CONTEXTS, playWarm, SPEEDS, type Player, type Sound } from "./playback";
 import { currentPurpose, setPurpose, type Purpose } from "./purpose";
 import { fitStage, savedStageWidth } from "./stageWidth";
 import { AddDialog } from "./views/AddEpisode";
@@ -77,19 +82,6 @@ const DEMO_VOICES = ["ずんだもん", "四国めたん", "九州そら", "中�
 const STALE = new Error("stale");
 /* The position saved after # in the address when the page opened; see where App writes it back. */
 const saved = new URLSearchParams(location.hash.slice(1));
-
-/* Shortcuts stay off while the keys go into a text box or an open menu. A tick box is not typed into, so they still
-   work after ticking a line. */
-const typing = (el: EventTarget | null) => {
-  if (!(el instanceof HTMLElement)) return false;
-  return (
-    el.isContentEditable ||
-    el.tagName === "SELECT" ||
-    el.tagName === "TEXTAREA" ||
-    !!el.closest("[role=menu], [role=dialog], [data-slot=popover-content]") ||
-    (el instanceof HTMLInputElement && !["checkbox", "radio", "button", "range"].includes(el.type))
-  );
-};
 
 /* The avatar dialog: whose avatar, what to do after it closes, and for a new character, the name box. */
 interface Crop {
@@ -175,6 +167,9 @@ export function App() {
   roleNow.current = role;
   const viewNow = useRef(view);
   viewNow.current = view;
+  const episodeNow = useRef(episode);
+  episodeNow.current = episode;
+  const workspaceNow = useRef<string | null>(null);
   const [groups, setGroups] = useState<KeyedGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupIncludeOther, setGroupIncludeOther] = useState(false);
@@ -188,12 +183,10 @@ export function App() {
   }, []);
   const [help, setHelp] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
-  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
+  const [workspacesOpen, setWorkspacesOpen] = useState(false);
   const [flash, setFlash] = useState<Flash>();
   const pulse = (key: string) => setFlash((f) => ({ key, n: (f?.n ?? 0) + 1 }));
   const [guide, setGuide] = useState(false);
-  /* The server's job that adds an episode (see AddEpisode), and whether its dialog is open. */
-  const [adding, setAdding] = useState<Adding | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sound, setSound] = useState<Sound>(() =>
@@ -252,6 +245,7 @@ export function App() {
      nothing changed since. Updating the list puts it in place of the old one. */
   const [missedNext, setMissedNext] = useState<Clip[] | null>(null);
   const loadSeq = useRef(0);
+  const jumpClip = useRef<{ episode: string; id: string } | null>(null);
 
   const roles: Roles = useMemo(
     () => Object.fromEntries((state?.roles || []).map((r) => [r.name, r])),
@@ -355,6 +349,8 @@ export function App() {
   );
 
   const acceptState = useCallback((next: Summary) => {
+    if (workspaceNow.current !== null && next.workspace !== workspaceNow.current) return;
+    workspaceNow.current = next.workspace;
     if (next.revision >= (revisionNow.current ?? -1)) {
       revisionNow.current = next.revision;
       setState(next);
@@ -388,82 +384,38 @@ export function App() {
       .catch((e: Error) => setError(e.message));
   }, [acceptState]);
 
-  /* Follow an episode being added. When it ends, the overview is fetched again, since the server has reloaded the
-     workspace with the new episode. */
-  useEffect(() => {
-    call<Adding>("/api/add")
-      .then(setAdding)
-      .catch(() => {});
-  }, []);
-  const addingState = adding?.state;
-  /* Between two episodes of a queue the job is briefly not running; it is still followed while some wait. */
-  const following =
-    addingState === "running" || !!adding?.queue?.some((q) => q.state === "waiting");
-  useEffect(() => {
-    if (!following) return;
-    let inFlight = false;
-    let active = true;
-    const timer = setInterval(() => {
-      if (inFlight) return;
-      inFlight = true;
-      call<Adding>("/api/add")
-        .then((next) => {
-          if (active) setAdding(next);
-        })
-        .catch(() => {})
-        .finally(() => {
-          inFlight = false;
-        });
-    }, 1500);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [following]);
-  /* However it ended (done, failed, or stopped from the dialog), fetch the overview again: a new episode, or one
-     left unfinished, shows up only then. */
-  const addingBefore = useRef(addingState);
-  /* In a queue the next episode starts as soon as one ends, so the job may never be seen stopped: a new episode
-     means the one before it ended. */
-  const addingEpisode = adding?.episode;
-  const episodeBefore = useRef(addingEpisode);
-  useEffect(() => {
-    const before = addingBefore.current;
-    const previous = episodeBefore.current;
-    addingBefore.current = addingState;
-    episodeBefore.current = addingEpisode;
-    if (before === "running" && addingState === "running" && previous !== addingEpisode) {
-      call<Summary>("/api/state")
-        .then(acceptState)
-        .catch(() => {});
-      const ended = adding?.queue?.find((q) => q.episode === previous)?.state;
-      if (ended === "done") showToast(tr(`${previous} 导入完成`, `${previous} is added`));
-      else if (ended === "failed")
-        showToast(
-          tr(
-            `${previous} 导入失败，继续处理下一集`,
-            `${previous} failed; going on with the next episode`,
-          ),
-          true,
-        );
-      return;
-    }
-    if (before !== "running" || addingState === "running" || !adding) return;
-    call<Summary>("/api/state")
-      .then(acceptState)
-      .catch(() => {});
-    if (addingState === "done")
-      showToast(tr(`${adding.episode} 导入完成`, `${adding.episode} is added`));
-    else if (addingState === "failed")
-      showToast(
-        tr(
-          `${adding.episode} 导入失败，请点击「导入剧集」查看详情`,
-          `${adding.episode} failed; open "Add an episode" to see why`,
-        ),
-        true,
-      );
-    // oxlint-disable-next-line react-hooks/exhaustive-deps -- only when the job's state or episode changes
-  }, [addingState, addingEpisode]);
+  /* "Auto" beside Update list: the list updates as soon as the machine guesses again. Kept on this machine. */
+  const [autoRefresh, setAutoRefreshState] = useState(
+    () => localStorage.getItem("auto-update") === "1",
+  );
+  const setAutoRefresh = (on: boolean) => {
+    localStorage.setItem("auto-update", on ? "1" : "0");
+    setAutoRefreshState(on);
+  };
+  const smartSeq = useRef(0);
+  const { adding, setAdding } = useAddingStatus(state?.workspace, acceptState, showToast);
+  const {
+    hasPending: hasPendingGroups,
+    resetForLoad: resetGroupsRegroup,
+    cancelPending: cancelGroupsRegroup,
+    trackResult: trackGroupsRegroup,
+    applyPending: applyPendingGroups,
+  } = useGroupsRegroup({
+    view,
+    viewNow,
+    includeOther: groupIncludeOther,
+    groups,
+    setGroups,
+    setClips,
+    picked,
+    setPicked,
+    focus,
+    focusNow,
+    setFocus,
+    busy,
+    autoRefresh,
+    roles: state?.roles ?? [],
+  });
   /* The first episode added from the welcome page: open it, starting in Groups. */
   useEffect(() => {
     if (state && !episode && state.episodes.length) {
@@ -479,12 +431,13 @@ export function App() {
   /* Fetch the list again on a new episode, view or character. Once fetched its order stays fixed: labeled lines
      stay where they are instead of jumping away. */
   const hasState = !!state;
+  const workspaceKey = state?.workspace ?? null;
   /* Which list `clips` holds: Groups' or Scenes' episode, or Characters' character. Until the one shown has come,
      its counts would all read 0 and Scenes would say the episode is done, so the views wait instead. */
   const [listFor, setListFor] = useState<string | null>(null);
   const listLoading = listFor !== (view === "scene" ? `scene|${episode}` : `roles|${role}`);
   const load = useCallback(async () => {
-    if (!hasState) return;
+    if (!workspaceKey) return;
     /* Use only the latest request: an earlier one that comes back later must not overwrite an episode, view
        or character that has already changed. */
     const seq = ++loadSeq.current;
@@ -494,6 +447,7 @@ export function App() {
       return result;
     };
     if (view === "scene" && episode) {
+      smartSeq.current++;
       setSmartIds(null);
       const list = await get<Clip[]>(`/api/clips?episode=${encodeURIComponent(episode)}`);
       setClips(list);
@@ -502,6 +456,21 @@ export function App() {
       setMissedNext(null);
       setListFor(`scene|${episode}`);
       stableOrder.current = null;
+      const pendingJump = jumpClip.current;
+      if (pendingJump && pendingJump.episode === episode) {
+        jumpClip.current = null;
+        const hit = list.find((c) => c.id === pendingJump.id);
+        if (hit) {
+          const hitPart = partOf(hit);
+          if (!ticksNow.current.parts.has(hitPart)) {
+            const nextParts = new Set([...ticksNow.current.parts, hitPart]);
+            ticksNow.current.parts = nextParts;
+            setPartsState(nextParts);
+          }
+          setFocus(hit.id);
+          return;
+        }
+      }
       /* The first line to do among the ticked parts, so the stage is not empty when the episode opens. */
       const shown = list.filter((c) => ticksNow.current.parts.has(partOf(c)));
       setFocus((f) =>
@@ -523,19 +492,18 @@ export function App() {
     } else if (view === "roles") {
       /* No character open, for example after the open one was undone: no list, and no line on the stage. */
       setClips([]);
-    } else if (view === "groups" && episode) {
+    } else if (view === "groups") {
       setGroupsLoading(true);
       let found: KeyedGroup[];
       try {
-        const extra = groupIncludeOther ? "&include_other=true" : "";
-        found = (
-          await get<Group[]>(`/api/groups?episode=${encodeURIComponent(episode)}${extra}`)
-        ).map((g, i) => ({ ...g, key: i }));
+        const url = groupIncludeOther ? "/api/groups?include_other=true" : "/api/groups";
+        found = (await get<Group[]>(url)).map((g, i) => ({ ...g, key: i }));
       } finally {
         if (seq === loadSeq.current) setGroupsLoading(false);
       }
       setGroups(found);
-      setListFor(`groups|${episode}|${groupIncludeOther ? 1 : 0}`);
+      resetGroupsRegroup(found.length);
+      setListFor(`groups|all|${groupIncludeOther ? 1 : 0}`);
       setPicked({});
       setClips(found.flatMap((g) => g.clips));
       setPlaced({});
@@ -545,7 +513,17 @@ export function App() {
         found.some((g) => g.clips.some((c) => c.id === f)) ? f : found[0]?.clips[0]?.id,
       );
     }
-  }, [view, episode, role, hasState, groupIncludeOther, setFocus, setPicked, setPlaced]);
+  }, [
+    view,
+    episode,
+    role,
+    workspaceKey,
+    groupIncludeOther,
+    setFocus,
+    setPicked,
+    setPlaced,
+    resetGroupsRegroup,
+  ]);
   const reload = () =>
     load().catch((e: Error) => {
       if (e !== STALE) showToast(e.message, true);
@@ -557,10 +535,11 @@ export function App() {
     /* Keep the same empty list when it is already empty, so React has nothing to draw again. */
     setClips((c) => (c.length ? [] : c));
     setGroups((g) => (g.length ? [] : g));
+    cancelGroupsRegroup();
     setPlaced((p) => (Object.keys(p).length ? {} : p));
     setIncoming((c) => (c.length ? [] : c));
     setMissedNext(null);
-  }, [view, episode, role]);
+  }, [view, episode, role, groupIncludeOther, cancelGroupsRegroup]);
   useEffect(() => {
     reload();
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- `load` changes exactly when the list must be fetched
@@ -591,7 +570,11 @@ export function App() {
     }
     if (view === "roles") return roleIds(laidOut, role, roleParts);
     if (view === "groups")
-      return groups.flatMap((g) => g.clips.filter((c) => !c.label).map((c) => c.id));
+      return groups.flatMap((g) =>
+        orderedGroupClips(g)
+          .filter((c) => !c.label)
+          .map((c) => c.id),
+      );
     return [];
   }, [view, clips, laidOut, parts, roleParts, role, groups, smartIds]);
   /* The open character's lines as an updated list holds them: the lines waiting outside joined, and the server's
@@ -610,7 +593,9 @@ export function App() {
     if ((view !== "scene" && view !== "roles") || listLoading) return null;
     const fresh =
       view === "scene"
-        ? clips.filter((c) => parts.has(partOf(c))).map((c) => c.id)
+        ? smartIds !== null
+          ? clips.filter((c) => WORK_PARTS.includes(partOf(c))).map((c) => c.id)
+          : clips.filter((c) => parts.has(partOf(c))).map((c) => c.id)
         : roleIds(roleFresh(), role, roleParts);
     const now = new Set(order);
     const next = new Set(fresh);
@@ -629,10 +614,49 @@ export function App() {
     const moved = order.filter((id) => next.has(id)).some((id, i) => id !== keptNext[i]);
     return join || leave || moved ? { join, leave } : null;
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- `roleFresh` reads only clips, incoming, missedNext and role
-  }, [placed, incoming, missedNext, view, clips, parts, role, roleParts, order, listLoading]);
+  }, [
+    placed,
+    incoming,
+    missedNext,
+    view,
+    clips,
+    parts,
+    role,
+    roleParts,
+    order,
+    listLoading,
+    smartIds,
+  ]);
   /* Lay the list out again with the new guesses. The open line stays open if it is still in the list, else the
      next one after it that is. */
   const loadHeld = () => {
+    if (view === "groups") {
+      applyPendingGroups(false);
+      return;
+    }
+    if (view === "scene" && smartIds !== null && episode) {
+      const before = order;
+      const at = focusNow.current ? before.indexOf(focusNow.current) : -1;
+      const seq = ++smartSeq.current;
+      const ep = episode;
+      setPlaced({});
+      setIncoming([]);
+      setMissedNext(null);
+      call<Clip[]>(`/api/active?episode=${encodeURIComponent(ep)}&limit=80`)
+        .then((list) => {
+          if (seq !== smartSeq.current || viewNow.current !== "scene" || episodeNow.current !== ep)
+            return;
+          const ids = list.map((c) => c.id);
+          setSmartIds(ids);
+          stableOrder.current = null;
+          if (focusNow.current && !ids.includes(focusNow.current)) {
+            const keep = new Set(ids);
+            setFocus(before.slice(at + 1).find((id) => keep.has(id)) ?? ids[0]);
+          }
+        })
+        .catch((e) => showToast(String(e), true));
+      return;
+    }
     const before = order;
     const at = focusNow.current ? before.indexOf(focusNow.current) : -1;
     const fresh = view === "roles" ? roleFresh() : clips;
@@ -658,14 +682,6 @@ export function App() {
   /* The message on screen speaks of changes waiting in the list. */
   const heldSaid = useRef(false);
   const heldKey = held ? `${held.join}|${held.leave}` : null;
-  /* "Auto" beside Update list: the list updates as soon as the machine guesses again. Kept on this machine. */
-  const [autoRefresh, setAutoRefreshState] = useState(
-    () => localStorage.getItem("auto-update") === "1",
-  );
-  const setAutoRefresh = (on: boolean) => {
-    localStorage.setItem("auto-update", on ? "1" : "0");
-    setAutoRefreshState(on);
-  };
   useEffect(() => {
     if (autoRefresh && held) {
       /* Update at once, and say what changed; there is nothing left to click. */
@@ -705,12 +721,15 @@ export function App() {
      an effect clears it only after the order is computed: labeling the first line recomputes the order, and the
      line just labeled disappears from the list. */
   const setParts = (next: Set<Part>) => {
+    smartSeq.current++;
+    setSmartIds(null);
     stableOrder.current = null;
     setPartsState(next);
   };
   const onlyWork = parts.size === WORK_PARTS.length && WORK_PARTS.every((p) => parts.has(p));
   /* F: only the lines still to do, and back to the parts ticked before. */
   const toggleOnlyWork = () => {
+    smartSeq.current++;
     setSmartIds(null);
     if (onlyWork) setParts(partsBefore.current);
     else {
@@ -719,14 +738,18 @@ export function App() {
     }
   };
   const toggleSmartOrder = () => {
+    const seq = ++smartSeq.current;
     if (smartIds !== null) {
       setSmartIds(null);
       stableOrder.current = null;
       return;
     }
     if (!episode) return;
-    call<Clip[]>(`/api/active?episode=${encodeURIComponent(episode)}&limit=80`)
+    const ep = episode;
+    call<Clip[]>(`/api/active?episode=${encodeURIComponent(ep)}&limit=80`)
       .then((list) => {
+        if (seq !== smartSeq.current || viewNow.current !== "scene" || episodeNow.current !== ep)
+          return;
         const ids = list.map((c) => c.id);
         setSmartIds(ids);
         stableOrder.current = null;
@@ -768,17 +791,22 @@ export function App() {
     /* The server makes the episode's whole copy in the background, and until it is ready first cuts the clips
        within a minute of this line, then on to the end of the episode. The answer says when the copy is ready.
        While J/K is held down to flip fast, only the line you stop on is sent. */
+    let cancelled = false;
     const wait = setTimeout(() => {
       const ep = byId[focus]?.episode;
       call<{ player?: { ready: boolean } }>("/api/prefetch", { clip: focus })
         .then((r) => {
-          if (ep && r.player?.ready) setCopies((c) => (c[ep] ? c : { ...c, [ep]: true }));
+          if (!cancelled && ep && r.player?.ready)
+            setCopies((c) => (c[ep] ? c : { ...c, [ep]: true }));
         })
         .catch(() => {});
     }, 300);
-    return () => clearTimeout(wait);
+    return () => {
+      cancelled = true;
+      clearTimeout(wait);
+    };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- only on moving to another line, not on every save
-  }, [focus, order, context]);
+  }, [focus, order, context, workspaceKey]);
 
   /* The Groups order only has unlabeled lines. When a labeled one is open, find next and previous by its place
      in the group. */
@@ -891,6 +919,7 @@ export function App() {
        unlabeled line next to it doesn't vanish with it, and undo puts things back exactly. Done in every view:
        with no groups loaded it changes nothing. */
     setGroups((gs) => gs.map((g) => ({ ...g, clips: g.clips.map((c) => updated[c.id] ?? c) })));
+    trackGroupsRegroup(result);
     const flashing = new Set(result.updated.map((c) => c.id));
     setFlashes(flashing);
     clearTimeout(flashTimer.current);
@@ -925,7 +954,7 @@ export function App() {
     }
   };
 
-  useWorkspaceSync(state?.revision, busy, (fresh, updated) => {
+  useWorkspaceSync(state?.workspace, state?.revision, busy, (fresh, updated) => {
     applyResult({ batch: null, updated, ripple: updated.length, state: fresh }, "");
   });
 
@@ -1046,6 +1075,21 @@ export function App() {
   });
 
   /* Take back chosen steps from the history list. */
+  const jumpToHistoryClip = (ep: string, clipId: string) => {
+    setSmartIds(null);
+    if (view === "scene" && episode === ep) {
+      const hit = clips.find((c) => c.id === clipId);
+      if (hit) {
+        const hitPart = partOf(hit);
+        if (!parts.has(hitPart)) setParts(new Set([...parts, hitPart]));
+        setFocus(hit.id);
+        return;
+      }
+    }
+    jumpClip.current = { episode: ep, id: clipId };
+    setEpisode(ep);
+    setView("scene");
+  };
   const revert = async (batches: number[], what: string) => {
     const result = await send("/api/revert", { batches }, what);
     goBack(result);
@@ -1064,6 +1108,10 @@ export function App() {
         return i === -1 ? Number.MAX_SAFE_INTEGER : i;
       };
       setFocus(back.sort((a, b) => rank(a) - rank(b))[0]);
+    } else if (result && clips.some((c) => /_f\d+$/.test(c.id))) {
+      /* Undoing or reverting a clip fork removes a clip from the workspace; reload the active
+         list so removed forks disappear immediately. */
+      void reloadNow.current();
     }
   };
 
@@ -1088,7 +1136,7 @@ export function App() {
       audio.src = media("audio", pick.id);
       audio.defaultPlaybackRate = speed;
       audio.playbackRate = speed;
-      audio.play().catch(() => {});
+      playWarm(audio);
       showToast(
         tr(`参考音：${name}「${pick.text || "…"}」`, `Reference: ${name} "${pick.text || "…"}"`),
       );
@@ -1323,132 +1371,6 @@ export function App() {
     refAudio.current?.pause();
   }, [focus]);
 
-  /* All shortcuts */
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (!state?.episodes.length || crop || renaming) return;
-      if (help || addOpen) {
-        if (e.key === "Escape") {
-          setHelp(false);
-          setAddOpen(false);
-        }
-        return;
-      }
-      /* The walk-through leaves every other key to the page, as it has the person use them. */
-      if (guide && e.key === "Escape") {
-        closeGuide();
-        return;
-      }
-      if (typing(e.target) || (e.ctrlKey && e.key !== "z") || e.metaKey || e.altKey) return;
-      const onInteractive =
-        e.target instanceof HTMLElement &&
-        !!e.target.closest(
-          "button, a, [role=button], [role=checkbox], [role=slider], input[type=checkbox]",
-        );
-      const k = e.key.toLowerCase();
-      /* Holding a key down repeats only moving between lines; a held Enter, digit or Z would label or undo a
-         whole run of lines. */
-      if (e.repeat && !["j", "k", "arrowdown", "arrowup"].includes(k)) {
-        e.preventDefault();
-        return;
-      }
-      const handled = () => e.preventDefault();
-      if (view === "export") {
-        if (e.key === "?") {
-          handled();
-          setHelp(true);
-        } else if (k === "g") {
-          handled();
-          setView("groups");
-        } else if (k === "s") {
-          handled();
-          setView("scene");
-        } else if (k === "o") {
-          handled();
-          setView("roles");
-        }
-        return;
-      }
-      const clip = now();
-      if (k === "j" || e.key === "ArrowDown") {
-        handled();
-        move(1);
-      } else if (k === "k" || e.key === "ArrowUp") {
-        handled();
-        move(-1);
-      } else if (e.key === " " && !onInteractive) {
-        handled();
-        replay();
-      } else if (e.key === "Enter" && e.shiftKey && view === "roles") {
-        handled();
-        confirmRest();
-      } else if (e.key === "Enter" && !onInteractive) {
-        handled();
-        accept();
-      } else if (/^(Digit|Numpad)[1-9]$/.test(e.code)) {
-        /* Read the digit from e.code: with Shift held, e.key is "!", "@" and so on. Shift + number is the same
-           character, low quality. */
-        const name = dock[Number(e.code.at(-1)) - 1];
-        if (name) {
-          handled();
-          pulse(e.shiftKey ? name + LOW_KEY : name);
-          assign(name, keyTargets(), e.shiftKey);
-        }
-      } else if (k === "q") {
-        handled();
-        pulse(OTHER);
-        assign(OTHER, keyTargets());
-      } else if (k === "x") {
-        handled();
-        pulse(IGNORED);
-        assign(IGNORED, keyTargets());
-      } else if (k === "n" && clip) {
-        handled();
-        pulse(NEW_KEY);
-        newRole(keyTargets());
-      } else if (e.key === "?") {
-        handled();
-        setHelp(true);
-      } else if (k === "z") {
-        handled();
-        pulse(UNDO_KEY);
-        undo();
-      } else if (e.key === "Backspace" || e.key === "Delete") {
-        handled();
-        clear();
-      } else if (k === "r" && clip?.guess.length && clip.guess[0].name !== OTHER) {
-        handled();
-        playRef(clip.guess[0].name);
-      } else if (k === "l" && current) {
-        handled();
-        nextContext();
-      } else if (k === "t" && clip) {
-        handled();
-        setTrimSignal((n) => n + 1);
-      } else if (k === "f" && view === "scene") {
-        handled();
-        toggleOnlyWork();
-      } else if (k === "p" && view === "roles") {
-        handled();
-        setPlaying(!playing);
-      } else if (k === "g") {
-        handled();
-        setView("groups");
-      } else if (k === "s") {
-        handled();
-        setView("scene");
-      } else if (k === "o") {
-        handled();
-        setView("roles");
-      } else if (k === "e") {
-        handled();
-        setView("export");
-      }
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
-
   /* The guide opens by itself once: the first time there are episodes but nothing is labeled. */
   const firstLook = !!state?.episodes.length && !state.model.labels;
   useEffect(() => {
@@ -1459,6 +1381,67 @@ export function App() {
     setGuide(false);
   };
 
+  const handleWorkspaceSwitched = (next: Summary) => {
+    workspaceNow.current = next.workspace;
+    revisionNow.current = next.revision;
+    loadSeq.current++;
+    smartSeq.current++;
+    cancelGroupsRegroup();
+    clearWaveformCache();
+    stableOrder.current = null;
+    dockOrder.current = [];
+    renamedTo.current.clear();
+    setState(next);
+    setClips([]);
+    setGroups([]);
+    setPicked({});
+    setPlaced({});
+    setIncoming([]);
+    setMissedNext(null);
+    setSmartIds(null);
+    setCopies({});
+    setRole(null);
+    setFocus(undefined);
+    setListFor(null);
+    const firstEp = next.episodes[0]?.name ?? null;
+    setEpisode(firstEp);
+    setView(firstEp && !next.roles.some((r) => r.confirmed > 0) ? "groups" : "scene");
+    const wsName = next.workspace.split(/[/\\]/).filter(Boolean).pop() ?? next.workspace;
+    showToast(tr(`已切换到工作区「${wsName}」`, `Switched to workspace "${wsName}"`));
+  };
+
+  useKeyboardShortcuts({
+    enabled: !!state?.episodes.length,
+    blocked: !!crop || renaming || workspacesOpen || updateOpen,
+    help,
+    addOpen,
+    guide,
+    view,
+    dock,
+    current,
+    playing,
+    now,
+    keyTargets,
+    setHelp,
+    setAddOpen,
+    closeGuide,
+    setView,
+    move,
+    replay,
+    confirmRest,
+    accept,
+    pulse,
+    assign,
+    newRole,
+    undo,
+    clear,
+    playRef,
+    nextContext,
+    triggerTrim: () => setTrimSignal((n) => n + 1),
+    toggleOnlyWork,
+    setPlaying,
+  });
+
   undoNow.current = undo;
   const [dockHeight, setDockHeight] = useState(0);
   const dockRef = useCallback((bar: HTMLElement | null) => {
@@ -1467,54 +1450,14 @@ export function App() {
     watch.observe(bar);
     return () => watch.disconnect();
   }, []);
-  /* Messages show above everything. At the bottom they would cover a dialog's buttons, so while one is open they
-     move to the top of the window. Otherwise they sit just above the bottom bar, whose height changes when its
-     chips wrap to a second row. */
-  const dialog = !!crop || renaming || help || addOpen || updateOpen;
+  /* Messages show above everything. At the bottom they would cover a modal dialog's buttons, so while one is open
+     they move to the top of the window. Top-bar popovers hang from the top, so they stay out of the bottom toast's
+     way. Otherwise toasts sit just above the bottom bar, whose height changes when its chips wrap to a second row. */
+  const dialog = !!crop || renaming || addOpen;
+  const anyOverlay = dialog || help || updateOpen || workspacesOpen;
 
   const isDemo = Boolean(state?.demo);
-  useEffect(() => {
-    if (!hasState || isDemo) return;
-    let alive = true;
-    const fetchUpdate = () => {
-      call<UpdateStatus>("/api/update")
-        .then((u) => {
-          if (alive) setUpdateStatus(u);
-        })
-        .catch(() => {});
-    };
-    fetchUpdate();
-    const timer = window.setTimeout(fetchUpdate, 3000);
-    return () => {
-      alive = false;
-      window.clearTimeout(timer);
-    };
-  }, [hasState, isDemo]);
-
-  const updatePhase = updateStatus?.phase;
-  useEffect(() => {
-    if (
-      !updatePhase ||
-      (updatePhase !== "checking" &&
-        updatePhase !== "downloading" &&
-        updatePhase !== "verifying" &&
-        updatePhase !== "applying")
-    ) {
-      return;
-    }
-    let alive = true;
-    const timer = window.setInterval(() => {
-      call<UpdateStatus>("/api/update")
-        .then((u) => {
-          if (alive) setUpdateStatus(u);
-        })
-        .catch(() => {});
-    }, 1000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [updatePhase]);
+  const { updateStatus, setUpdateStatus } = useUpdateStatus(hasState, isDemo);
   const toaster = (
     <Toaster
       theme={theme === "dark" ? "dark" : "light"}
@@ -1573,6 +1516,21 @@ export function App() {
       (counts.ignored || 0) || 1;
   const progress = { done: (counts.confirmed || 0) / total, auto: (counts.auto || 0) / total };
   const work = episodeInfo?.work ?? 0;
+  /* Groups covers all episodes, so aggregate confirmed / auto / work counts across the whole show. */
+  const allConfirmed = state.episodes.reduce((s, e) => s + (e.counts.confirmed || 0), 0);
+  const allAuto = state.episodes.reduce((s, e) => s + (e.counts.auto || 0), 0);
+  const allTotal =
+    state.episodes.reduce(
+      (s, e) =>
+        s +
+        Object.values(e.counts).reduce((a: number, b) => a + (b ?? 0), 0) -
+        (e.counts.skipped || 0) -
+        (e.counts.likely_low || 0) -
+        (e.counts.ignored || 0),
+      0,
+    ) || 1;
+  const allProgress = { done: allConfirmed / allTotal, auto: allAuto / allTotal };
+  const allWork = state.episodes.reduce((s, e) => s + e.work, 0);
   const showStage = view !== "export";
   const cropRole = crop ? roles[crop.name] : undefined;
 
@@ -1587,11 +1545,24 @@ export function App() {
         episode={episode}
         setEpisode={setEpisode}
         onAdd={state.demo ? undefined : () => setAddOpen(true)}
+        workspaces={
+          state.demo ? undefined : (
+            <WorkspaceSwitcher
+              open={workspacesOpen}
+              onOpenChange={setWorkspacesOpen}
+              workspaceName={
+                state.workspace.split(/[/\\]/).filter(Boolean).pop() ?? state.workspace
+              }
+              onSwitched={handleWorkspaceSwitched}
+              toast={showToast}
+            />
+          )
+        }
         unfinished={Object.keys(state.skipped || {}).length}
         view={view}
         setView={setView}
         work={work}
-        adding={addingState === "running" && !addOpen ? (adding?.episode ?? "") : null}
+        adding={adding?.state === "running" && !addOpen ? (adding?.episode ?? "") : null}
         onShowAdding={() => setAddOpen(true)}
         busy={busy}
         trainedOn={state.model.labels || 0}
@@ -1600,9 +1571,26 @@ export function App() {
         onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         onLanguage={switchLanguage}
         onGuide={() => setGuide(true)}
-        onHelp={() => setHelp(true)}
-        update={updateStatus}
-        onUpdate={state.demo ? undefined : () => setUpdateOpen(true)}
+        help={
+          <Help
+            open={help}
+            onOpenChange={setHelp}
+            onGuide={() => {
+              setHelp(false);
+              setGuide(true);
+            }}
+          />
+        }
+        updates={
+          state.demo ? undefined : (
+            <UpdateDialog
+              open={updateOpen}
+              onOpenChange={setUpdateOpen}
+              status={updateStatus}
+              onChange={setUpdateStatus}
+            />
+          )
+        }
       />
       {state.demo && (
         <div className="border-b bg-muted px-[18px] py-1.5 text-[13px] text-muted-foreground">
@@ -1663,8 +1651,7 @@ export function App() {
             onClear={clear}
             trimSignal={trimSignal}
             onClipEdited={(updatedClip, nextState) => {
-              revisionNow.current = nextState.revision;
-              setState(nextState);
+              acceptState(nextState);
               setClips((list) =>
                 list.map((c) =>
                   c.id === updatedClip.id
@@ -1696,6 +1683,53 @@ export function App() {
                 updatedClip.edited
                   ? tr("已保存精修", "Clip trim saved")
                   : tr("已还原原字幕切分", "Clip reset to original"),
+              );
+            }}
+            onClipForked={(forkedClip, nextState) => {
+              acceptState(nextState);
+              const parentId = current?.id;
+              setClips((prev) => {
+                if (prev.some((c) => c.id === forkedClip.id)) return prev;
+                const idx = parentId ? prev.findIndex((c) => c.id === parentId) : -1;
+                if (idx === -1) return [...prev, forkedClip];
+                return [...prev.slice(0, idx + 1), forkedClip, ...prev.slice(idx + 1)];
+              });
+              if (stableOrder.current && parentId) {
+                const idx = stableOrder.current.indexOf(parentId);
+                if (idx !== -1 && !stableOrder.current.includes(forkedClip.id)) {
+                  stableOrder.current = [
+                    ...stableOrder.current.slice(0, idx + 1),
+                    forkedClip.id,
+                    ...stableOrder.current.slice(idx + 1),
+                  ];
+                }
+              }
+              setGroups((gs) =>
+                gs.map((g) => {
+                  if (!parentId || g.clips.some((c) => c.id === forkedClip.id)) return g;
+                  const idx = g.clips.findIndex((c) => c.id === parentId);
+                  if (idx === -1) return g;
+                  const nextClips = [
+                    ...g.clips.slice(0, idx + 1),
+                    forkedClip,
+                    ...g.clips.slice(idx + 1),
+                  ];
+                  return {
+                    ...g,
+                    clips: nextClips,
+                    size: nextClips.length,
+                    seconds: Math.round(nextClips.reduce((s, x) => s + x.duration, 0) * 10) / 10,
+                  };
+                }),
+              );
+              setFocus(forkedClip.id);
+              showToast(
+                tr(
+                  "已复制片段，可分别精修两条的起止时间和文字",
+                  "Clip duplicated; trim each copy's boundaries and text separately",
+                ),
+                false,
+                true,
               );
             }}
             onError={(msg) => showToast(msg, true)}
@@ -1770,7 +1804,7 @@ export function App() {
           )}
           {view === "groups" && (
             <GroupsView
-              key={`${episode}-${groupIncludeOther ? 1 : 0}`}
+              key={`all-${groupIncludeOther ? 1 : 0}`}
               groups={groups}
               loading={groupsLoading}
               roles={roles}
@@ -1779,15 +1813,17 @@ export function App() {
               setFocus={pick}
               picked={picked}
               setPicked={setPicked}
-              episode={episode}
-              progress={progress}
-              work={work}
+              episode={null}
+              progress={allProgress}
+              work={allWork}
               includeOther={groupIncludeOther}
               onIncludeOther={setGroupIncludeOther}
               onGo={setView}
             />
           )}
-          {view === "export" && <ExportView state={state} setState={setState} toast={showToast} />}
+          {view === "export" && (
+            <ExportView state={state} setState={acceptState} toast={showToast} />
+          )}
         </main>
       </div>
 
@@ -1807,12 +1843,18 @@ export function App() {
           onNew={() => current && newRole(keyTargets())}
           canUndo={!!state.can_undo}
           onUndo={undo}
-          canRefresh={!!held}
+          canRefresh={view === "groups" ? hasPendingGroups : !!held}
           autoRefresh={autoRefresh}
           setAutoRefresh={setAutoRefresh}
           onRefresh={loadHeld}
           history={
-            <History roles={roles} labelText={labelText} version={state} onRevert={revert} />
+            <History
+              roles={roles}
+              labelText={labelText}
+              version={state}
+              onRevert={revert}
+              onJump={jumpToHistoryClip}
+            />
           }
           flash={flash}
         />
@@ -1843,23 +1885,15 @@ export function App() {
           onClose={() => setRenaming(false)}
         />
       )}
-      {help && (
-        <Help
-          onClose={() => setHelp(false)}
-          onGuide={() => {
-            setHelp(false);
-            setGuide(true);
-          }}
-        />
-      )}
       {guide && (
         <Guide
+          minLabels={state.model.min_labels}
           progress={{
             ticked: Object.values(picked).reduce((n, ids) => n + (ids?.size ?? 0), 0),
             targets: state.roles.filter((r) => r.target).length,
           }}
           demo={!!state.demo}
-          hidden={dialog}
+          hidden={anyOverlay}
           setView={setView}
           onLanguage={pickLanguage}
           onClose={(finished) => {
@@ -1869,13 +1903,6 @@ export function App() {
         />
       )}
       {addOpen && <AddDialog onClose={() => setAddOpen(false)} {...addProps} />}
-      {updateOpen && updateStatus && (
-        <UpdateDialog
-          status={updateStatus}
-          onChange={setUpdateStatus}
-          onClose={() => setUpdateOpen(false)}
-        />
-      )}
       {toaster}
     </div>
   );

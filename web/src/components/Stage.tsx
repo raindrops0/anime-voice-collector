@@ -24,7 +24,17 @@ import {
 import { pct } from "../format";
 import { tr } from "../language";
 import { needsText } from "../purpose";
-import { CONTEXTS, playLog, releaseMedia, SPEEDS, type Player, type Sound } from "../playback";
+import {
+  attachWarmAudio,
+  AUDIO_PREROLL,
+  CONTEXTS,
+  playLog,
+  playWarm,
+  releaseMedia,
+  SPEEDS,
+  type Player,
+  type Sound,
+} from "../playback";
 import { EpisodePlayer } from "./EpisodePlayer";
 import { WaveformTimeline } from "./WaveformTimeline";
 import { Avatar } from "./Avatar";
@@ -97,6 +107,7 @@ interface StageProps {
   onClear: () => void;
   trimSignal: number;
   onClipEdited: (clip: Clip, state: Summary) => void;
+  onClipForked?: (clip: Clip, state: Summary) => void;
   onError: (msg: string) => void;
   context: number;
   setContext: (context: number) => void;
@@ -133,6 +144,7 @@ export function Stage({
   onClear,
   trimSignal,
   onClipEdited,
+  onClipForked,
   onError,
   context,
   setContext,
@@ -258,6 +270,14 @@ export function Stage({
     [clip, setDraftRange],
   );
   const hasDraftRange = !!activeRange;
+  const audioOnlyCut = !fromCopy && !hasVideo;
+  const cutTargetTime = useCallback(
+    (episodeTime: number) => {
+      const rel = Math.max(0, episodeTime - clipOrigin);
+      return audioOnlyCut && rel > 0 ? rel + AUDIO_PREROLL : rel;
+    },
+    [audioOnlyCut, clipOrigin],
+  );
   useEffect(() => {
     cutEndedAt.current = null;
     if (fromCopy) return;
@@ -266,7 +286,7 @@ export function Stage({
         const p = mediaRef.current;
         if (!p) return;
         cutEndedAt.current = null;
-        const target = Math.max(0, playStart - clipOrigin);
+        const target = cutTargetTime(playStart);
         if (p instanceof HTMLAudioElement && p.playbackRate !== 1) p.playbackRate = 1;
         p.currentTime = Number.isFinite(p.duration)
           ? Math.min(target, Math.max(0, p.duration - 0.01))
@@ -275,7 +295,8 @@ export function Stage({
           p.defaultPlaybackRate = speed;
           p.playbackRate = speed;
         }
-        p.play().catch(() => {});
+        if (p instanceof HTMLVideoElement) p.play().catch(() => {});
+        else playWarm(p);
       },
       pause: () => mediaRef.current?.pause(),
       frame: () => (mediaRef.current instanceof HTMLVideoElement ? mediaRef.current : null),
@@ -291,8 +312,10 @@ export function Stage({
           sound === "vocals" &&
           a &&
           a.readyState >= HTMLMediaElement.HAVE_METADATA
-            ? Math.max(0, clip.start - mediaContext) + a.currentTime
-            : clipOrigin + p.currentTime;
+            ? Math.max(0, clip.start - mediaContext) + Math.max(0, a.currentTime - AUDIO_PREROLL)
+            : audioOnlyCut
+              ? clipOrigin + Math.max(0, p.currentTime - AUDIO_PREROLL)
+              : clipOrigin + p.currentTime;
         return hasDraftRange ? raw : Math.min(playEnd, raw);
       },
       seek: (episodeTime: number, play = false) => {
@@ -310,13 +333,18 @@ export function Stage({
           pendingCutSeek.current = { time: episodeTime, play };
           return;
         }
-        const rel = Math.max(0, episodeTime - clipOrigin);
+        const rel = cutTargetTime(episodeTime);
         p.currentTime = Number.isFinite(p.duration)
           ? Math.min(rel, Math.max(0, p.duration - 0.01))
           : rel;
-        if (play) p.play().catch(() => {});
-        else p.pause();
+        if (play) {
+          if (p instanceof HTMLVideoElement) p.play().catch(() => {});
+          else playWarm(p);
+        } else p.pause();
       },
+    };
+    return () => {
+      playerRef.current = null;
     };
   }, [
     fromCopy,
@@ -330,6 +358,8 @@ export function Stage({
     sound,
     mediaContext,
     hasDraftRange,
+    audioOnlyCut,
+    cutTargetTime,
   ]);
   const cutEndedAt = useRef<number | null>(null);
   /* In per-clip mode with an active draft range (e.g. using the ±5s context cut), stop cleanly at playEnd. */
@@ -338,7 +368,12 @@ export function Stage({
     let frame = 0;
     const watch = () => {
       const p = mediaRef.current;
-      if (p && !p.paused && clipOrigin + p.currentTime >= playEnd - 0.02) {
+      const elapsed = p
+        ? audioOnlyCut
+          ? Math.max(0, p.currentTime - AUDIO_PREROLL)
+          : p.currentTime
+        : 0;
+      if (p && !p.paused && clipOrigin + elapsed >= playEnd - 0.02) {
         cutEndedAt.current = playEnd;
         p.pause();
         audioRef.current?.pause();
@@ -347,7 +382,7 @@ export function Stage({
     };
     frame = requestAnimationFrame(watch);
     return () => cancelAnimationFrame(frame);
-  }, [fromCopy, hasDraftRange, clipOrigin, playEnd]);
+  }, [fromCopy, hasDraftRange, audioOnlyCut, clipOrigin, playEnd]);
 
   useEffect(() => {
     cutEndedAt.current = null;
@@ -379,14 +414,16 @@ export function Stage({
     const req = pendingCutSeek.current;
     if (req) {
       pendingCutSeek.current = null;
-      const rel = Math.max(0, req.time - clipOrigin);
+      const rel = cutTargetTime(req.time);
       p.currentTime = Number.isFinite(p.duration)
         ? Math.min(rel, Math.max(0, p.duration - 0.01))
         : rel;
-      if (req.play) p.play().catch(() => {});
-      else p.pause();
+      if (req.play) {
+        if (p instanceof HTMLVideoElement) p.play().catch(() => {});
+        else playWarm(p);
+      } else p.pause();
     } else if (needsWiderCut) {
-      const rel = Math.max(0, playStart - clipOrigin);
+      const rel = cutTargetTime(playStart);
       p.currentTime = Number.isFinite(p.duration)
         ? Math.min(rel, Math.max(0, p.duration - 0.01))
         : rel;
@@ -403,7 +440,8 @@ export function Stage({
       return;
     }
     const start = () => {
-      const target = Math.max(0, picture.currentTime - lead);
+      const raw = Math.max(0, picture.currentTime - lead);
+      const target = raw <= 0.02 ? 0 : raw + AUDIO_PREROLL;
       /* Never yank currentTime or playbackRate on an already-playing audio element unless
          this came from an explicit seek or drift exceeds 0.25 s; mid-playback seeks pop. */
       if (
@@ -423,7 +461,7 @@ export function Stage({
         voice.playbackRate = speed;
       }
       playLog("sound on", picture.currentTime, lead);
-      voice.play().catch(() => {});
+      playWarm(voice);
     };
     if (at >= 0) start();
     else {
@@ -541,12 +579,20 @@ export function Stage({
               ref={(el) => {
                 audioRef.current = el;
                 mediaRef.current = el;
+                if (el) attachWarmAudio(el);
               }}
               key={cutKey}
               src={media("audio", clip.id, mediaContext, fresh, cutVersion)}
-              autoPlay
+              autoPlay={speed === 1}
               onLoadedMetadata={(e) => applyPendingCutSeek(e.currentTarget)}
               onCanPlay={ready}
+              onCanPlayThrough={(e) => {
+                if (speed !== 1 && e.currentTarget.paused && cutEndedAt.current === null) {
+                  e.currentTarget.defaultPlaybackRate = speed;
+                  e.currentTarget.playbackRate = speed;
+                  playWarm(e.currentTarget);
+                }
+              }}
               onError={(e) => {
                 if (e.currentTarget.getAttribute("src")) fail("audio");
               }}
@@ -678,6 +724,7 @@ export function Stage({
         toggleSignal={trimSignal}
         onDraftRange={handleDraftRange}
         onSaved={onClipEdited}
+        onForked={onClipForked}
         onError={onError}
       />
       <div className="mx-0.5 mt-2.5 mb-1 min-h-7 text-[19px] leading-normal">

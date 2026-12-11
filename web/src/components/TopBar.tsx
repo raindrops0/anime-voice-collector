@@ -1,12 +1,5 @@
 import { cn } from "cn";
-import {
-  ArrowUpCircleIcon,
-  ChevronDownIcon,
-  DownloadIcon,
-  MoonIcon,
-  PlusIcon,
-  SunIcon,
-} from "lucide-react";
+import { ChevronDownIcon, DownloadIcon, MoonIcon, PlusIcon, SunIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -18,9 +11,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
-import type { UpdateStatus } from "../api";
 import { lines, many, tr } from "../language";
 import { TODO_COUNT } from "../looks";
 import { withKeys } from "./Keys";
@@ -30,26 +21,26 @@ import { Tip } from "./Tip";
 /* Characters has no episode picker beside it; its hint says why. */
 const allHint = () =>
   tr(
-    "看的是全部集数，不受左边选的集影响。",
-    "Covers all episodes, whatever episode is picked on the left. ",
+    "看的是全部集数，不受左边选的集影响",
+    "Covers all episodes, whatever episode is picked on the left",
   );
 
 /* The tab says "Groups"; its hint says who made them. */
 const groupsHint = () =>
   tr(
-    "按声纹自动聚类，同组中仍可能混入其他说话人。",
-    "Groups the machine made by itself, by voice; a group may mix people. ",
+    "跨全部集数按声纹自动聚类，同组中仍可能混入其他说话人。",
+    "Groups across all episodes by voice; a group may mix people. ",
   );
 
 export type View = "groups" | "scene" | "roles" | "export";
 
-/* Groups and Scenes show the episode picked in the same box; Characters covers all episodes. Export is not a way of
+/* Scenes shows the episode picked in the same box; Groups and Characters cover all episodes. Export is not a way of
    looking at the lines but a thing to do with them, so it is a button on the right, away from the tabs. */
-const EPISODE_VIEWS = (): [View, string, string][] => [
+const EPISODE_VIEWS = (): [View, string, string][] => [["scene", tr("场景", "Scenes"), "S"]];
+const ALL_VIEWS = (): [View, string, string][] => [
   ["groups", tr("分组", "Groups"), "G"],
-  ["scene", tr("场景", "Scenes"), "S"],
+  ["roles", tr("角色", "Characters"), "O"],
 ];
-const ALL_VIEWS = (): [View, string, string][] => [["roles", tr("角色", "Characters"), "O"]];
 
 interface TopBarProps {
   episodes: string[];
@@ -59,6 +50,8 @@ interface TopBarProps {
   setEpisode: (name: string) => void;
   /* Left out in the online demo, which cannot add episodes. */
   onAdd?: () => void;
+  /* Workspace switcher popover button (omitted in online demo). */
+  workspaces?: ReactNode;
   /* How many episodes were left unfinished, shown beside "Add an episode". */
   unfinished: number;
   view: View;
@@ -78,9 +71,10 @@ interface TopBarProps {
   onTheme: () => void;
   onLanguage: () => void;
   onGuide: () => void;
-  onHelp: () => void;
-  update?: UpdateStatus | null;
-  onUpdate?: () => void;
+  /* Keyboard shortcuts popover button. */
+  help: ReactNode;
+  /* Updates popover button (omitted in online demo). */
+  updates?: ReactNode;
 }
 
 /* A box of view tabs, in the look of shadcn's tabs. They stay plain buttons: each one only switches the view. */
@@ -122,7 +116,7 @@ export function TopBar(p: TopBarProps) {
         text={withKeys(
           (v === "groups" ? groupsHint() : "") +
             tr(`快捷键 [${key}]`, `Shortcut [${key}]`) +
-            (v === "roles" ? allHint() : "") +
+            (v === "roles" || v === "groups" ? tr(`。${allHint()}`, `. ${allHint()}`) : "") +
             (v === "scene" ? workHint : v === "roles" ? checkHint : ""),
         )}
       >
@@ -160,16 +154,17 @@ export function TopBar(p: TopBarProps) {
         </svg>
         <span className="max-[860px]:hidden">avoc</span>
       </div>
+      {p.workspaces}
       <TabBox>
         <DropdownMenu>
           <Tip
             text={
-              /* Only Characters and Export need a word on what the picker changes. */
+              /* Only Groups, Characters, and Export need a word on what the picker changes. */
               perEpisode
                 ? undefined
                 : tr(
-                    "「角色」和「导出」包括全部集数，换集只影响「分组」和「场景」",
-                    "Characters and Export cover all episodes; switching only changes Groups and Scenes",
+                    "「分组」「角色」和「导出」包括全部集数，换集只影响「场景」",
+                    "Groups, Characters, and Export cover all episodes; switching only changes Scenes",
                   )
             }
           >
@@ -260,49 +255,7 @@ export function TopBar(p: TopBarProps) {
         </Button>
       </Tip>
       <LanguageButton onSwitch={p.onLanguage} />
-      {p.onUpdate &&
-        (() => {
-          const hasNew = Boolean(
-            p.update &&
-            p.update.available &&
-            p.update.latest &&
-            p.update.latest.version !== p.update.skipped_version,
-          );
-          const tipText = hasNew
-            ? tr(
-                `发现新版本 v${p.update?.latest?.version}，点击查看或更新`,
-                `New version v${p.update?.latest?.version} available. Click to view or update`,
-              )
-            : tr(
-                `版本与更新（当前 v${p.update?.current_version ?? ""}）`,
-                `Updates (current v${p.update?.current_version ?? ""})`,
-              );
-          return (
-            <Tip text={tipText}>
-              {hasNew ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="flex-none border-primary/40 bg-primary/10 text-primary hover:bg-primary/15"
-                  onClick={p.onUpdate}
-                >
-                  <ArrowUpCircleIcon />
-                  <span>v{p.update?.latest?.version}</span>
-                </Button>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="flex-none"
-                  onClick={p.onUpdate}
-                  aria-label={tipText}
-                >
-                  <ArrowUpCircleIcon />
-                </Button>
-              )}
-            </Tip>
-          );
-        })()}
+      {p.updates}
       <Tip text={themeText}>
         <Button
           variant="ghost"
@@ -330,17 +283,7 @@ export function TopBar(p: TopBarProps) {
           {tr("指南", "Guide")}
         </Button>
       </Tip>
-      <Tip text={tr("全部快捷键", "All shortcuts")}>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="flex-none"
-          onClick={p.onHelp}
-          aria-label={tr("全部快捷键", "All shortcuts")}
-        >
-          <Kbd>?</Kbd>
-        </Button>
-      </Tip>
+      {p.help}
     </header>
   );
 }

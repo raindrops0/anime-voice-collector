@@ -50,7 +50,7 @@ Press **S**. Every line of the episode is listed in order, with the video playin
 - **Shift** + number marks the line as that target but low quality, for heavy background sound or two people at once. Such lines are never exported.
 - **X** sets aside a line nobody can tell; **L** plays more of the scene around it.
 
-Once a target has 10 confirmed lines and a few others are labeled "Not a target", the machine starts guessing. Each label retrains it in a moment ([Scenes](../features/scenes.md)).
+Once a target has 5 confirmed lines and a few others are labeled "Not a target", the machine starts guessing. Each label retrains it in a moment ([Scenes](../features/scenes.md)).
 
 ## 5. Check each character in Characters
 

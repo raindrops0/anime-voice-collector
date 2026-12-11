@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -137,6 +138,34 @@ def test_cluster_mutual_knn_separates_three_speakers_cleanly() -> None:
     for g in groups:
         speakers = {r // 15 for r in g}
         assert len(speakers) == 1
+
+
+def test_cluster_mutual_knn_merges_same_speaker_islands_without_false_merges() -> None:
+    rng = np.random.default_rng(7)
+    d = 24
+    # Speaker 0 has a main core (25 clips) plus a 4-clip mood island ~0.72 cosine from the core,
+    # while Speaker 1 is orthogonal (~0.0 cosine). With k=6, the island is disconnected in the
+    # raw mutual-kNN graph, and average-pairwise post-merging reunites it cleanly without touching
+    # Speaker 1.
+    v0 = np.eye(d)[0]
+    v0_alt = 0.72 * np.eye(d)[0] + np.sqrt(1.0 - 0.72**2) * np.eye(d)[2]
+    v1 = np.eye(d)[1]
+    s0_core = _unit_cluster(rng, v0, 25, noise=0.05)
+    s0_island = _unit_cluster(rng, v0_alt, 4, noise=0.03)
+    s1 = _unit_cluster(rng, v1, 15, noise=0.05)
+    feats = np.vstack([s0_core, s0_island, s1])
+    raw = cluster_mutual_knn(
+        feats, list(range(len(feats))), k=6, min_similarity=0.58, merge_similarity=0.0
+    )
+    merged = cluster_mutual_knn(
+        feats, list(range(len(feats))), k=6, min_similarity=0.58, merge_similarity=0.48
+    )
+    assert len(raw) >= 3
+    assert len(merged) == 2
+    assert sum(len(g) for g in merged) == sum(len(g) for g in raw)
+    for g in merged:
+        is_s1 = {r >= 29 for r in g}
+        assert len(is_s1) == 1
 
 
 def test_split_turn_acoustically_snaps_to_true_silence_valley() -> None:
@@ -294,3 +323,326 @@ def test_end_to_end_mil_learns_localized_burst_without_threshold_shift() -> None
     # Clean clips stay well below 0.5; single-window dirty clips score well above 0.5.
     assert float(va_probs[~va_y].max()) < 0.45
     assert float(va_probs[va_y].min()) > 0.65
+
+
+def test_post_diffusion_temperature_and_adaptive_kernel_lambda() -> None:
+    from avoc.model import adaptive_kernel_lambda
+
+    assert adaptive_kernel_lambda(10) == 0.25
+    assert adaptive_kernel_lambda(500) == 0.06
+    assert adaptive_kernel_lambda(10) > adaptive_kernel_lambda(200) > adaptive_kernel_lambda(500)
+
+    rng = np.random.default_rng(19)
+    d = 32
+    a = _unit_cluster(rng, np.eye(d)[0], 20, noise=0.12)
+    b = _unit_cluster(rng, np.eye(d)[1], 20, noise=0.12)
+    feats = np.vstack([a, b])
+    graph = build_affinity_graph(feats, k=6)
+    rows = list(range(15)) + list(range(20, 35))
+    choices = np.zeros((len(rows), 2), dtype=bool)
+    choices[:15, 0] = True
+    choices[15:, 1] = True
+    temp = calibrate_temperature(
+        feats[rows],
+        choices,
+        all_features=feats,
+        train_rows=rows,
+        graph=graph,
+        diffusion_alpha=0.65,
+        diffusion_steps=15,
+        kernel_weight=0.4,
+    )
+    assert np.isfinite(temp) and 0.08 <= temp <= 5.0
+
+
+def test_split_turn_acoustically_uses_spectral_change_on_seamless_turn() -> None:
+    """When two speakers latch with no silence valley, spectral cosine jump finds the switch."""
+    rate = 16_000
+    t = np.arange(int(4.0 * rate)) / rate
+    # Constant amplitude throughout (no silence valley!), sharp timbre change at 2.35 s.
+    low_voice = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.15 * np.sin(2 * np.pi * 440 * t)
+    high_voice = 0.2 * np.sin(2 * np.pi * 1200 * t) + 0.15 * np.sin(2 * np.pi * 2400 * t)
+    switch = int(2.35 * rate)
+    audio = np.concatenate([low_voice[:switch], high_voice[switch:]]).astype(np.float32)
+
+    parts = split_turn_acoustically(audio, rate, 0.0, 4.0, [5.0, 5.0])
+    assert len(parts) == 2
+    assert abs(parts[0][1] - 2.35) < 0.12
+
+
+def test_detect_workspace_models_prefers_frontier_for_new_and_preserves_legacy(
+    tmp_path: Path,
+) -> None:
+    from avoc.settings import DEFAULT_MODELS, FRONTIER_MODELS
+    from avoc.workspace import detect_workspace_models
+
+    # Brand-new workspace defaults to FRONTIER_MODELS.
+    assert detect_workspace_models(tmp_path) == FRONTIER_MODELS
+
+    # Legacy workspace with DEFAULT_MODELS caches stays on DEFAULT_MODELS.
+    ep = tmp_path / "episodes" / "ep01"
+    ep.mkdir(parents=True, exist_ok=True)
+    (ep / "episode.json").write_text("{}", encoding="utf-8")
+    for m in DEFAULT_MODELS:
+        p = ep / "embeddings" / m / "vectors.npy"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"stub")
+    assert detect_workspace_models(tmp_path) == DEFAULT_MODELS
+
+
+def test_pick_cluster_representatives_selects_medoid_and_farthest_boundary() -> None:
+    from avoc.active import pick_cluster_representatives
+
+    # 5 vectors: 0,1,2 tightly near [1,0], 3 slightly below, 4 farthest boundary [0.7, 0.7]
+    feats = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.99, 0.05, 0.0],
+            [0.99, -0.05, 0.0],
+            [0.98, -0.15, 0.0],
+            [0.70, 0.71, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    reps = pick_cluster_representatives(feats, [0, 1, 2, 3, 4], count=3)
+    assert len(reps) == 3
+    assert reps[0] in (0, 1, 2)  # medoid near centroid
+    assert reps[1] == 4  # farthest boundary clip for purity check
+
+
+def test_open_set_density_ratio_reduces_unseen_speaker_target_confidence() -> None:
+    rng = np.random.default_rng(29)
+    d = 32
+    target_a = _unit_cluster(rng, np.eye(d)[0], 20, noise=0.05)
+    other_b = _unit_cluster(rng, np.eye(d)[1], 20, noise=0.05)
+    # Unseen character sitting in an orthogonal direction far from target_a
+    unseen = _unit_cluster(rng, np.eye(d)[10], 5, noise=0.03)
+    feats = np.vstack([target_a, other_b, unseen])
+    answers = {i: frozenset({"A"}) for i in range(15)} | {
+        i: frozenset({OTHER}) for i in range(20, 35)
+    }
+    plain = train_and_predict(feats, ["A"], answers, {}, min_labels=5, kernel_weight=0.4)
+    open_set = train_and_predict(
+        feats, ["A"], answers, {}, min_labels=5, kernel_weight=0.4, open_set_weight=0.5
+    )
+    # Unseen speaker's probability of being target A is strictly lower with open-set density ratio.
+    assert open_set.guesses[40].p("A") < plain.guesses[40].p("A")
+
+
+def test_whiten_and_adapt_subspace_compress_nuisance_and_separate_targets() -> None:
+    from avoc.model import adapt_subspace, whiten_features
+
+    rng = np.random.default_rng(41)
+    d = 24
+    # Two close targets sharing a large nuisance axis (dim 0: e.g. emotion/channel drift)
+    # and differing mainly on dim 1.
+    n_per = 25
+    nuisance = rng.normal(0.0, 1.2, size=(2 * n_per, 1))
+    a = np.zeros((n_per, d), dtype=np.float32)
+    b = np.zeros((n_per, d), dtype=np.float32)
+    a[:, 0:1] = nuisance[:n_per]
+    b[:, 0:1] = nuisance[n_per:]
+    a[:, 1] = 0.6 + rng.normal(0.0, 0.05, size=n_per)
+    b[:, 1] = -0.6 + rng.normal(0.0, 0.05, size=n_per)
+    a[:, 2] = 1.0
+    b[:, 2] = 1.0
+    feats = np.vstack([a, b])
+    feats /= np.linalg.norm(feats, axis=1, keepdims=True)
+
+    whitened = whiten_features(feats, power=0.25, shrink=0.05)
+    assert whitened.shape == feats.shape
+    assert np.allclose(np.linalg.norm(whitened, axis=1), 1.0, atol=1e-4)
+
+    class_rows = {"A": list(range(n_per)), "B": list(range(n_per, 2 * n_per))}
+    adapted = adapt_subspace(whitened, class_rows, lam=0.05, between_boost=0.3)
+    assert adapted.shape == feats.shape
+    assert np.allclose(np.linalg.norm(adapted, axis=1), 1.0, atol=1e-4)
+
+    # Fisher-adapted space must increase margin (within-class sim minus between-class sim).
+    raw_within = float((feats[:n_per] @ feats[:n_per].T).mean())
+    raw_between = float((feats[:n_per] @ feats[n_per:].T).mean())
+    ad_within = float((adapted[:n_per] @ adapted[:n_per].T).mean())
+    ad_between = float((adapted[:n_per] @ adapted[n_per:].T).mean())
+    assert (ad_within - ad_between) > (raw_within - raw_between) + 0.1
+
+    # Degenerate empty / single-item class dict must fall back safely without NaNs.
+    safe = adapt_subspace(feats[:5], {"A": [0]})
+    assert np.all(np.isfinite(safe))
+
+
+def test_select_by_purity_budget_monotonic_prefix_and_floor() -> None:
+    from avoc.model import select_by_purity_budget
+
+    scored = [
+        ("c1", 0.999),
+        ("c2", 0.995),
+        ("c3", 0.980),
+        ("c4", 0.900),
+        ("c5", 0.550),  # below AUTO_CONFIDENCE floor (0.6)
+    ]
+    # Strict 0.995: only clips with p >= 0.995 pass (easy clips never subsidize lower-p tail clips).
+    strict = select_by_purity_budget(scored, 0.995)
+    assert [x[0] for x in strict] == ["c1", "c2"]
+
+    # Balanced 0.99: clips with p >= 0.99 pass; 0.980 is excluded.
+    balanced = select_by_purity_budget(scored, 0.99)
+    assert [x[0] for x in balanced] == ["c1", "c2"]
+
+    # High recall 0.97: includes 0.980, excludes 0.900.
+    recall = select_by_purity_budget(scored, 0.97)
+    assert [x[0] for x in recall] == ["c1", "c2", "c3"]
+
+    # Loose 0.90 still respects the 0.6 floor, excluding c5 (0.55).
+    loose = select_by_purity_budget(scored, 0.90)
+    assert [x[0] for x in loose] == ["c1", "c2", "c3", "c4"]
+
+    # Unreachable purity target returns empty rather than violating the guarantee.
+    impossible = select_by_purity_budget([("a", 0.92), ("b", 0.91)], 0.99)
+    assert impossible == []
+
+
+def test_quality_calibrate_corrects_balanced_prior_inflation() -> None:
+    from scipy.special import expit
+
+    from avoc.quality import calibrate, fit, logits
+
+    rng = np.random.default_rng(7)
+    # 15% low quality, 85% clean with overlapping Gaussian distributions.
+    n_clean, n_low = 170, 30
+    d = 16
+    x_clean = rng.normal(0.0, 1.0, (n_clean, d))
+    x_low = rng.normal(0.0, 1.0, (n_low, d))
+    x_low[:, 0] += 2.2
+    x = np.vstack([x_clean, x_low])
+    y = np.array([0] * n_clean + [1] * n_low)
+
+    # Fewer than 10 labels keeps identity calibration.
+    assert calibrate(x[:8], y[:8]) == (1.0, 0.0)
+    # Enough total labels but < 5 in minority class returns Beta-smoothed prior shift.
+    a_small, b_small = calibrate(x[:20], y[:20])
+    assert a_small == 1.0 and b_small < 0.0
+
+    model = fit(x, y)
+    a, b = calibrate(x, y, full_model=model)
+    assert b < 0.0
+
+    # On held-out test data from the same distribution, calibration cuts clean FPR at 0.5.
+    xt_clean = rng.normal(0.0, 1.0, (400, d))
+    raw_p = expit(logits(model, xt_clean))
+    cal_p = expit(a * logits(model, xt_clean) + b)
+    assert float((cal_p >= 0.5).mean()) < float((raw_p >= 0.5).mean())
+
+
+def test_active_learning_asymmetric_target_risk_and_whiten_edge_cases() -> None:
+    from avoc.model import Guess, whiten_features
+
+    # Top-1 target clip should score higher than top-1 non-target clip with identical margin.
+    guesses = {
+        0: Guess(
+            names=("Hero", "__other__"), probabilities=(0.6, 0.4), similarity=0.8, familiar=True
+        ),
+        1: Guess(
+            names=("__other__", "Hero"), probabilities=(0.6, 0.4), similarity=0.8, familiar=True
+        ),
+        2: Guess(
+            names=("__other__", "Hero"), probabilities=(0.9, 0.1), similarity=0.8, familiar=True
+        ),
+    }
+    ranked = dict(active_learning_order(guesses, None, [0, 1, 2], other_name="__other__"))
+    assert ranked[0] > ranked[1] > ranked[2]
+
+    # whiten_features handles 1D and empty inputs without crashing.
+    empty = whiten_features(np.zeros((0, 4), dtype=np.float32))
+    assert empty.shape == (0, 4)
+    one_d = whiten_features(np.array([1.0, 2.0, 3.0], dtype=np.float32))
+    assert one_d.shape == (3,)
+
+
+def test_fork_inherits_unmutated_parent_and_short_fork_leaves_no_orphan_row(
+    tmp_path: Path,
+) -> None:
+    from avoc.edit_features import EditedFeatures, apply_overrides, save_cached
+    from avoc.workspace import Clip, Workspace
+
+    parent = Clip(
+        id="ep01_0001",
+        episode="ep01",
+        start=1.0,
+        end=4.0,
+        line_start=1.0,
+        line_end=4.0,
+        text="hello",
+        display="",
+        scene=0,
+        overlap=False,
+        row=0,
+    )
+    orig_feat = np.array([[1.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    orig_grp = np.array([[1.0, 0.0]], dtype=np.float32)
+    orig_q = np.array([[0.5, 0.5]], dtype=np.float32)
+    ws = Workspace(
+        root=tmp_path,
+        episodes={"ep01": {"name": "ep01"}},
+        clips=[parent],
+        features=orig_feat,
+        grouping=orig_grp,
+        models=("m1",),
+        skipped=set(),
+        spoken={"ep01": "ja"},
+        quality=orig_q,
+        quality_rows={"ep01_0001": 0},
+        quality_windows=None,
+        quality_window_rows={"ep01_0001": 0},
+        quality_missing=set(),
+    )
+    labels_dir = tmp_path / "labels"
+    labels_dir.mkdir()
+    # Pre-populate edited cache for the parent clip with completely different features.
+    save_cached(
+        labels_dir,
+        "ep01_0001",
+        1.2,
+        3.8,
+        ("m1",),
+        "m1",
+        EditedFeatures(
+            too_short=False,
+            features=np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+            grouping=np.array([0.0, 1.0], dtype=np.float32),
+            quality=np.array([9.0, 9.0], dtype=np.float32),
+        ),
+    )
+
+    edits = {
+        "ep01_0001": {"start": 1.2, "end": 3.8, "text": None},
+        "ep01_0001_f2": {"start": 1.0, "end": 1.2, "text": None},  # < MIN_SECONDS (0.5s)
+    }
+    forks = {
+        "ep01_0001_f1": "ep01_0001",
+        "ep01_0001_f2": "ep01_0001",
+    }
+    updated, missing = apply_overrides(ws, edits, labels_dir, ("m1",), "m1", forks=forks)
+    assert missing == []
+    # Only parent (row 0) + unedited fork f1 (row 1); short fork f2 must NOT allocate an orphan row.
+    assert len(updated.features) == 2
+    assert updated.by_id["ep01_0001"].row == 0
+    assert updated.by_id["ep01_0001_f1"].row == 1
+    assert updated.by_id["ep01_0001_f2"].row is None
+    # Unedited fork f1 must keep original unmutated parent vector, not parent's edited vector.
+    assert np.allclose(updated.features[0], [0.0, 1.0, 0.0, 0.0])
+    assert np.allclose(updated.features[1], [1.0, 0.0, 0.0, 0.0])
+    assert updated.quality is not None
+    assert np.allclose(updated.quality[updated.quality_rows["ep01_0001_f1"]], [0.5, 0.5])
+    assert updated.quality_window_rows["ep01_0001_f1"] == 0
+
+
+def test_adaptation_reuses_additions_but_not_corrected_or_undone_labels() -> None:
+    from avoc.service import _Adaptation
+
+    answers = {i: frozenset({"A"}) for i in range(15)}
+    cache = _Adaptation(1, ("A",), answers, None, None, 1.0)
+    assert cache.reusable(1, ("A",), {**answers, 15: frozenset({"A"})})
+    assert not cache.reusable(1, ("A",), {**answers, 3: frozenset({"B"})})
+    assert not cache.reusable(1, ("A",), dict(list(answers.items())[1:]))
+    assert not cache.reusable(2, ("A",), answers)
+    assert not cache.reusable(1, ("B",), answers)

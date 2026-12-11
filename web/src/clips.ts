@@ -36,8 +36,8 @@ export const noVoiceprintTip = () =>
   );
 export const skippedTip = () =>
   tr(
-    "规则：短于 1 秒，或台词不超过 2 个音节（如「あっ」「うおーっ」），通常对训练帮助不大，默认忽略且不计入待处理。手动标注后可照常参与训练与导出，标为低质量则不导出",
-    "Rule: shorter than 1 second, or at most 2 syllables of text (such as あっ or うおーっ): usually of little use for training, so ignored by default and not work to do. You can still label one: then it is exported and used for training like any other line, and low quality is still left out",
+    "规则：短于 0.7 秒，或台词不超过 2 个音节（如「あっ」「うおーっ」），通常对训练帮助不大，默认忽略且不计入待处理。手动标注后可照常参与训练与导出，标为低质量则不导出",
+    "Rule: shorter than 0.7 seconds, or at most 2 syllables of text (such as あっ or うおーっ): usually of little use for training, so ignored by default and not work to do. You can still label one: then it is exported and used for training like any other line, and low quality is still left out",
   );
 
 export const ignoredTip = () =>
@@ -243,3 +243,24 @@ export const rolePartOf = (clip: Clip, role: string | null): RolePart | null =>
               : clip.status === "auto"
                 ? "auto"
                 : "review";
+
+/* Put a group's representative lines (core, farthest boundary, middle) at the top when the group
+   has more than 3 lines, so listening to the first 3 verifies the whole cluster. */
+export function orderedGroupClips(group: { clips: Clip[]; representatives?: string[] }): Clip[] {
+  const reps = group.representatives;
+  if (!reps || reps.length === 0 || group.clips.length <= 3) return group.clips;
+  const byId = new Map(group.clips.map((c) => [c.id, c]));
+  const picked: Clip[] = [];
+  const seen = new Set<string>();
+  for (const id of reps) {
+    const clip = byId.get(id);
+    if (clip && !seen.has(id)) {
+      picked.push(clip);
+      seen.add(id);
+    }
+  }
+  for (const clip of group.clips) {
+    if (!seen.has(clip.id)) picked.push(clip);
+  }
+  return picked;
+}

@@ -91,6 +91,30 @@ def doctor() -> None:
     )
 
 
+@app.command(name="verify-models")
+def verify_models(
+    models_dir: Annotated[
+        Path | None, typer.Option(help="Model cache folder; defaults to avoc's model directory")
+    ] = None,
+) -> None:
+    """Verify SHA-256 integrity of downloaded model files in the local cache."""
+    from avoc.audio import MODELS_DIR
+    from avoc.model_downloads import verify_model_cache
+
+    result = verify_model_cache(models_dir or MODELS_DIR)
+    typer.echo(f"Model cache: {result['directory']}")
+    typer.echo(f"  Verified:  {len(result['ok'])}")
+    if result["missing"]:
+        typer.echo(f"  Missing:   {', '.join(result['missing'])}", err=True)
+    if result["corrupt"]:
+        names = ", ".join(f"{c['file']} ({c['reason']})" for c in result["corrupt"])
+        typer.echo(f"  Corrupt:   {names}", err=True)
+    if result["untracked"]:
+        typer.echo(f"  Untracked: {', '.join(result['untracked'])}")
+    if not result["valid"]:
+        raise typer.Exit(1)
+
+
 @app.command()
 def update(
     check_only: Annotated[
@@ -232,6 +256,13 @@ def add(
         Path | None,
         typer.Option(help="Separate original audio track; if omitted, it is taken from the video"),
     ] = None,
+    move_audio: Annotated[
+        bool,
+        typer.Option(
+            "--move-audio",
+            help="Move the given audio file into the episode folder after cutting succeeds",
+        ),
+    ] = False,
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,
@@ -293,6 +324,7 @@ def add(
             vocals=vocals,
             skip_separation=skip_separation,
             move_vocals=move_vocals,
+            move_audio=move_audio,
         )
     except ValueError as exc:
         typer.echo(say(f"出错：{exc}", f"Error: {exc}"), err=True)
@@ -318,6 +350,13 @@ def prepare(
         Path | None,
         typer.Option(help="Separate original audio track; if omitted, it is taken from the video"),
     ] = None,
+    move_audio: Annotated[
+        bool,
+        typer.Option(
+            "--move-audio",
+            help="Move the given audio file into the episode folder after cutting succeeds",
+        ),
+    ] = False,
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,
@@ -362,6 +401,7 @@ def prepare(
             spoken,
             skip_separation=skip_separation,
             move_vocals=move_vocals,
+            move_audio=move_audio,
         )
     )
 
@@ -613,7 +653,7 @@ def run_app(
         AppState,
         create_app,
     )
-    from avoc.workspace import DEFAULT_MODELS
+    from avoc.workspace import detect_workspace_models
 
     choice = choose_port(workspace, DEFAULT_PORT if port is None else port, fixed=port is not None)
     if choice is None:
@@ -656,7 +696,7 @@ def run_app(
         # The server runs in a child process that is started again after each change, so it reads
         # its settings from the environment; see `reloaded_app`.
         os.environ[RELOAD_WORKSPACE] = str(workspace.resolve())
-        os.environ[RELOAD_MODELS] = ",".join(model or DEFAULT_MODELS)
+        os.environ[RELOAD_MODELS] = ",".join(model or detect_workspace_models(workspace))
         os.environ[RELOAD_DEVICE] = device
         url = f"http://127.0.0.1:{port}/"
         typer.echo(f"Open {url} (restarts when avoc's Python files change)")
@@ -677,7 +717,10 @@ def run_app(
         return
 
     state = AppState(
-        workspace, tuple(model) if model else DEFAULT_MODELS, device=device, background=True
+        workspace,
+        tuple(model) if model else detect_workspace_models(workspace),
+        device=device,
+        background=True,
     )
     typer.echo(
         f"{len(state.workspace.episodes)} episodes, {len(state.workspace.clips)} clips, "
@@ -769,7 +812,17 @@ def workspace_command(
             result = getattr(state.jobs, operation)(fields["id"])
         else:
             if (
-                operation in {"label", "changes", "role", "undo", "revert", "accept", "edit_clip"}
+                operation
+                in {
+                    "label",
+                    "changes",
+                    "role",
+                    "undo",
+                    "revert",
+                    "accept",
+                    "edit_clip",
+                    "fork_clip",
+                }
                 and not confirmed
             ):
                 raise ValueError("A person must check this change and pass --confirmed")

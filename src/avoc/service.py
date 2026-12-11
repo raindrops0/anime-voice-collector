@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import math
@@ -11,12 +12,13 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from avoc import edit_features, quality
-from avoc.active import active_learning_order, cluster_mutual_knn
+from avoc.active import active_learning_order, cluster_mutual_knn, pick_cluster_representatives
 from avoc.adding import Adding
 from avoc.labels import IGNORED, OTHER, LabelStore
 from avoc.language import Words, say
@@ -25,9 +27,13 @@ from avoc.model import (
     MIN_GUESS_LABELS,
     Guess,
     Weights,
+    adapt_subspace,
     build_affinity_graph,
+    calibrate_temperature,
     guessed_targets,
+    select_by_purity_budget,
     train_and_predict,
+    whiten_features,
 )
 from avoc.project import free_export_folder as free_export_folder
 from avoc.project import read_json, resolve_device, write_json
@@ -42,9 +48,12 @@ PURPOSES = ("tts", "audio")
 """What the voices can be collected for; see `AppState.purpose`."""
 GROUP_THRESHOLD = 0.70
 """The Groups view uses anime-va's threshold."""
-MAYBE_FLOOR = 0.05
+MAYBE_FLOOR = 0.15
 """The "possibly missed" list in the Characters view only includes clips whose chance of being the
 target is at least this number."""
+MAYBE_SIMILARITY_FLOOR = 0.35
+"""Minimum voiceprint similarity for the cold-start "possibly missed" list before
+`MIN_GUESS_LABELS`."""
 UNUSABLE = Words("人标了质量低", "marked low quality")
 """Why a clip someone marked low quality was skipped on export, as written in rejected.tsv."""
 MAYBE_LIMIT = 100
@@ -69,6 +78,29 @@ def _code_stamp() -> float:
     return stamp
 
 
+@dataclass
+class _Adaptation:
+    """Keep the fitted voice features, graph and confidence scale together."""
+
+    workspace_version: int
+    targets: tuple[str, ...]
+    answers: dict[int, frozenset[str]]
+    features: Any
+    graph: Any
+    temperature: float | None
+
+    def reusable(
+        self, version: int, targets: tuple[str, ...], answers: dict[int, frozenset[str]]
+    ) -> bool:
+        # Batch new examples, but never train on withdrawn or corrected answers.
+        return (
+            version == self.workspace_version
+            and targets == self.targets
+            and len(answers) - len(self.answers) < max(10, len(self.answers) // 5)
+            and self.answers.items() <= answers.items()
+        )
+
+
 class WorkspaceService:
     def __init__(
         self,
@@ -84,13 +116,17 @@ class WorkspaceService:
         self.models, self.grouping_model = models, grouping
         self.device = resolve_device(device)
         """Where the classifier is trained: "cuda" or "cpu"."""
-        self._weights: Weights | None = None
-        """The last training's answer, the starting point of the next one."""
         self.code_stamp = _code_stamp()
         self._base_workspace = load_workspace(root, models, grouping)
         self.workspace = self._base_workspace
+        self._workspace_version = 1
+        self._workspace_epoch = 1
         self.store = LabelStore(self.workspace.labels_dir)
-        self.adding = Adding(root, lambda _: self.reload())
+        self.background = background
+        self.demo = False
+        """Set by the online demo (avoc.app.demo): adding episodes and exporting are turned off,
+        and the page says it is a demo."""
+        self.adding = Adding(root, self._on_episode_added)
         self.adding.drop_records(set(self.workspace.episodes))
         self.lock = threading.RLock()
         self._reembed_cond = threading.Condition(threading.Lock())
@@ -104,31 +140,115 @@ class WorkspaceService:
         from avoc.jobs import Jobs
 
         self.jobs = Jobs(self.store.path, self.adding if background else None)
+        self._starter: quality.Starter | None = None
+        self._reset_model_and_caches()
+        from avoc.playback import Playback
+
+        self.playback = Playback(self)
+        if self.background and not self.demo:
+            from avoc.workspaces import remember_workspace
+
+            with contextlib.suppress(OSError):
+                remember_workspace(root)
+        self._apply_edit_overrides()
+        self.retrain()
+        if background:
+            threading.Thread(target=self._quality_setup, daemon=True).start()
+
+    def _on_episode_added(self, name: str) -> None:
+        self.reload()
+        if self.background and name in self.workspace.episodes:
+            self.playback.want_copy(name)
+
+    def _reset_model_and_caches(self) -> None:
+        self._weights: Weights | None = None
         self._trained_revision = -1
         self.guesses: dict[int, Guess] = {}
         self.trained: dict[str, Any] = {}
         self.tags: dict[str, str | None] = {}
         self.low: dict[str, float] = {}
-        """Clip ID to the chance it is low quality (see quality.py). Empty until the hint works."""
-        self._starter: quality.Starter | None = None
         self._quality_model: quality.Starter | None = None
         self._mil_model: quality.MILModel | None = None
+        self._quality_cal: tuple[float, float] = (1.0, 0.0)
+        self._quality_cal_count: int = -1
+        self._quality_cal_mil: bool = False
+        self._whitened_cache: tuple[int, Any] | None = None
+        self._subspace_cache: _Adaptation | None = None
         self._quality_key: Any = None
         self._text_cache: dict[tuple[str, str | None], tuple[str, str | None]] = {}
         self._groups_cache: tuple[Any, list[list[str]]] | None = None
         self._graph_cache: tuple[int, Any] | None = None
         self.quality_info: dict[str, Any] = {}
-        self.background = background
-        self.demo = False
-        """Set by the online demo (avoc.app.demo): adding episodes and exporting are turned off,
-        and the page says it is a demo."""
-        from avoc.playback import Playback
 
-        self.playback = Playback(self)
-        self._apply_edit_overrides()
-        self.retrain()
-        if background:
-            threading.Thread(target=self._quality_setup, daemon=True).start()
+    def _check_idle_for_switch(self) -> None:
+        if self.adding.status()["state"] == "running" or bool(self.adding.waiting):
+            raise ValueError(
+                say(
+                    "正在导入剧集，请等待完成或先停止后再切换工作区",
+                    "An episode is being added; wait for it to finish or stop it before switching",
+                )
+            )
+        for job in self.jobs.all():
+            if job.get("state") in ("queued", "running", "cancelling"):
+                raise ValueError(
+                    say(
+                        "有后台任务正在运行，请等待完成后再切换工作区",
+                        "A background job is running; wait for it to finish before switching",
+                    )
+                )
+
+    def switch_workspace(self, new_root: Path) -> dict[str, Any]:
+        """Switch the running server in-place to another workspace folder. Refuses if an episode
+        import or background job is currently active so work is never silently interrupted."""
+        from avoc.jobs import Jobs
+        from avoc.playback import Playback
+        from avoc.workspace import detect_workspace_models
+        from avoc.workspaces import remember_workspace
+
+        if self.demo:
+            raise ValueError(say("试用版不支持切换工作区", "The demo cannot switch workspaces"))
+        with self.lock:
+            self._check_idle_for_switch()
+            resolved = new_root.expanduser().resolve()
+            if not resolved.is_dir():
+                raise ValueError(
+                    say(
+                        f"工作区文件夹不存在：{resolved}",
+                        f"Workspace folder does not exist: {resolved}",
+                    )
+                )
+            if resolved == self.workspace.root.resolve():
+                with contextlib.suppress(OSError):
+                    remember_workspace(resolved)
+                return self.summary()
+
+        models = detect_workspace_models(resolved)
+        base = load_workspace(resolved, models, self.grouping_model)
+        with self.lock:
+            self._check_idle_for_switch()
+            with self._reembed_cond:
+                self._workspace_epoch += 1
+                self._reembed_pending.clear()
+                proc = self._reembed_proc
+            if proc is not None:
+                proc.terminate()
+            self.playback.close()
+            self.models = models
+            self._base_workspace = base
+            self.workspace = base
+            self._workspace_version += 1
+            self.store = LabelStore(self.workspace.labels_dir)
+            self.adding = Adding(resolved, self._on_episode_added)
+            self.adding.drop_records(set(self.workspace.episodes))
+            self.jobs = Jobs(self.store.path, self.adding if self.background else None)
+            self.playback = Playback(self)
+            self._reset_model_and_caches()
+            self._apply_edit_overrides()
+            self.retrain()
+            summary = self.summary()
+        with contextlib.suppress(OSError):
+            remember_workspace(resolved)
+        return summary
 
     def reload(self) -> None:
         """Load the workspace again after an episode was added. Labels are kept as they are."""
@@ -146,11 +266,15 @@ class WorkspaceService:
             self.workspace.labels_dir,
             self.models,
             self.grouping_model,
+            forks=self.store.forks,
         )
         self.workspace = updated
+        self._workspace_version += 1
         self._text_cache.clear()
         self._groups_cache = None
         self._graph_cache = None
+        self._whitened_cache = None
+        self._subspace_cache = None
         if requeue and missing and self.background and not self.demo:
             self._queue_reembed(missing)
 
@@ -175,11 +299,16 @@ class WorkspaceService:
                     return
                 batch = dict(self._reembed_pending)
                 self._reembed_pending.clear()
+                epoch = self._workspace_epoch
             items: list[dict[str, Any]] = []
             with self.lock:
+                if epoch != self._workspace_epoch:
+                    continue
                 missing_quality = set(self._base_workspace.quality_missing)
                 for clip_id, (start, end) in batch.items():
-                    clip = self._base_workspace.by_id.get(clip_id)
+                    clip = self.workspace.by_id.get(clip_id) or self._base_workspace.by_id.get(
+                        clip_id
+                    )
                     if clip is None:
                         continue
                     episode = self._base_workspace.episodes.get(clip.episode)
@@ -217,9 +346,11 @@ class WorkspaceService:
             except OSError:
                 continue
             with self._reembed_cond:
-                if self._reembed_stop:
+                if self._reembed_stop or epoch != self._workspace_epoch:
                     proc.terminate()
-                    return
+                    if self._reembed_stop:
+                        return
+                    continue
                 self._reembed_proc = proc
             try:
                 proc.communicate(json.dumps(payload))
@@ -232,10 +363,27 @@ class WorkspaceService:
             if self._reembed_stop or proc.returncode != 0:
                 continue
             with self.lock:
+                if epoch != self._workspace_epoch:
+                    continue
                 self._apply_edit_overrides(requeue=False)
                 self.retrain()
 
     # Model
+
+    def _scene_edges(self) -> list[tuple[int, int]]:
+        ws = self.workspace
+        ordered = sorted(
+            (c for c in ws.clips if c.row is not None),
+            key=lambda c: (c.episode, c.start),
+        )
+        return [
+            (a.row, b.row)
+            for a, b in pairwise(ordered)
+            if a.row is not None
+            and b.row is not None
+            and a.episode == b.episode
+            and a.scene == b.scene
+        ]
 
     def _affinity_graph(self) -> Any:
         """Cached sparse kNN + same-scene affinity matrix for transductive score diffusion.
@@ -246,24 +394,21 @@ class WorkspaceService:
         ws = self.workspace
         if len(ws.features) < 30:
             return None
-        ws_id = id(ws)
-        if self._graph_cache is not None and self._graph_cache[0] == ws_id:
+        ws_ver = self._workspace_version
+        if self._graph_cache is not None and self._graph_cache[0] == ws_ver:
             return self._graph_cache[1]
-        ordered = sorted(
-            (c for c in ws.clips if c.row is not None),
-            key=lambda c: (c.episode, c.start),
-        )
-        scene_edges = [
-            (a.row, b.row)
-            for a, b in pairwise(ordered)
-            if a.row is not None
-            and b.row is not None
-            and a.episode == b.episode
-            and a.scene == b.scene
-        ]
-        graph = build_affinity_graph(ws.features, scene_edges=scene_edges)
-        self._graph_cache = (ws_id, graph)
+        graph = build_affinity_graph(ws.features, scene_edges=self._scene_edges())
+        self._graph_cache = (ws_ver, graph)
         return graph
+
+    def _whitened_features(self) -> Any:
+        ws = self.workspace
+        ws_ver = self._workspace_version
+        if self._whitened_cache is not None and self._whitened_cache[0] == ws_ver:
+            return self._whitened_cache[1]
+        whitened = whiten_features(ws.features)
+        self._whitened_cache = (ws_ver, whitened)
+        return whitened
 
     def retrain_if_changed(self) -> None:
         if self.store.refresh():
@@ -306,6 +451,7 @@ class WorkspaceService:
         began = time.perf_counter()
         graph = self._affinity_graph()
         guessed = guessed_targets(targets, answers, MIN_GUESS_LABELS)
+        use_frontier = graph is not None and bool(guessed)
         prior_logits = (
             text_prior_logits(
                 self.workspace.clips,
@@ -314,18 +460,105 @@ class WorkspaceService:
                 answers,
                 max_logit=0.5,
             )
-            if graph is not None and guessed
+            if use_frontier
             else None
         )
+        kernel_w = 0.4 if use_frontier else 0.0
+        diff_alpha = 0.65 if use_frontier else 0.35
+        diff_steps = 15 if use_frontier else 10
+        temperature: float | None = None
+        active_features = self.workspace.features
+        active_graph = graph
+        if use_frontier:
+            ws_ver = self._workspace_version
+            guessed_key = tuple(guessed)
+            n_ans = len(answers)
+            cached = self._subspace_cache
+            if cached is not None and not cached.reusable(ws_ver, guessed_key, answers):
+                self._subspace_cache = None
+            if self._subspace_cache is None and n_ans >= 15:
+                import numpy as np
+
+                # 1-step transductive WCCN + Fisher adaptation on show-whitened voiceprints.
+                pass0 = train_and_predict(
+                    self.workspace.features,
+                    targets,
+                    answers,
+                    rejects,
+                    MIN_GUESS_LABELS,
+                    self.device,
+                    None,
+                    graph=graph,
+                    diffusion_alpha=diff_alpha,
+                    diffusion_steps=diff_steps,
+                    kernel_weight=kernel_w,
+                    open_set_weight=0.3,
+                    prior_logits=prior_logits,
+                )
+                pseudo_cls: dict[str, list[int]] = {t: [] for t in guessed}
+                for row, may in answers.items():
+                    if len(may) == 1:
+                        nm = next(iter(may))
+                        if nm in pseudo_cls:
+                            pseudo_cls[nm].append(row)
+                seen_rows = set(answers)
+                for row, guess in pass0.guesses.items():
+                    if (
+                        row not in seen_rows
+                        and guess.names[0] in pseudo_cls
+                        and guess.confidence >= 0.85
+                        and bool(guess.familiar)
+                    ):
+                        pseudo_cls[guess.names[0]].append(row)
+                adapted = adapt_subspace(
+                    self._whitened_features(),
+                    pseudo_cls,
+                    lam=0.05,
+                    between_boost=0.3,
+                )
+                adapted_graph = build_affinity_graph(adapted, scene_edges=self._scene_edges())
+
+                cal_rows, cal_choices = [], []
+                for row, may in answers.items():
+                    allowed = [name in may for name in guessed]
+                    allowed.append(OTHER in may or any(n not in guessed for n in may))
+                    if not all(allowed):
+                        cal_rows.append(row)
+                        cal_choices.append(allowed)
+                if len(cal_rows) >= 15:
+                    temperature = calibrate_temperature(
+                        adapted[cal_rows],
+                        np.array(cal_choices, dtype=bool),
+                        device=self.device,
+                        all_features=adapted,
+                        train_rows=cal_rows,
+                        graph=adapted_graph,
+                        prior_logits=prior_logits,
+                        diffusion_alpha=diff_alpha,
+                        diffusion_steps=diff_steps,
+                        kernel_weight=kernel_w,
+                    )
+                self._subspace_cache = _Adaptation(
+                    ws_ver, guessed_key, answers, adapted, adapted_graph, temperature
+                )
+            if self._subspace_cache is not None:
+                active_features = self._subspace_cache.features
+                active_graph = self._subspace_cache.graph
+                temperature = self._subspace_cache.temperature
         trained = train_and_predict(
-            self.workspace.features,
+            active_features,
             targets,
             answers,
             rejects,
             MIN_GUESS_LABELS,
             self.device,
             self._weights,
-            graph=graph,
+            graph=active_graph,
+            diffusion_alpha=diff_alpha,
+            diffusion_steps=diff_steps,
+            kernel_weight=kernel_w,
+            temperature=temperature,
+            open_set_weight=0.3 if use_frontier else 0.0,
             prior_logits=prior_logits,
         )
         self.guesses, self._weights = trained.guesses, trained.weights
@@ -367,11 +600,12 @@ class WorkspaceService:
         of each kind."""
         ws = self.workspace
         names = {r["name"] for r in self.store.roles}
-        picked = sorted(
-            (row, clip_id in self.store.unusable)
+        picked_full = sorted(
+            (row, clip_id, clip_id in self.store.unusable)
             for clip_id, name in self.store.labels.items()
             if name in names and (row := ws.quality_rows.get(clip_id)) is not None
         )
+        picked = [(row, low) for row, _, low in picked_full]
         # Train again only when the workspace, the labels used or the starter changed.
         last = self._quality_key
         if last and last[0] is ws and last[1] == picked and last[2] is self._starter:
@@ -394,11 +628,12 @@ class WorkspaceService:
             self.low = {}
             return
         model = self._starter
+        rows = [row for row, _ in picked]
+        labels_low = [low for _, low in picked]
         if picked:
-            rows = [row for row, _ in picked]
             model = quality.fit(
                 ws.quality[rows],
-                [low for _, low in picked],
+                labels_low,
                 self._starter,
                 start=self._quality_model,
             )
@@ -423,19 +658,51 @@ class WorkspaceService:
                     start=self._mil_model,
                 )
                 mil_all = quality.mil_scores(self._mil_model, ws.quality_windows)
+
+        has_mil = mil_all is not None
+        need_cal = (
+            self._quality_cal_count < 0
+            or has_mil != self._quality_cal_mil
+            or min(lows, cleans) < 5
+            or abs(len(picked) - self._quality_cal_count) >= max(10, self._quality_cal_count // 10)
+        )
+        if need_cal:
+            cal_windows = None
+            if has_mil and ws.quality_windows is not None and ws.quality_window_rows:
+                w_rows = [ws.quality_window_rows.get(cid) for _, cid, _ in picked_full]
+                if all(r is not None for r in w_rows):
+                    cal_windows = ws.quality_windows.subset(
+                        [int(r) for r in w_rows if r is not None]
+                    )
+            self._quality_cal = quality.calibrate(
+                ws.quality[rows] if picked else ws.quality[:0],
+                labels_low,
+                starter=self._starter,
+                windows=cal_windows,
+                full_model=model,
+                full_mil=self._mil_model if has_mil else None,
+            )
+            self._quality_cal_count = len(picked)
+            self._quality_cal_mil = has_mil
+
+        cal_a, cal_b = self._quality_cal
         if mil_all is not None:
             self.low = {
                 clip_id: float(
                     expit(
-                        0.5 * global_logits[row] + 0.5 * mil_all[w_row]
-                        if (w_row := ws.quality_window_rows.get(clip_id)) is not None
-                        else global_logits[row]
+                        cal_a
+                        * (
+                            0.5 * global_logits[row] + 0.5 * mil_all[w_row]
+                            if (w_row := ws.quality_window_rows.get(clip_id)) is not None
+                            else global_logits[row]
+                        )
+                        + cal_b
                     )
                 )
                 for clip_id, row in ws.quality_rows.items()
             }
         else:
-            chances = expit(global_logits)
+            chances = expit(cal_a * global_logits + cal_b)
             self.low = {clip_id: float(chances[row]) for clip_id, row in ws.quality_rows.items()}
 
     def _find_tags(self, targets: set[str]) -> None:
@@ -494,8 +761,8 @@ class WorkspaceService:
             old_bounds = self.clip_bounds(clip)
             was_trained = self._trained_revision == self.store.revision
             self.store.set_clip_edit(clip_id, None, None, None)
-            self.playback.invalidate(clip_id)
             if self.clip_bounds(clip) != old_bounds:
+                self.playback.invalidate(clip_id)
                 self._apply_edit_overrides()
                 self.retrain()
             elif was_trained:
@@ -524,9 +791,9 @@ class WorkspaceService:
                                 f"end time exceeds the episode duration ({limit:.2f} s)",
                             )
                         )
-                    eff_end = min(eff_end, round(limit, 3))
+                    eff_end = min(eff_end, math.floor(limit * 1000 + 1e-9) / 1000)
                     break
-        if eff_end - eff_start < 0.05:
+        if eff_end - eff_start < 0.05 - 1e-9:
             raise ValueError(
                 say("片段时长至少要 0.05 秒", "clip duration must be at least 0.05 seconds")
             )
@@ -547,13 +814,24 @@ class WorkspaceService:
                 save_text = cleaned
         was_trained = self._trained_revision == self.store.revision
         self.store.set_clip_edit(clip_id, save_start, save_end, save_text)
-        self.playback.invalidate(clip_id)
         if self.clip_bounds(clip) != (cur_start, cur_end):
+            self.playback.invalidate(clip_id)
             self._apply_edit_overrides()
             self.retrain()
         elif was_trained:
             self._trained_revision = self.store.revision
         return {"clip": self.view(self.workspace.by_id[clip_id]), "state": self.summary()}
+
+    def fork_clip(self, clip_id: str) -> dict[str, Any]:
+        """Duplicate one clip in place (like process fork) so two clean segments around a noise
+        can be trimmed and edited independently. Fully undoable via Z / History."""
+        clip = self.workspace.by_id.get(clip_id)
+        if clip is None:
+            raise ValueError(say(f"找不到片段：{clip_id}", f"clip not found: {clip_id}"))
+        fork_id = self.store.fork_clip(clip_id)
+        self._apply_edit_overrides()
+        self.retrain()
+        return {"clip": self.view(self.workspace.by_id[fork_id]), "state": self.summary()}
 
     def _raw_text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
         """Unedited spoken text from the subtitles, ignoring any manual override."""
@@ -830,6 +1108,11 @@ class WorkspaceService:
             edited = False
             for change in batch["changes"]:
                 if "edit" in change:
+                    prior = change.get("before") or {}
+                    updated = change.get("after") or {}
+                    if all(prior.get(k) == updated.get(k) for k in ("start", "end")):
+                        continue
+                if "edit" in change or "fork" in change:
                     self.playback.invalidate(change["clip"])
                     edited = True
             if edited:
@@ -878,7 +1161,8 @@ class WorkspaceService:
         if len(pool) < 2:
             return []
 
-        cache_key = (id(self.workspace), tuple(c.id for c in pool))
+        multi_target = len(self.store.targets()) >= 3
+        cache_key = (self._workspace_version, multi_target, tuple(c.id for c in pool))
         cached = self._groups_cache
         if cached is not None and cached[0] == cache_key:
             grouped_ids = cached[1]
@@ -887,8 +1171,9 @@ class WorkspaceService:
             row_groups = cluster_mutual_knn(
                 self.workspace.features,
                 [c.row for c in pool if c.row is not None],
-                k=12,
-                min_similarity=0.58,
+                k=10 if multi_target else 12,
+                min_similarity=0.64 if multi_target else 0.58,
+                merge_similarity=0.50 if multi_target else 0.48,
             )
             grouped_ids = []
             for group_rows in row_groups:
@@ -919,6 +1204,33 @@ class WorkspaceService:
             grouped_ids.sort(key=lambda ids: -len(ids))
             self._groups_cache = (cache_key, grouped_ids)
 
+        # Voiceprint centroids for all target characters with at least 1 confirmed line, so newly
+        # created targets with fewer than MIN_GUESS_LABELS lines (not yet in self.guesses) still
+        # appear as group hints when their voice is closest to a group.
+        target_centroids: dict[str, Any] = {}
+        waiting_targets = set(self.trained.get("waiting", ()))
+        if len(self.workspace.features) > 0:
+            for target_name in self.store.targets():
+                clean_rows = [
+                    c.row
+                    for c in self.workspace.clips
+                    if c.row is not None
+                    and self.store.labels.get(c.id) == target_name
+                    and c.id not in self.store.unusable
+                ]
+                pos_rows = clean_rows or [
+                    c.row
+                    for c in self.workspace.clips
+                    if c.row is not None and self.store.labels.get(c.id) == target_name
+                ]
+                if not pos_rows:
+                    continue
+                vecs = np.asarray(self.workspace.features[pos_rows], dtype=np.float32)
+                vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+                cent = vecs.mean(axis=0)
+                cent = cent / max(float(np.linalg.norm(cent)), 1e-12)
+                target_centroids[target_name] = cent
+
         result: list[dict[str, Any]] = []
         by_id = self.workspace.by_id
         for ids in grouped_ids:
@@ -930,13 +1242,39 @@ class WorkspaceService:
                 for c in clips
                 if c.row in self.guesses and self.guesses[c.row].names[0] != OTHER
             ).most_common(1)
+            hint: dict[str, Any] | None = (
+                {"name": hints[0][0], "share": round(hints[0][1] / len(clips), 2)}
+                if hints
+                else None
+            )
+            rows_in_group = [c.row for c in clips if c.row is not None]
+            if target_centroids and rows_in_group:
+                g_vecs = np.asarray(self.workspace.features[rows_in_group], dtype=np.float32)
+                g_vecs = g_vecs / np.maximum(np.linalg.norm(g_vecs, axis=1, keepdims=True), 1e-12)
+                g_cent = g_vecs.mean(axis=0)
+                g_cent = g_cent / max(float(np.linalg.norm(g_cent)), 1e-12)
+                sims = {
+                    name: float(np.dot(g_cent, cent)) for name, cent in target_centroids.items()
+                }
+                best_name, best_sim = max(sims.items(), key=lambda kv: kv[1])
+                if best_sim >= 0.45 and (
+                    hint is None
+                    or (
+                        best_name != hint["name"]
+                        and best_name in waiting_targets
+                        and best_sim > sims.get(hint["name"], -1.0)
+                    )
+                ):
+                    hint = {"name": best_name, "share": round(best_sim, 2)}
+            rep_rows = pick_cluster_representatives(self.workspace.features, rows_in_group)
+            row_to_cid = {c.row: c.id for c in clips if c.row is not None}
+            rep_ids = [row_to_cid[r] for r in rep_rows if r in row_to_cid]
             result.append(
                 {
                     "size": len(clips),
                     "seconds": round(sum(self.clip_duration(c) for c in clips), 1),
-                    "hint": {"name": hints[0][0], "share": round(hints[0][1] / len(clips), 2)}
-                    if hints
-                    else None,
+                    "hint": hint,
+                    "representatives": rep_ids,
                     "clips": [self.view(c) for c in clips],
                 }
             )
@@ -960,12 +1298,18 @@ class WorkspaceService:
         if not candidates:
             return []
         by_row = {c.row: c for c in candidates if c.row is not None}
+        class_counts: dict[str, int] = {}
+        for clip_id, label in self.store.labels.items():
+            if clip_id not in self.store.unusable and label not in (None, IGNORED):
+                class_counts[label] = class_counts.get(label, 0) + 1
         ranked = active_learning_order(
             self.guesses,
             self._affinity_graph(),
             list(by_row),
             limit=limit,
             diversity_penalty=0.5,
+            class_counts=class_counts,
+            other_name=OTHER,
         )
         return [
             {**self.view(by_row[row]), "active_score": score}
@@ -1023,8 +1367,11 @@ class WorkspaceService:
             )
             if not unchecked:
                 continue
+            sim = float(sims[clip.row])
+            if sim < MAYBE_SIMILARITY_FLOOR:
+                continue
             hinted = self.low.get(clip.id, 0.0) >= quality.HINT
-            candidates.append((hinted, -float(sims[clip.row]), clip))
+            candidates.append((hinted, -sim, clip))
         candidates.sort(key=lambda item: (item[0], item[1]))
         return [
             {
@@ -1184,12 +1531,368 @@ class WorkspaceService:
             clips[:] = kept
         return say("、", ", ").join(name_of(code) for code in sorted(wanted))
 
+    def _auto_clips_for_roles(
+        self, roles: list[str], min_purity: float | None
+    ) -> dict[str, list[tuple[Clip, float]]]:
+        """Collect auto-predicted clips per role, optionally filtered by a calibrated purity
+        budget (`mean(p_i) >= min_purity`)."""
+        role_set = set(roles)
+        raw: dict[str, list[tuple[Clip, float]]] = {name: [] for name in roles}
+        for clip in self.workspace.clips:
+            if self.status(clip) != "auto" or clip.row is None or clip.id in self.store.unusable:
+                continue
+            guess = self.guesses.get(clip.row)
+            if guess is None:
+                continue
+            top = guess.names[0]
+            if top in role_set:
+                raw[top].append((clip, float(guess.confidence)))
+        if min_purity is None:
+            return raw
+        return {name: select_by_purity_budget(items, min_purity) for name, items in raw.items()}
+
+    def preview_export(
+        self,
+        roles: list[str],
+        include_auto: bool,
+        min_purity: float | None = None,
+        form: str = "gpt-sovits",
+    ) -> dict[str, Any]:
+        """Estimate exported clip counts, duration, expected false positives, and pre-export
+        Dataset QA (voiceprint centroid outliers, duration spread, missing spoken text) without
+        touching disk."""
+        import numpy as np
+
+        self.retrain_if_changed()
+        role_set = set(roles)
+        confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
+        for clip in self.workspace.clips:
+            if clip.id in self.store.unusable:
+                continue
+            label = self.store.labels.get(clip.id)
+            if self.status(clip) == "confirmed" and label in role_set:
+                confirmed_by_role[label].append(clip)
+
+        auto_by_role = (
+            self._auto_clips_for_roles(roles, min_purity)
+            if include_auto
+            else {name: [] for name in roles}
+        )
+
+        by_role: dict[str, dict[str, Any]] = {}
+        total_confirmed = 0
+        total_confirmed_sec = 0.0
+        total_auto = 0
+        total_auto_sec = 0.0
+        total_fp = 0.0
+        min_conf: float | None = None
+        all_durations: list[float] = []
+        missing_text = 0
+        outliers: list[dict[str, Any]] = []
+        feats = self.workspace.features
+
+        for name in roles:
+            conf_clips = confirmed_by_role[name]
+            auto_pairs = auto_by_role[name]
+            conf_sec = sum(self.clip_duration(c) for c in conf_clips)
+            auto_sec = sum(self.clip_duration(c) for c, _ in auto_pairs)
+            fp = sum(max(0.0, 1.0 - p) for _, p in auto_pairs)
+            if auto_pairs:
+                role_min = min(p for _, p in auto_pairs)
+                min_conf = role_min if min_conf is None else min(min_conf, role_min)
+            total_confirmed += len(conf_clips)
+            total_confirmed_sec += conf_sec
+            total_auto += len(auto_pairs)
+            total_auto_sec += auto_sec
+            total_fp += fp
+            by_role[name] = {
+                "confirmed": len(conf_clips),
+                "auto": len(auto_pairs),
+                "seconds": round(conf_sec + auto_sec, 1),
+                "expected_fp": round(fp, 2),
+            }
+
+            selected_role: list[tuple[Clip, bool]] = [(c, True) for c in conf_clips] + [
+                (c, False) for c, _ in auto_pairs
+            ]
+            for c, _ in selected_role:
+                all_durations.append(self.clip_duration(c))
+            if form != "folder" and selected_role:
+                from avoc.stages.text_subtitle import own_tag
+
+                tag = own_tag(x for c, _ in selected_role for x in c.spoken_hits or ())
+                for c, _ in selected_role:
+                    _, reason = self.text_of(c, tag)
+                    if reason is not None:
+                        missing_text += 1
+
+            # Voiceprint centroid outlier audit catches accidental human mislabels before training.
+            voiced = [(c, is_conf) for c, is_conf in selected_role if c.row is not None]
+            if len(voiced) >= 5 and len(feats) > 0:
+                rows = [c.row for c, _ in voiced if c.row is not None]
+                vecs = np.asarray(feats[rows], dtype=np.float32)
+                vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+                centroid = vecs.mean(axis=0)
+                centroid = centroid / max(float(np.linalg.norm(centroid)), 1e-12)
+                sims = vecs @ centroid
+                med_sim = float(np.median(sims))
+                mad_sim = float(np.median(np.abs(sims - med_sim)))
+                robust_std = max(1.4826 * mad_sim, 0.05)
+                cutoff = min(0.45, med_sim - 2.5 * robust_std)
+                for (c, is_conf), sim in zip(voiced, sims, strict=True):
+                    if float(sim) < cutoff:
+                        edit = self.store.edits.get(c.id)
+                        text = str(edit["text"]) if edit and edit.get("text") else c.text
+                        start, _ = self.clip_bounds(c)
+                        outliers.append(
+                            {
+                                "id": c.id,
+                                "role": name,
+                                "episode": c.episode,
+                                "start": round(start, 2),
+                                "text": text,
+                                "similarity": round(float(sim), 3),
+                                "confirmed": is_conf,
+                            }
+                        )
+
+        outliers.sort(key=lambda item: float(item["similarity"]))
+        if all_durations:
+            dur_arr = np.asarray(all_durations, dtype=np.float64)
+            qa: dict[str, Any] = {
+                "short_under_1_5s": int((dur_arr < 1.5).sum()),
+                "long_over_12s": int((dur_arr > 12.0).sum()),
+                "median_seconds": round(float(np.median(dur_arr)), 2),
+                "min_seconds": round(float(dur_arr.min()), 2),
+                "max_seconds": round(float(dur_arr.max()), 2),
+                "missing_text": missing_text,
+                "outliers": outliers[:10],
+            }
+        else:
+            qa = {
+                "short_under_1_5s": 0,
+                "long_over_12s": 0,
+                "median_seconds": 0.0,
+                "min_seconds": 0.0,
+                "max_seconds": 0.0,
+                "missing_text": 0,
+                "outliers": [],
+            }
+
+        return {
+            "confirmed": total_confirmed,
+            "confirmed_seconds": round(total_confirmed_sec, 1),
+            "auto": total_auto,
+            "auto_seconds": round(total_auto_sec, 1),
+            "expected_fp": round(total_fp, 2),
+            "expected_purity": round(1.0 - total_fp / total_auto, 4) if total_auto > 0 else 1.0,
+            "min_confidence": round(min_conf, 3) if min_conf is not None else None,
+            "by_role": by_role,
+            "qa": qa,
+        }
+
+    def export_viz(self, roles: list[str]) -> dict[str, Any]:
+        """Confidence distribution, duration data, and 2D speaker-cluster projection for Export."""
+        import numpy as np
+
+        self.retrain_if_changed()
+        wanted = set(roles)
+        role_index = {name: i for i, name in enumerate(roles)}
+        confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
+        other_confirmed: list[Clip] = []
+        for clip in self.workspace.clips:
+            if clip.id in self.store.unusable:
+                continue
+            if self.status(clip) != "confirmed":
+                continue
+            label = self.store.labels.get(clip.id)
+            if label in wanted and label is not None:
+                confirmed_by_role[label].append(clip)
+            elif label == OTHER and clip.row is not None:
+                other_confirmed.append(clip)
+
+        auto_by_role = self._auto_clips_for_roles(roles, min_purity=None)
+        role_summaries = [
+            {
+                "name": name,
+                "confirmed": len(confirmed_by_role[name]),
+                "confirmed_seconds": round(
+                    sum(self.clip_duration(c) for c in confirmed_by_role[name]), 1
+                ),
+            }
+            for name in roles
+        ]
+        candidates: list[dict[str, Any]] = []
+        for name in roles:
+            r_idx = role_index[name]
+            for clip, p in auto_by_role[name]:
+                candidates.append(
+                    {
+                        "r": r_idx,
+                        "p": round(float(p), 4),
+                        "d": round(self.clip_duration(clip), 2),
+                    }
+                )
+        confirmed_durations = [
+            round(self.clip_duration(c), 2) for name in roles for c in confirmed_by_role[name]
+        ]
+
+        # Build 2D projection of voiceprint clusters (deterministic subsampling for large sets).
+        feats = self.workspace.features
+        scatter: list[dict[str, Any]] = []
+        centroids_out: list[dict[str, Any]] = []
+        projection = "pca"
+
+        if len(feats) > 0 and roles:
+            # Tuple: (row, role_idx (-1 for other), is_confirmed, conf, clip)
+            sample_items: list[tuple[int, int, bool, float, Clip]] = []
+
+            def take_evenly(items: list[Any], cap: int) -> list[Any]:
+                if len(items) <= cap:
+                    return items
+                step = len(items) / cap
+                return [items[int(i * step)] for i in range(cap)]
+
+            max_per_role_conf = max(60, 480 // max(1, len(roles)))
+            max_per_role_auto = max(80, 600 // max(1, len(roles)))
+            for name in roles:
+                r_idx = role_index[name]
+                conf_voiced = [c for c in confirmed_by_role[name] if c.row is not None]
+                for c in take_evenly(conf_voiced, max_per_role_conf):
+                    assert c.row is not None
+                    sample_items.append((c.row, r_idx, True, 1.0, c))
+                auto_voiced = [(c, p) for c, p in auto_by_role[name] if c.row is not None]
+                # Sort by confidence so even sampling covers the full confidence tail + core.
+                auto_voiced.sort(key=lambda item: item[1])
+                for c, p in take_evenly(auto_voiced, max_per_role_auto):
+                    assert c.row is not None
+                    sample_items.append((c.row, r_idx, False, float(p), c))
+
+            for c in take_evenly(other_confirmed, 120):
+                assert c.row is not None
+                sample_items.append((c.row, -1, True, 1.0, c))
+
+            if len(sample_items) >= 3:
+                rows = [item[0] for item in sample_items]
+                vecs = np.asarray(feats[rows], dtype=np.float32)
+                vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+                mean_v = vecs.mean(axis=0)
+                xc = vecs - mean_v
+
+                # Compute class centroids in feature space for clean cluster separation.
+                class_ids = sorted({item[1] for item in sample_items})
+                class_centroids: dict[int, Any] = {}
+                for cid in class_ids:
+                    mask = np.array([item[1] == cid for item in sample_items], dtype=bool)
+                    c_vec = vecs[mask].mean(axis=0)
+                    c_vec = c_vec / max(float(np.linalg.norm(c_vec)), 1e-12)
+                    class_centroids[cid] = c_vec
+
+                def top_pcs(mat: Any, k: int) -> Any:
+                    # Gram eigendecomposition is O(n^2 d) and fast for n <= 1200.
+                    gram = mat @ mat.T
+                    vals, eigvecs = np.linalg.eigh(gram)
+                    order = np.argsort(vals)[::-1][:k]
+                    dirs = []
+                    for idx in order:
+                        if vals[idx] <= 1e-12:
+                            continue
+                        u = mat.T @ eigvecs[:, idx]
+                        norm = float(np.linalg.norm(u))
+                        if norm > 1e-12:
+                            dirs.append(u / norm)
+                    while len(dirs) < k:
+                        basis = np.zeros(mat.shape[1], dtype=np.float32)
+                        basis[min(len(dirs), mat.shape[1] - 1)] = 1.0
+                        dirs.append(basis)
+                    return np.stack(dirs, axis=0)
+
+                if len(class_centroids) >= 3:
+                    projection = "centroid_pca"
+                    c_mat = np.stack([class_centroids[cid] for cid in class_ids], axis=0)
+                    c_centered = c_mat - c_mat.mean(axis=0)
+                    axes = top_pcs(c_centered, 2)
+                elif len(class_centroids) == 2:
+                    projection = "centroid_pca"
+                    c0, c1 = class_centroids[class_ids[0]], class_centroids[class_ids[1]]
+                    diff = c1 - c0
+                    d_norm = float(np.linalg.norm(diff))
+                    if d_norm > 1e-12:
+                        u1 = diff / d_norm
+                        res = xc - (xc @ u1)[:, None] * u1[None, :]
+                        u2 = top_pcs(res, 1)[0]
+                        axes = np.stack([u1, u2], axis=0)
+                    else:
+                        axes = top_pcs(xc, 2)
+                else:
+                    axes = top_pcs(xc, 2)
+
+                coords = xc @ axes.T
+                scale = (
+                    float(np.percentile(np.abs(coords), 99))
+                    if len(coords) > 10
+                    else float(np.max(np.abs(coords)))
+                )
+                scale = max(scale, 1e-6)
+                coords = np.clip(coords / scale, -1.25, 1.25)
+
+                for (x_val, y_val), (_, r_idx, is_conf, conf, clip) in zip(
+                    coords, sample_items, strict=True
+                ):
+                    edit = self.store.edits.get(clip.id)
+                    raw_text = str(edit["text"]) if edit and edit.get("text") else clip.text
+                    snippet = raw_text[:40] + ("…" if len(raw_text) > 40 else "")
+                    scatter.append(
+                        {
+                            "x": round(float(x_val), 3),
+                            "y": round(float(y_val), 3),
+                            "r": r_idx,
+                            "c": is_conf,
+                            "p": round(conf, 4),
+                            "d": round(self.clip_duration(clip), 2),
+                            "ep": clip.episode,
+                            "t": snippet,
+                        }
+                    )
+
+                for cid in class_ids:
+                    if cid < 0:
+                        continue
+                    c_proj = (class_centroids[cid] - mean_v) @ axes.T / scale
+                    centroids_out.append(
+                        {
+                            "r": cid,
+                            "name": roles[cid],
+                            "x": round(float(np.clip(c_proj[0], -1.2, 1.2)), 3),
+                            "y": round(float(np.clip(c_proj[1], -1.2, 1.2)), 3),
+                        }
+                    )
+
+        return {
+            "auto_confidence": AUTO_CONFIDENCE,
+            "roles": role_summaries,
+            "candidates": candidates,
+            "confirmed_durations": confirmed_durations,
+            "scatter": scatter,
+            "centroids": centroids_out,
+            "projection": projection,
+        }
+
     def plan_export(
-        self, roles: list[str], include_auto: bool, form: str, out: Path
+        self,
+        roles: list[str],
+        include_auto: bool,
+        form: str,
+        out: Path,
+        min_purity: float | None = None,
+        sample_rate: int | None = None,
     ) -> dict[str, Any]:
         """Capture exactly which clips and text to export before the slow file writes."""
-        if form not in ("gpt-sovits", "folder"):
+        self.retrain_if_changed()
+        if form not in ("gpt-sovits", "fish-speech", "jsonl", "folder"):
             raise ValueError(say("不认识的导出格式", "unknown export format"))
+        if sample_rate is not None and sample_rate not in (24_000, 32_000, 44_100):
+            raise ValueError(say("不支持的采样率", "unsupported sample rate"))
         if out.exists() and (not out.is_dir() or any(out.iterdir())):
             raise ValueError(
                 say(
@@ -1199,6 +1902,10 @@ class WorkspaceService:
             )
         assigned: dict[str, list[Clip]] = {name: [] for name in roles}
         rejected: list[dict[str, Any]] = []
+        auto_allowed: set[str] | None = None
+        if include_auto and min_purity is not None:
+            auto_by_role = self._auto_clips_for_roles(roles, min_purity)
+            auto_allowed = {clip.id for pairs in auto_by_role.values() for clip, _ in pairs}
         for clip in self.workspace.clips:
             label = self.store.labels.get(clip.id)
             state = self.status(clip)
@@ -1206,6 +1913,8 @@ class WorkspaceService:
             if state == "confirmed" and label in assigned:
                 role = label
             elif include_auto and state == "auto" and clip.row is not None:
+                if auto_allowed is not None and clip.id not in auto_allowed:
+                    continue
                 top = self.guesses[clip.row].names[0]
                 role = top if top in assigned else None
             if role is None:
@@ -1266,14 +1975,31 @@ class WorkspaceService:
                 name: role["id"] for name in assigned if (role := self.store.role(name)) is not None
             },
             "form": form,
+            "sample_rate": sample_rate,
             "out": str(out.resolve()),
         }
 
-    def export(self, roles: list[str], include_auto: bool, form: str, out: Path) -> dict[str, Any]:
+    def export(
+        self,
+        roles: list[str],
+        include_auto: bool,
+        form: str,
+        out: Path,
+        min_purity: float | None = None,
+        sample_rate: int | None = None,
+    ) -> dict[str, Any]:
         """The synchronous entry point; callers need not hold the workspace lock."""
         from avoc.exporting import run_export
 
         with self.lock:
-            plan = self.plan_export(roles, include_auto, form, out)
+            root = self.workspace.root
+            plan = self.plan_export(
+                roles,
+                include_auto,
+                form,
+                out,
+                min_purity=min_purity,
+                sample_rate=sample_rate,
+            )
         result = run_export(plan)
-        return {**result, "next": str(free_export_folder(self.workspace.root))}
+        return {**result, "next": str(free_export_folder(root))}

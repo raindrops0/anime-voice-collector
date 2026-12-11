@@ -276,11 +276,12 @@ def test_short_clips_and_clips_of_few_syllables_are_skipped() -> None:
     def clip(end: float, syllables: int | None) -> Clip:
         return Clip("x", "ep1", 0.0, end, "", 0, None, syllables=syllables)
 
-    assert clip(0.8, 10).skipped
-    assert clip(0.8, None).skipped
+    assert clip(0.6, 10).skipped
+    assert clip(0.6, None).skipped
     assert clip(2.0, 2).skipped
+    assert not clip(0.7, 3).skipped
     assert not clip(2.0, 3).skipped
-    assert not clip(1.0, None).skipped
+    assert not clip(0.7, None).skipped
 
 
 def test_syllables_are_counted_by_sound_not_by_letter() -> None:
@@ -329,15 +330,24 @@ def test_no_guess_before_anyone_is_known_not_to_be_the_target() -> None:
 
 
 def test_no_guess_before_enough_of_the_targets_lines_are_confirmed() -> None:
-    features = np.eye(2)[[0] * 12 + [1] * 3]
-    few = _answers(A=list(range(9)), other=[12, 13, 14])
+    from avoc.model import MIN_GUESS_LABELS
+
+    features = np.eye(2)[[0] * (MIN_GUESS_LABELS + 2) + [1] * 3]
+    other_start = MIN_GUESS_LABELS + 2
+    few = _answers(
+        A=list(range(MIN_GUESS_LABELS - 1)),
+        other=[other_start, other_start + 1, other_start + 2],
+    )
     assert train_and_predict(features, ["A"], few, {}).guesses == {}
-    enough = _answers(A=list(range(10)), other=[13, 14])
-    assert train_and_predict(features, ["A"], enough, {}).guesses[11].names[0] == "A"
+    enough = _answers(A=list(range(MIN_GUESS_LABELS)), other=[other_start + 1, other_start + 2])
+    probe = MIN_GUESS_LABELS + 1
+    assert train_and_predict(features, ["A"], enough, {}).guesses[probe].names[0] == "A"
     # A target still waiting does not stop another from being guessed.
-    guesses = train_and_predict(features, ["A", "B"], enough | _answers(B=[12]), {}).guesses
-    assert guesses[11].names[0] == "A"
-    assert guesses[11].p("B") == 0.0
+    guesses = train_and_predict(
+        features, ["A", "B"], enough | _answers(B=[other_start]), {}
+    ).guesses
+    assert guesses[probe].names[0] == "A"
+    assert guesses[probe].p("B") == 0.0
 
 
 def test_chances_add_up_to_one_and_a_rejected_name_gets_none() -> None:
@@ -363,7 +373,11 @@ def test_with_one_target_it_is_the_old_logistic_regression() -> None:
     target = features[:, 0] + rng.normal(0, 0.3, 60) > 0
     pos, neg = list(np.flatnonzero(target)), list(np.flatnonzero(~target))
     trained = train_and_predict(features, ["A"], _answers(A=pos, other=neg), {}, min_labels=1)
-    old = LogisticRegression(C=STRENGTH, max_iter=3000, tol=1e-10)
+    old = LogisticRegression(max_iter=3000, tol=1e-10)
+    if "alpha" in old.get_params():
+        old.set_params(alpha=1 / STRENGTH)
+    else:
+        old.set_params(C=STRENGTH)
     old.fit(features, target)
     expected = old.predict_proba(features)[:, 1]
     got = np.array([trained.guesses[r].p("A") for r in range(60)])
@@ -808,7 +822,7 @@ def test_skipped_clips_stay_out_of_the_work_lists_until_someone_labels_them(
     # The test set's clips are 1 second long, so all need a person to label them. Make the last
     # one too short.
     assert not any(c.skipped for c in state.workspace.clips)
-    lonely = replace(state.workspace.clips[-1], end=state.workspace.clips[-1].start + 0.8)
+    lonely = replace(state.workspace.clips[-1], end=state.workspace.clips[-1].start + 0.6)
     state.workspace.clips[-1] = lonely
     state.workspace.by_id[lonely.id] = lonely
     client = TestClient(create_app(state))
@@ -1054,8 +1068,10 @@ def test_longer_context_is_cut_separately_on_request(tmp_path: Path) -> None:
     assert plain.status_code == wide.status_code == 200
     plain_path, wide_path = state.media("audio", clip.id), state.media("audio", clip.id, 5)
     assert plain_path != wide_path
+    from avoc.video import AUDIO_PREROLL
+
     total = sf.info(str(state.workspace.episodes[clip.episode]["vocals"])).duration
-    expected = min(clip.end + 5, total) - max(0, clip.start - 5)
+    expected = min(clip.end + 5, total) - max(0, clip.start - 5) + AUDIO_PREROLL
     assert sf.info(str(wide_path)).duration == pytest.approx(expected, abs=0.01)
     assert client.get(f"/media/audio/{clip.id}.wav?context=7").status_code == 404
 
@@ -1082,6 +1098,7 @@ def test_audio_cut_does_not_share_its_unfinished_file_with_another_app(tmp_path:
     import soundfile as sf
 
     from avoc.app.server import _cut_audio
+    from avoc.video import AUDIO_PREROLL
 
     vocals = tmp_path / "vocals.wav"
     sf.write(str(vocals), np.zeros(16000, dtype=np.float32), 16000)
@@ -1090,7 +1107,7 @@ def test_audio_cut_does_not_share_its_unfinished_file_with_another_app(tmp_path:
     other = target.with_suffix(".1.part.wav")
     other.write_bytes(b"half")
     _cut_audio(vocals, 0.25, 0.75, target)
-    assert sf.info(str(target)).frames == 8000
+    assert sf.info(str(target)).frames == 8000 + round(AUDIO_PREROLL * 16000)
     assert other.read_bytes() == b"half"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["cut.1.part.wav", "cut.wav", "vocals.wav"]
 
@@ -1104,8 +1121,12 @@ def test_a_broken_cut_is_cut_again_on_request(tmp_path: Path) -> None:
     path = state.media("audio", clip.id)
     path.write_bytes(b"broken")
     assert client.get(f"/media/audio/{clip.id}.wav").content == b"broken"
+    from avoc.video import AUDIO_PREROLL
+
     assert client.get(f"/media/audio/{clip.id}.wav?fresh=1").status_code == 200
-    assert sf.info(str(path)).duration == pytest.approx(clip.end - clip.start, abs=0.01)
+    assert sf.info(str(path)).duration == pytest.approx(
+        clip.end - clip.start + AUDIO_PREROLL, abs=0.01
+    )
 
 
 def test_no_folder_is_made_for_an_episode_moved_away(tmp_path: Path) -> None:
@@ -1203,7 +1224,7 @@ def test_each_picture_pad_keeps_its_own_cuts() -> None:
 
     assert media_name("video", "a") == "video/a.line.mp4"
     assert media_name("video", "a", 5, 0.5) == "video/a.ctx5.pad500.mp4"
-    assert media_name("audio", "a", 5, 0.5) == "audio/a.ctx5.wav"
+    assert media_name("audio", "a", 5, 0.5) == "audio/a.ctx5.p80.wav"
 
 
 def test_a_connection_the_browser_closed_is_not_printed() -> None:
@@ -1316,3 +1337,251 @@ def test_groups_include_other_clusters_confident_other_clips(
         assert [x["id"] for x in found[0]["clips"]] == [x.id for x in clips[45:]]
     finally:
         ws.close()
+
+
+def test_groups_hint_includes_waiting_target_under_min_guess_labels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A target character with fewer than MIN_GUESS_LABELS confirmed lines (e.g. 4 < 10) still
+    appears as the group hint via voiceprint centroid similarity."""
+    from avoc.service import WorkspaceService
+
+    monkeypatch.setattr("avoc.service.MIN_GUESS_LABELS", 10)
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    a = np.array([1.0, 0.0, 0.0])
+    b = np.array([0.0, 1.0, 0.0])
+    c = np.array([0.0, 0.0, 1.0])
+    # A has 12 confirmed lines (>= 10, in classifier); B has 4 confirmed lines (< 10, waiting);
+    # 5 unlabeled lines of B should show hint "B" rather than "A" or None.
+    vecs = np.array([a] * 12 + [c] * 12 + [b] * 9, dtype=float)
+    spans = [{"start": 2.0 * i, "end": 2.0 * i + 1.5} for i in range(len(vecs))]
+    episode(root / "episodes", "ep1", vecs, spans)
+    ws = WorkspaceService(root, ("redimnet2-b6",), grouping="redimnet2-b6", background=False)
+    try:
+        clips = ws.workspace.clips
+        ws.operations.execute("label", {"clips": [x.id for x in clips[:12]], "label": "A"})
+        ws.operations.execute("label", {"clips": [x.id for x in clips[12:24]], "label": OTHER})
+        ws.operations.execute("label", {"clips": [x.id for x in clips[24:28]], "label": "B"})
+        assert "B" in ws.trained.get("waiting", {})
+        found = ws.groups("ep1", include_other=True)
+        assert len(found) == 1
+        assert found[0]["hint"] is not None
+        assert found[0]["hint"]["name"] == "B"
+    finally:
+        ws.close()
+
+
+def test_fork_clip_independent_trim_export_and_undo(tmp_path: Path) -> None:
+    """Forking a clip creates an independent sibling copy that can be trimmed, edited, labeled,
+    exported separately, and removed cleanly via Undo."""
+    import soundfile as sf
+
+    root = _workspace(tmp_path)
+    sf.write(root / "episodes/ep1/ep1.wav", np.zeros(44100 * 60), 44100)
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    orig = state.workspace.clips[0]
+    orig_count = len(state.workspace.clips)
+
+    forked = client.post("/api/clip/fork", json={"clip": orig.id})
+    assert forked.status_code == 200
+    fork_clip = forked.json()["clip"]
+    fork_id = fork_clip["id"]
+    assert fork_id == f"{orig.id}_f1"
+    assert len(state.workspace.clips) == orig_count + 1
+    assert state.workspace.clips[1].id == fork_id
+
+    # Independently trim orig to first half and fork to second half, with different text.
+    r1 = client.post(
+        "/api/clip/edit",
+        json={"clip": orig.id, "start": orig.start, "end": orig.start + 0.6, "text": "前半句"},
+    )
+    assert r1.status_code == 200
+    r2 = client.post(
+        "/api/clip/edit",
+        json={"clip": fork_id, "start": orig.start + 0.8, "end": orig.end, "text": "后半句"},
+    )
+    assert r2.status_code == 200
+    assert r1.json()["clip"]["text"] == "前半句"
+    assert r2.json()["clip"]["text"] == "后半句"
+
+    # Label both and export: both halves export as separate files.
+    client.post("/api/label", json={"clips": [orig.id, fork_id], "label": "A"})
+    exported = client.post(
+        "/api/export",
+        json={
+            "roles": ["A"],
+            "include_auto": False,
+            "form": "folder",
+            "out": str(tmp_path / "out-fork"),
+        },
+    ).json()
+    assert exported["files"] == 2
+
+    # Undo label, undo fork edit, undo orig edit, undo fork -> fork disappears cleanly.
+    for _ in range(4):
+        assert client.post("/api/undo", json={}).status_code == 200
+    assert fork_id not in state.workspace.by_id
+    assert len(state.workspace.clips) == orig_count
+
+
+def test_export_preview_and_purity_budget(tmp_path: Path) -> None:
+    """`/api/export-preview` estimates counts, duration, and expected false positives under a
+    calibrated purity budget, and `/api/export` enforces the same `min_purity` cutoff."""
+    import soundfile as sf
+
+    from avoc.model import Guess
+
+    root = _workspace(tmp_path)
+    sf.write(root / "episodes/ep1/ep1.wav", np.zeros(44100 * 60), 44100)
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    clips = state.workspace.clips
+    client.post("/api/label", json={"clips": [clips[0].id], "label": "A"})
+
+    # Inject calibrated auto guesses for clips 1 (0.995) and 2 (0.80) belonging to A.
+    state.guesses[clips[1].row] = Guess(
+        names=("A", OTHER), probabilities=(0.995, 0.005), similarity=0.95, familiar=True
+    )
+    state.guesses[clips[2].row] = Guess(
+        names=("A", OTHER), probabilities=(0.80, 0.20), similarity=0.85, familiar=True
+    )
+
+    # Without purity budget: both auto clips are included (confirmed 1 + auto 2).
+    loose = client.post(
+        "/api/export-preview",
+        json={"roles": ["A"], "include_auto": True, "min_purity": None},
+    ).json()
+    assert loose["confirmed"] == 1
+    assert loose["auto"] == 2
+    assert loose["by_role"]["A"]["auto"] == 2
+    assert loose["expected_fp"] == pytest.approx(0.205, abs=0.01)
+
+    # Strict 0.99 purity budget: only clip 1 (0.995) fits; adding clip 2 drops mean to 0.8975.
+    strict = client.post(
+        "/api/export-preview",
+        json={"roles": ["A"], "include_auto": True, "min_purity": 0.99},
+    ).json()
+    assert strict["confirmed"] == 1
+    assert strict["auto"] == 1
+    assert strict["min_confidence"] == pytest.approx(0.995, abs=1e-3)
+    assert strict["expected_fp"] == pytest.approx(0.01, abs=0.01)
+
+    # Actual export respects the exact same min_purity cutoff (1 confirmed + 1 auto = 2 files).
+    exported = client.post(
+        "/api/export",
+        json={
+            "roles": ["A"],
+            "include_auto": True,
+            "min_purity": 0.99,
+            "form": "folder",
+            "out": str(tmp_path / "out-strict"),
+        },
+    ).json()
+    assert exported["files"] == 2
+
+
+def test_export_formats_downsampling_and_qa_outliers(tmp_path: Path) -> None:
+    """Export supports fish-speech (.lab), jsonl (metadata.jsonl), polyphase downsampling
+    (never upsampling), and pre-export Dataset QA flags voiceprint centroid outliers."""
+    import json
+
+    import soundfile as sf
+
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    # 5 clips of speaker A + 1 orthogonal mislabeled outlier clip (all 48 kHz with Japanese text).
+    a_vec = np.array([1.0, 0.0, 0.0])
+    bad_vec = np.array([0.0, 1.0, 0.0])
+    vecs = np.array([a_vec] * 5 + [bad_vec], dtype=float)
+    spans = [
+        {"start": 2.0 * i, "end": 2.0 * i + 1.8, "text": f"こんにちは{i}"} for i in range(len(vecs))
+    ]
+    episode(root / "episodes", "ep1", vecs, spans)
+    ep_dir = root / "episodes/ep1"
+    sf.write(ep_dir / "ep1.wav", np.zeros(48_000 * 20), 48_000)
+    srt_lines = []
+    for i, sp in enumerate(spans, start=1):
+        s0, s1 = int(sp["start"]), int(sp["end"])
+        m0, m1 = round((sp["start"] - s0) * 1000), round((sp["end"] - s1) * 1000)
+        srt_lines.append(
+            f"{i}\n00:00:{s0:02d},{m0:03d} --> 00:00:{s1:02d},{m1:03d}\n{sp['text']}\n"
+        )
+    sub_path = ep_dir / "cut.srt"
+    sub_path.write_text("\n".join(srt_lines), encoding="utf-8")
+    meta_path = ep_dir / "episode.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["subtitles"] = "cut.srt"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    clips = state.workspace.clips
+    client.post("/api/label", json={"clips": [c.id for c in clips], "label": "A"})
+
+    # QA must detect the 1 orthogonal outlier among 6 confirmed clips.
+    preview = client.post(
+        "/api/export-preview",
+        json={"roles": ["A"], "include_auto": False, "form": "fish-speech"},
+    ).json()
+    assert preview["qa"]["median_seconds"] == pytest.approx(1.8, abs=0.05)
+    assert len(preview["qa"]["outliers"]) == 1
+    assert preview["qa"]["outliers"][0]["id"] == clips[-1].id
+    assert preview["qa"]["outliers"][0]["similarity"] < 0.45
+
+    # Fish Speech format writes sibling .lab files and downsamples 48 kHz -> 24 kHz.
+    fish_out = tmp_path / "out-fish"
+    fish_res = client.post(
+        "/api/export",
+        json={
+            "roles": ["A"],
+            "form": "fish-speech",
+            "sample_rate": 24000,
+            "out": str(fish_out),
+        },
+    ).json()
+    assert fish_res["files"] == 6
+    wavs = sorted(fish_out.rglob("*.wav"))
+    labs = sorted(fish_out.rglob("*.lab"))
+    assert len(wavs) == 6 and len(labs) == 6
+    assert sf.info(str(wavs[0])).samplerate == 24000
+    assert labs[0].read_text(encoding="utf-8") == "こんにちは0"
+
+    # JSONL format writes metadata.jsonl with relative posix file_name and keeps 48 kHz if None.
+    jsonl_out = tmp_path / "out-jsonl"
+    jsonl_res = client.post(
+        "/api/export",
+        json={"roles": ["A"], "form": "jsonl", "out": str(jsonl_out)},
+    ).json()
+    assert jsonl_res["files"] == 6
+    meta_lines = (jsonl_out / "metadata.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(meta_lines) == 6
+    first = json.loads(meta_lines[0])
+    assert first["language"] == "ja"
+    assert first["text"] == "こんにちは0"
+    assert (jsonl_out / first["file_name"]).is_file()
+    assert sf.info(str(jsonl_out / first["file_name"])).samplerate == 48000
+
+
+def test_export_viz_returns_confidence_candidates_and_2d_clusters(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    a, b, o = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+    feats = np.array([a] * 11 + [b] * 11 + [o] * 11, dtype=float)
+    spans = [{"start": 2.0 * i, "end": 2.0 * i + 1.5} for i in range(33)]
+    episode(root / "episodes", "ep1", feats, spans)
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    clips = state.workspace.clips
+    client.post("/api/label", json={"clips": [c.id for c in clips[:10]], "label": "A"})
+    client.post("/api/label", json={"clips": [c.id for c in clips[11:21]], "label": "B"})
+    client.post("/api/label", json={"clips": [c.id for c in clips[22:32]], "label": OTHER})
+
+    viz = client.post("/api/export-viz", json={"roles": ["A", "B"]}).json()
+    assert [r["name"] for r in viz["roles"]] == ["A", "B"]
+    assert len(viz["confirmed_durations"]) == 20
+    assert len(viz["candidates"]) == 2
+    assert len(viz["scatter"]) == 32
+    assert {c["name"] for c in viz["centroids"]} == {"A", "B"}
+    assert viz["projection"] == "centroid_pca"

@@ -4,6 +4,8 @@ Collects an anime character's lines, one character at a time. For the project ov
 
 ## Before you start
 
+**First principles is the only design criterion.** Any module, algorithm, cache format, or interface flow may be redesigned from scratch when the math, physics, or real workspace measurements show a cleaner or stronger solution; legacy patches carry no veto power.
+
 When `private/docs/DECISIONS.md` is available, read it before changing an approach. **Do not reopen a ruled-out path** without new data. Private implementation notes and experiments are indexed in `private/docs/index.md`; keep them out of public docs. A public checkout does not need these files.
 
 Other docs are found through `docs/index.md`. That page also says what each doc covers and what it does not, and how to maintain them. **One fact is written in one place only. Elsewhere, only a link.** Before changing `web/`, read `docs/UI_DESIGN.md` and `docs/CONTRIBUTING.md#common-web-pitfalls`.

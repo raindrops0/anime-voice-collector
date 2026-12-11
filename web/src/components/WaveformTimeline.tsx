@@ -1,5 +1,5 @@
 import { cn } from "cn";
-import { RotateCcwIcon, SlidersHorizontalIcon } from "lucide-react";
+import { CopyPlusIcon, RotateCcwIcon, SlidersHorizontalIcon } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent, type RefObject } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,13 +8,9 @@ import { call, type Clip, type Summary } from "../api";
 import { stamp } from "../format";
 import { tr } from "../language";
 import type { Player } from "../playback";
+import { cacheWaveform, getCachedWaveform, type WaveformData } from "../waveformCache";
 import { Tag } from "./Pills";
-
-interface WaveformData {
-  window_start: number;
-  window_end: number;
-  peaks: number[];
-}
+import { Tip } from "./Tip";
 
 interface EditClipResponse {
   clip: Clip;
@@ -22,15 +18,6 @@ interface EditClipResponse {
 }
 
 const MIN_LEN = 0.05;
-const WAVE_CACHE = new Map<string, WaveformData>();
-
-function cacheWaveform(key: string, data: WaveformData) {
-  if (WAVE_CACHE.size > 120) {
-    const first = WAVE_CACHE.keys().next().value;
-    if (first !== undefined) WAVE_CACHE.delete(first);
-  }
-  WAVE_CACHE.set(key, data);
-}
 
 interface WaveformTimelineProps {
   clip: Clip;
@@ -40,6 +27,7 @@ interface WaveformTimelineProps {
   /* Reports live unsaved boundaries to Stage/EpisodePlayer so video + vocals preview in sync. */
   onDraftRange: (range: { start: number; end: number } | null) => void;
   onSaved: (clip: Clip, state: Summary) => void;
+  onForked?: (clip: Clip, state: Summary) => void;
   onError: (message: string) => void;
 }
 
@@ -49,6 +37,7 @@ export function WaveformTimeline({
   toggleSignal,
   onDraftRange,
   onSaved,
+  onForked,
   onError,
 }: WaveformTimelineProps) {
   const [winPad, setWinPad] = useState<2 | 5>(2);
@@ -65,6 +54,7 @@ export function WaveformTimeline({
     text: clip.spoken_problem ? "" : clip.spoken || clip.text,
   });
   const [saving, setSaving] = useState(false);
+  const [forking, setForking] = useState(false);
 
   /* Reset draft whenever the focused clip changes or its saved bounds/text update. */
   const baseText = clip.spoken_problem ? "" : clip.spoken || clip.text;
@@ -103,10 +93,10 @@ export function WaveformTimeline({
     error?: string;
   }>(() => ({
     key: cacheKey,
-    data: WAVE_CACHE.get(cacheKey) ?? null,
+    data: getCachedWaveform(cacheKey) ?? null,
   }));
   useEffect(() => {
-    const cached = WAVE_CACHE.get(cacheKey);
+    const cached = getCachedWaveform(cacheKey);
     if (cached) {
       setWaveState({ key: cacheKey, data: cached });
       return;
@@ -114,8 +104,9 @@ export function WaveformTimeline({
     let alive = true;
     call<WaveformData>(`/api/clip/${encodeURIComponent(clip.id)}/waveform?pad=${winPad}&bins=160`)
       .then((d) => {
+        if (!alive) return;
         cacheWaveform(cacheKey, d);
-        if (alive) setWaveState({ key: cacheKey, data: d });
+        setWaveState({ key: cacheKey, data: d });
       })
       .catch((e) => {
         if (alive)
@@ -247,7 +238,8 @@ export function WaveformTimeline({
   const onTrackClick = (e: PointerEvent<HTMLDivElement>) => {
     if (dragging.current) return;
     const t = timeFromClientX(e.clientX);
-    playerRef.current?.seek(t, true);
+    const winEnd = winStart + winSpan;
+    playerRef.current?.seek(t, true, t > end - 0.01 ? winEnd : undefined);
   };
 
   const nudgeStart = (delta: number) => {
@@ -319,6 +311,24 @@ export function WaveformTimeline({
     }
   };
 
+  const fork = async () => {
+    if (!onForked || forking || saving) return;
+    setForking(true);
+    try {
+      const res = await call<EditClipResponse>("/api/clip/fork", { clip: clip.id });
+      setExpanded(true);
+      onForked(res.clip, res.state);
+    } catch (e) {
+      onError(
+        e instanceof Error
+          ? e.message
+          : tr("复制失败，请确认本地服务仍在运行后重试。", "Failed to duplicate clip."),
+      );
+    } finally {
+      setForking(false);
+    }
+  };
+
   const leftPct = toPct(start);
   const rightPct = toPct(end);
   const origLeftPct = toPct(clip.orig_start);
@@ -355,6 +365,26 @@ export function WaveformTimeline({
               </button>
             ))}
           </div>
+          {onForked && (
+            <Tip
+              text={tr(
+                "复制一条相同片段，便于把中间有杂音的句子分别精修成前半句和后半句",
+                "Duplicate this line so you can trim the two copies into clean halves around a mid-clip noise",
+              )}
+            >
+              <Button
+                type="button"
+                variant="outline"
+                size="xs"
+                className="h-6 gap-1 px-2 text-xs"
+                disabled={forking || saving}
+                onClick={() => void fork()}
+              >
+                <CopyPlusIcon className="size-3" />
+                {tr("复制", "Duplicate")}
+              </Button>
+            </Tip>
+          )}
           <Button
             type="button"
             variant={expanded || dirty ? "secondary" : "outline"}

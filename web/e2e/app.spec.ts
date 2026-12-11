@@ -94,11 +94,47 @@ test("the add dialog opens from the episode menu and closes with Escape", async 
   await expect(page.getByText("Video file")).toBeHidden();
 });
 
-test("the shortcuts dialog opens with ? and closes with Escape", async ({ page }) => {
+test("the shortcuts popover opens near its button with ? and closes with Escape", async ({
+  page,
+}) => {
   await open(page);
+  const trigger = page.getByRole("button", { name: "All shortcuts" });
+  const triggerBox = await trigger.boundingBox();
   await page.keyboard.press("?");
   const title = page.getByText("Keyboard shortcuts", { exact: true });
   await expect(title).toBeVisible();
+  const popup = page.locator("[data-slot=popover-content]").last();
+  const popupBox = await popup.boundingBox();
+  expect(triggerBox).not.toBeNull();
+  expect(popupBox).not.toBeNull();
+  if (triggerBox && popupBox) {
+    /* Anchored just below the top-right ? button, aligned to its right edge. */
+    expect(popupBox.y).toBeGreaterThanOrEqual(triggerBox.y + triggerBox.height);
+    expect(popupBox.y).toBeLessThan(triggerBox.y + triggerBox.height + 24);
+    expect(Math.abs(popupBox.x + popupBox.width - (triggerBox.x + triggerBox.width))).toBeLessThan(
+      24,
+    );
+  }
+  await page.keyboard.press("Escape");
+  await expect(title).toBeHidden();
+});
+
+test("the workspace switcher popover opens near its top-left button", async ({ page }) => {
+  await open(page);
+  const trigger = page.getByRole("button", { name: /Switch workspace/ });
+  const triggerBox = await trigger.boundingBox();
+  await trigger.click();
+  const title = page.getByText("Switch workspace", { exact: true });
+  await expect(title).toBeVisible();
+  const popup = page.locator("[data-slot=popover-content]").last();
+  const popupBox = await popup.boundingBox();
+  expect(triggerBox).not.toBeNull();
+  expect(popupBox).not.toBeNull();
+  if (triggerBox && popupBox) {
+    expect(popupBox.y).toBeGreaterThanOrEqual(triggerBox.y + triggerBox.height);
+    expect(popupBox.y).toBeLessThan(triggerBox.y + triggerBox.height + 24);
+    expect(Math.abs(popupBox.x - triggerBox.x)).toBeLessThan(24);
+  }
   await page.keyboard.press("Escape");
   await expect(title).toBeHidden();
 });

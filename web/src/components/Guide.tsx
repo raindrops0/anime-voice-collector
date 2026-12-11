@@ -38,7 +38,7 @@ interface Step {
   language?: boolean;
 }
 
-const steps = (demo: boolean): Step[] => [
+const steps = (demo: boolean, minLabels: number): Step[] => [
   {
     /* In both languages, since the person may not read the one shown. */
     title: "界面语言 / Language",
@@ -112,8 +112,8 @@ const steps = (demo: boolean): Step[] => [
     view: "scene",
     body: withKeys(
       tr(
-        "按时间顺序排列本集全部片段，边看边标。某个角色已确认满 10 条、且标注了若干「不是目标」后，模型就会开始预测：预测正确按 [Enter]。每次标注都会触发模型重新训练。",
-        'Every line of the episode in order, to label while you watch. Once a character has 10 confirmed lines and a few others are "Not a target", the machine starts guessing: press [Enter] when it is right. It retrains after every label.',
+        `按时间顺序浏览本集台词。确认某个角色的 ${minLabels} 句台词，再确认至少 1 句是别人说的，模型就会开始预测。猜对时按 [Enter]。每次标注后模型都会重新训练。`,
+        `Watch and label lines in order. Confirm ${minLabels} lines by one character and at least one by someone else to start getting guesses. Press [Enter] to accept a correct guess. Each label retrains the model.`,
       ),
     ),
   },
@@ -241,6 +241,7 @@ function place(lit: Box | null, height: number): { left: number; top: number } {
 
 export function Guide({
   progress,
+  minLabels,
   demo,
   hidden,
   setView,
@@ -248,6 +249,7 @@ export function Guide({
   onClose,
 }: {
   progress: GuideProgress;
+  minLabels: number;
   demo: boolean;
   /* Another dialog is open, such as naming the new target: the walk-through steps aside until it closes. */
   hidden: boolean;
@@ -256,7 +258,7 @@ export function Guide({
   /* `finished`: the last step was reached and closed with its button. */
   onClose: (finished: boolean) => void;
 }) {
-  const all = steps(demo);
+  const all = steps(demo, minLabels);
   const [at, setAt] = useState(0);
   const step = all[at];
   const last = at === all.length - 1;

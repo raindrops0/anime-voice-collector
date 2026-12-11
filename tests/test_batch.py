@@ -102,8 +102,14 @@ def test_separate_media_batch_skips_existing_and_supports_overwrite(
     )
 
     def fake_sep(
-        _src: Path, sep_out: Path, _models: Path, _sr: int, precision: str = "fp32"
+        _src: Path,
+        sep_out: Path,
+        _models: Path,
+        _sr: int,
+        model_filename: str = "",
+        precision: str = "fp32",
     ) -> Path:
+        assert model_filename == audio.SEPARATION_MODEL_CPU
         calls.append(precision)
         sep_out.mkdir(parents=True, exist_ok=True)
         out = sep_out / "source_(Vocals).flac"

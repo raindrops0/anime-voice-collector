@@ -248,6 +248,79 @@ def voice_span(
     return out_start, out_end
 
 
+def _spectral_change_cut(
+    audio: Any,
+    sample_rate: int,
+    lo_t: float,
+    hi_t: float,
+    prior: float,
+) -> float | None:
+    """Find the strongest speaker-timbre jump in `[lo_t, hi_t]` via sliding-window log-spectrum.
+
+    Used only when a multi-speaker subtitle span has no silence valley deeper than 4 dB
+    (seamless turn latching). Compares adjacent 200 ms windows of log power spectra (80-6000 Hz)
+    at 20 ms steps and returns the peak cosine-distance time if it clearly stands out above the
+    local median (`>= 0.15` jump).
+    """
+    import numpy as np
+
+    win_sec = 0.20
+    hop_sec = 0.02
+    pad_lo = max(0.0, lo_t - win_sec)
+    pad_hi = min(len(audio) / sample_rate, hi_t + win_sec)
+    i0 = int(pad_lo * sample_rate)
+    i1 = int(pad_hi * sample_rate)
+    seg = np.asarray(audio[i0:i1], dtype=np.float64)
+    n_fft = 512
+    hop = max(1, int(hop_sec * sample_rate))
+    if len(seg) < n_fft + hop * 6:
+        return None
+    n_frames = 1 + (len(seg) - n_fft) // hop
+    hann = np.hanning(n_fft)
+    freqs = np.fft.rfftfreq(n_fft, d=1.0 / sample_rate)
+    band = (freqs >= 80.0) & (freqs <= min(6000.0, sample_rate * 0.45))
+    if not band.any():
+        return None
+    # Group FFT bins into 24 log-spaced coarse bands for timbre stability.
+    band_idx = np.flatnonzero(band)
+    edges = np.unique(np.geomspace(band_idx[0] + 1, band_idx[-1] + 2, 25).astype(np.int64) - 1)
+    if len(edges) < 4:
+        return None
+
+    feats = np.empty((n_frames, len(edges) - 1), dtype=np.float64)
+    for k in range(n_frames):
+        frame = seg[k * hop : k * hop + n_fft] * hann
+        power = np.abs(np.fft.rfft(frame)) ** 2
+        for b in range(len(edges) - 1):
+            feats[k, b] = np.log(float(power[edges[b] : edges[b + 1]].mean()) + 1e-12)
+
+    w_frames = max(2, round(win_sec / hop_sec))
+    if n_frames < 2 * w_frames + 1:
+        return None
+    dists: list[tuple[float, float]] = []
+    for c in range(w_frames, n_frames - w_frames):
+        t_c = pad_lo + (c * hop + n_fft * 0.5) / sample_rate
+        if t_c < lo_t or t_c > hi_t:
+            continue
+        left = feats[c - w_frames : c].mean(axis=0)
+        right = feats[c : c + w_frames].mean(axis=0)
+        left -= left.mean()
+        right -= right.mean()
+        denom = float(np.linalg.norm(left) * np.linalg.norm(right))
+        dist = 1.0 - float(np.dot(left, right)) / max(denom, 1e-12)
+        dists.append((t_c, dist))
+    if len(dists) < 3:
+        return None
+    vals = np.array([d for _, d in dists], dtype=np.float64)
+    times = np.array([t for t, _ in dists], dtype=np.float64)
+    half_span = max(0.5 * (hi_t - lo_t), 1e-6)
+    pen = 0.08 * ((times - prior) / half_span) ** 2
+    best = int(np.argmax(vals - pen))
+    if float(vals[best] - np.median(vals)) >= 0.15:
+        return float(times[best])
+    return None
+
+
 def split_turn_acoustically(
     audio: Any,
     sample_rate: int,
@@ -257,12 +330,13 @@ def split_turn_acoustically(
     *,
     levels: Any = None,
 ) -> list[tuple[float, float]]:
-    """Split a multi-speaker subtitle span `[start, end]` at acoustic silence valleys.
+    """Split a multi-speaker subtitle span `[start, end]` at acoustic silence valleys, falling
+    back to a sliding-window spectral speaker-change peak on seamless turns.
 
     Instead of dividing time blindly by syllable proportions, each internal boundary searches a
     bounded window around its syllable-weighted prior for the deepest smoothed energy valley in
-    the separated vocal track. A gentle quadratic prior keeps the split near the syllable estimate
-    when speakers overlap without a pause.
+    the separated vocal track. When speakers latch with no pause (no valley >= 4 dB deeper than
+    the prior), a lightweight 200 ms log-spectrum cosine-jump detector locates the timbre change.
     """
     import numpy as np
 
@@ -312,6 +386,7 @@ def split_turn_acoustically(
         if float(smooth[prior_f] - window[best_pos]) >= 4.0:
             cuts.append(float(times[best_pos]))
         else:
-            cuts.append(prior)
+            change_t = _spectral_change_cut(audio, sample_rate, lo_t, hi_t, prior)
+            cuts.append(change_t if change_t is not None else prior)
     cuts.append(end)
     return [(cuts[i], cuts[i + 1]) for i in range(len(weights))]

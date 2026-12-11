@@ -19,6 +19,17 @@ export type {
   UpdateStatus,
 } from "./generated";
 
+export interface WorkspaceInfo {
+  path: string;
+  name: string;
+  missing: boolean;
+  active: boolean;
+  last_opened: string | null;
+  episodes: number;
+  clips: number;
+  targets: { name: string; confirmed: number }[];
+}
+
 export interface AudioTracks {
   tracks: {
     number: number;
@@ -41,6 +52,8 @@ export interface HistoryEntry {
   /* The steps this one takes back; empty for an ordinary step. */
   undo_of: number[];
   lines: number;
+  /* The first line ID touched by this step, so clicking it can jump to that line in Scenes. */
+  first?: string | null;
   /* The first line's text and episode, so the step can be recognized. */
   text: string | null;
   episode: string | null;
@@ -68,6 +81,7 @@ export interface Group {
   size: number;
   seconds: number;
   hint: { name: string; share: number } | null;
+  representatives?: string[];
   clips: Clip[];
 }
 
@@ -205,6 +219,75 @@ export interface Adding {
   seconds: number;
   /* Every episode of the latest queue, in order; empty when a single episode was added. */
   queue?: { episode: string; state: "waiting" | "running" | "done" | "failed" | "stopped" }[];
+}
+
+export interface ExportQaOutlier {
+  id: string;
+  role: string;
+  episode: string;
+  start: number;
+  text: string;
+  similarity: number;
+  confirmed: boolean;
+}
+
+export interface ExportQa {
+  short_under_1_5s: number;
+  long_over_12s: number;
+  median_seconds: number;
+  min_seconds: number;
+  max_seconds: number;
+  missing_text: number;
+  outliers: ExportQaOutlier[];
+}
+
+export interface ExportPreview {
+  confirmed: number;
+  confirmed_seconds: number;
+  auto: number;
+  auto_seconds: number;
+  expected_fp: number;
+  expected_purity: number;
+  min_confidence: number | null;
+  by_role: Record<
+    string,
+    { confirmed: number; auto: number; seconds: number; expected_fp: number }
+  >;
+  qa: ExportQa;
+}
+
+export interface ExportVizCandidate {
+  r: number;
+  p: number;
+  d: number;
+}
+
+export interface ExportVizPoint {
+  x: number;
+  y: number;
+  r: number;
+  c: boolean;
+  p: number;
+  d: number;
+  ep: string;
+  t: string;
+}
+
+export interface ExportVizCentroid {
+  r: number;
+  name: string;
+  x: number;
+  y: number;
+}
+
+export interface ExportViz {
+  auto_confidence: number;
+  roles: { name: string; confirmed: number; confirmed_seconds: number }[];
+  candidates: ExportVizCandidate[];
+  confirmed_durations: number[];
+  scatter: ExportVizPoint[];
+  centroids: ExportVizCentroid[];
+  projection: "centroid_pca" | "pca";
 }
 
 export interface ExportResult {

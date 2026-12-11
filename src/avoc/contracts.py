@@ -91,8 +91,21 @@ class AvatarBody(Input):
 class ExportBody(Input):
     roles: list[str]
     include_auto: bool = False
+    min_purity: float | None = Field(default=None, ge=0.5, le=1.0)
     form: str = "gpt-sovits"
+    sample_rate: Literal[24000, 32000, 44100] | None = None
     out: str
+
+
+class ExportPreviewBody(Input):
+    roles: list[str]
+    include_auto: bool = False
+    min_purity: float | None = Field(default=None, ge=0.5, le=1.0)
+    form: str = "gpt-sovits"
+
+
+class ExportVizBody(Input):
+    roles: list[str]
 
 
 class AddBody(Input):
@@ -147,6 +160,10 @@ class PairsBody(Input):
 
 class ForgetBody(Input):
     episode: str
+
+
+class WorkspacePathBody(Input):
+    path: str
 
 
 class SubtitleStylesBody(Input):
@@ -242,6 +259,10 @@ class EditClipBody(Input):
     end: float | None = None
     text: str | None = None
     reset: bool = False
+
+
+class ForkClipBody(Input):
+    clip: str
 
 
 Status = Literal["confirmed", "auto", "review", "unlabeled", "skipped", "ignored", "likely_low"]

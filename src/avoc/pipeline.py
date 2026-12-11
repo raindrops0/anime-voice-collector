@@ -120,6 +120,7 @@ def prepare(
     spoken: str | None = None,
     skip_separation: bool = False,
     move_vocals: bool = False,
+    move_audio: bool = False,
 ) -> dict[str, Any]:
     """Each subtitle line is a clip. When the subtitles are in the spoken language alone, an entry
     where two people speak becomes one clip per person (see `turn_lines` in
@@ -147,10 +148,12 @@ def prepare(
     """
     from avoc.audio import (
         MODELS_DIR,
+        SEPARATION_MODEL,
+        SEPARATION_MODEL_CPU,
         audio_info,
         audio_tracks,
         can_read,
-        detect_speech,
+        detect_speech_with_probs,
         extract_audio,
         make_analysis_copy,
         separate_vocals,
@@ -218,6 +221,7 @@ def prepare(
             )
         )
     out.mkdir(parents=True)
+    source_audio = audio
     if audio is None:
         audio = out / "source.flac"
         extract_audio(video, audio, track or 0)
@@ -256,17 +260,24 @@ def prepare(
                 )
             )
     if vocals is None:
-        # Half precision is only faster on the GPU, so use full precision on the CPU.
+        # Half precision is only faster on the GPU; on CPU-only machines use the fast ONNX model.
         precision = "fp16" if device == "cuda" else "fp32"
+        sep_model = SEPARATION_MODEL if device == "cuda" else SEPARATION_MODEL_CPU
         vocals = separate_vocals(
-            audio, out / "separated", MODELS_DIR, source.sample_rate, precision=precision
+            audio,
+            out / "separated",
+            MODELS_DIR,
+            source.sample_rate,
+            model_filename=sep_model,
+            precision=precision,
         )
     analysis = out / "analysis_16k.wav"
     make_analysis_copy(vocals, analysis)
     overlap = None
+    speech_probs: Any = None
     parts = [(0.0, offset)] if offset is not None else None
     if parts is None:
-        speech = detect_speech(analysis)
+        speech, speech_probs = detect_speech_with_probs(analysis)
         parts, overlap = find_offsets(lines, speech, source.duration)
         offset = parts[0][1]
         if not alignment_matches(lines, speech, source.duration, parts, overlap):
@@ -285,10 +296,24 @@ def prepare(
     # Remove duplicate times from bilingual subtitles. Do not join adjacent lines. Each line's ends
     # move inward to its voice (see stages/trim.py); nothing is dropped.
     spans = sorted({(max(0.0, a), min(source.duration, b)) for a, b in shift_lines(lines, parts)})
-    rows = segment_rows(name, tightened(analysis, [(a, b) for a, b in spans if b > a]))
+    rows = segment_rows(
+        name,
+        tightened(analysis, [(a, b) for a, b in spans if b > a], speech_probs=speech_probs),
+    )
     if not rows:
         raise ValueError(say("字幕全都落在音轨外面", "All subtitles fall outside the audio track"))
-    unlink_after: Path | None = None
+    unlink_after: list[Path] = []
+    if move_audio and source_audio is not None:
+        dest_audio = out / f"source{source_audio.suffix or '.flac'}"
+        if source_audio.resolve() != dest_audio.resolve():
+            try:
+                os.link(source_audio, dest_audio)
+            except OSError:
+                shutil.copy2(source_audio, dest_audio)
+            unlink_after.append(source_audio)
+        if vocals == source_audio:
+            vocals = dest_audio
+        audio = dest_audio
     if move_vocals and source_vocals is not None:
         # Place a copy/hardlink into the episode folder and only unlink the user's source vocal
         # file after `segments.json` and `episode.json` are saved, so a late error or interrupt
@@ -302,12 +327,12 @@ def prepare(
                     os.link(source_vocals, dest)
                 except OSError:
                     shutil.copy2(source_vocals, dest)
-                unlink_after = source_vocals
+                unlink_after.append(source_vocals)
             vocals = dest
         else:
             dest = sep_dir / f"{source_vocals.stem}.flac"
             shutil.move(str(vocals), str(dest))
-            unlink_after = source_vocals
+            unlink_after.append(source_vocals)
             vocals = dest
     episode = {
         "schema": "episode.v1",
@@ -329,8 +354,8 @@ def prepare(
     }
     write_json(out / "segments.json", rows)
     save_episode(out, episode)
-    if unlink_after is not None:
-        unlink_after.unlink(missing_ok=True)
+    for path in unlink_after:
+        path.unlink(missing_ok=True)
     return {
         "episode": name,
         "segments": len(rows),
@@ -341,7 +366,12 @@ def prepare(
     }
 
 
-def tightened(analysis: Path, spans: list[tuple[float, float]]) -> list[dict[str, float]]:
+def tightened(
+    analysis: Path,
+    spans: list[tuple[float, float]],
+    *,
+    speech_probs: Any = None,
+) -> list[dict[str, float]]:
     """One clip per subtitle span, its ends moved inward to the voice in the separated vocals
     (`analysis` is their 16 kHz copy). Adjacent spans that share an exact boundary (such as
     multi-speaker turns split from one subtitle entry) have their internal cut point refined to
@@ -377,7 +407,14 @@ def tightened(analysis: Path, spans: list[tuple[float, float]]) -> list[dict[str
         prev_end = running_max_end
         next_start = working[i + 1][0] if i + 1 < len(working) else None
         start, end = voice_span(
-            mono, rate, wa, wb, prev_end=prev_end, next_start=next_start, levels=levels
+            mono,
+            rate,
+            wa,
+            wb,
+            prev_end=prev_end,
+            next_start=next_start,
+            levels=levels,
+            speech_probs=speech_probs,
         )
         rows.append({"start": start, "end": end, "line_start": a, "line_end": b})
         running_max_end = wb if running_max_end is None else max(running_max_end, wb)
@@ -627,6 +664,7 @@ def add_episode(
     vocals: Path | None = None,
     skip_separation: bool = False,
     move_vocals: bool = False,
+    move_audio: bool = False,
 ) -> dict[str, Any]:
     """One command adds one episode: `prepare`, the few voiceprints the interface needs, and the
     secondary subtitles if given. `report` gets one line for each step. `styles` are the subtitle
@@ -645,7 +683,8 @@ def add_episode(
     "output folder already exists". If no episode name is given, first look for an episode already
     processed with the same video. If none is found, take the next `epNN`.
     """
-    from avoc.settings import DEFAULT_MODELS, GROUPING_MODEL
+    from avoc.settings import GROUPING_MODEL
+    from avoc.workspace import detect_workspace_models
 
     # Say a mistyped path before anything else is printed or loaded.
     if skip_separation and vocals is not None:
@@ -746,9 +785,17 @@ def add_episode(
                 )
             )
         else:
-            from avoc.audio import download_separation_model
+            from avoc.audio import (
+                MODELS_DIR,
+                SEPARATION_MODEL,
+                SEPARATION_MODEL_CPU,
+                download_separation_model,
+            )
 
-            download_separation_model(report)
+            sep_model = (
+                SEPARATION_MODEL if resolve_device(device) == "cuda" else SEPARATION_MODEL_CPU
+            )
+            download_separation_model(report, MODELS_DIR, sep_model)
             report(
                 say(
                     "正在提取音轨、分离人声并按字幕切分片段",
@@ -770,6 +817,7 @@ def add_episode(
                 spoken,
                 skip_separation,
                 move_vocals,
+                move_audio,
             )
         except BaseException:
             if out.exists():
@@ -827,7 +875,7 @@ def add_episode(
                 )
             )
 
-    models = list(dict.fromkeys((*DEFAULT_MODELS, GROUPING_MODEL)))
+    models = list(dict.fromkeys((*detect_workspace_models(workspace), GROUPING_MODEL)))
     for model in models:
         report(say(f"计算声纹：{model}", f"Computing voiceprints: {model}"))
         embed(out, model, device)
@@ -898,6 +946,8 @@ def separate_media(
     from avoc.audio import (
         MODELS_DIR,
         PRECISIONS,
+        SEPARATION_MODEL,
+        SEPARATION_MODEL_CPU,
         audio_info,
         audio_tracks,
         can_read,
@@ -937,6 +987,7 @@ def separate_media(
 
     resolved_device = resolve_device(device)
     chosen_precision = precision or ("fp16" if resolved_device == "cuda" else "fp32")
+    sep_model = SEPARATION_MODEL if resolved_device == "cuda" else SEPARATION_MODEL_CPU
     target_dir.mkdir(parents=True, exist_ok=True)
 
     done: list[str] = []
@@ -957,20 +1008,13 @@ def separate_media(
             )
         )
     if pending:
-        download_separation_model(report, MODELS_DIR)
+        download_separation_model(report, MODELS_DIR, model=sep_model)
 
-    total = len(pending)
-    for idx, (item, dest) in enumerate(pending, 1):
-        report(
-            say(
-                f"[{idx}/{total}] 正在分离人声：{item.name}",
-                f"[{idx}/{total}] Separating vocals: {item.name}",
-            )
-        )
-        with tempfile.TemporaryDirectory(
-            prefix=".avoc-sep-", dir=target_dir, ignore_cleanup_errors=True
-        ) as tmp:
-            tmp_path = Path(tmp)
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    def _prepare_item(item: Path) -> tuple[Path, Path, int]:
+        tmp_path = Path(tempfile.mkdtemp(prefix=".avoc-sep-", dir=target_dir))
+        try:
             tracks = audio_tracks(item)
             if not tracks and not can_read(item):
                 raise ValueError(
@@ -985,14 +1029,48 @@ def separate_media(
             extracted = tmp_path / "source.flac"
             extract_audio(item, extracted, track or 0)
             info = audio_info(extracted)
-            produced = separate_vocals(
-                extracted,
-                tmp_path / "out",
-                MODELS_DIR,
-                info.sample_rate,
-                precision=chosen_precision,
-            )
-            shutil.move(str(produced), str(dest))
-            done.append(str(dest))
+            return tmp_path, extracted, info.sample_rate
+        except BaseException:
+            shutil.rmtree(tmp_path, ignore_errors=True)
+            raise
+
+    total = len(pending)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="avoc-sep-prep") as prep_pool:
+        next_future: Future[tuple[Path, Path, int]] | None = (
+            prep_pool.submit(_prepare_item, pending[0][0]) if pending else None
+        )
+        try:
+            for idx, (item, dest) in enumerate(pending, 1):
+                assert next_future is not None
+                tmp_path, extracted, sample_rate = next_future.result()
+                next_future = (
+                    prep_pool.submit(_prepare_item, pending[idx][0]) if idx < total else None
+                )
+                try:
+                    report(
+                        say(
+                            f"[{idx}/{total}] 正在分离人声：{item.name}",
+                            f"[{idx}/{total}] Separating vocals: {item.name}",
+                        )
+                    )
+                    produced = separate_vocals(
+                        extracted,
+                        tmp_path / "out",
+                        MODELS_DIR,
+                        sample_rate,
+                        model_filename=sep_model,
+                        precision=chosen_precision,
+                    )
+                    shutil.move(str(produced), str(dest))
+                    done.append(str(dest))
+                finally:
+                    shutil.rmtree(tmp_path, ignore_errors=True)
+        finally:
+            if next_future is not None and not next_future.cancel():
+                try:
+                    leftover_tmp, _, _ = next_future.result()
+                    shutil.rmtree(leftover_tmp, ignore_errors=True)
+                except BaseException:
+                    pass
 
     return {"out": str(target_dir), "separated": done, "skipped": skipped}

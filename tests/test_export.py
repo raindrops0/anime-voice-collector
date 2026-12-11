@@ -149,3 +149,24 @@ def test_duplicate_bounds_do_not_overwrite_wav_or_mix_text(tmp_path: Path) -> No
     assert lines[0].endswith("|first line")
     assert lines[1].endswith("|second line")
     assert lines[0].split("|")[0] != lines[1].split("|")[0]
+
+
+@pytest.mark.parametrize("rate", [None, 24000])
+def test_short_loud_clip_respects_peak_limit(tmp_path: Path, rate: int | None) -> None:
+    vocals = tmp_path / "vocals.wav"
+    _tone(vocals, 48000, level=0.99)
+    [result] = export(
+        {"A": [Clip("ep", "a", 0, 0.2)]}, {"ep": vocals}, tmp_path / "out", sample_rate=rate
+    )
+    assert result.lufs_before is None
+    assert result.gain_db < 0
+    assert np.max(np.abs(sf.read(result.path)[0])) == pytest.approx(
+        10 ** (PEAK_CEILING / 20), abs=1e-6
+    )
+
+
+def test_invalid_audio_is_not_exported(tmp_path: Path) -> None:
+    vocals = tmp_path / "vocals.wav"
+    sf.write(vocals, np.full(48000, np.nan), 48000, subtype="FLOAT")
+    with pytest.raises(ValueError, match="invalid audio"):
+        export({"A": [Clip("ep", "a", 0, 0.2)]}, {"ep": vocals}, tmp_path / "out")

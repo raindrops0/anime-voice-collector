@@ -26,7 +26,10 @@ from avoc.contracts import (
     CommandBody,
     EditClipBody,
     ExportBody,
+    ExportPreviewBody,
+    ExportVizBody,
     ForgetBody,
+    ForkClipBody,
     JobView,
     LabelBody,
     PairsBody,
@@ -50,6 +53,7 @@ from avoc.contracts import (
     SummaryView,
     UpdateSettingsBody,
     UpdateStatusView,
+    WorkspacePathBody,
 )
 from avoc.contracts import (
     QueuedEpisode as QueuedEpisode,
@@ -62,7 +66,7 @@ from avoc.service import WorkspaceService as AppState
 from avoc.stages.captions import marked_note
 from avoc.updater import UpdateManager
 from avoc.video import COPY_FOLDER
-from avoc.workspace import DEFAULT_MODELS
+from avoc.workspace import detect_workspace_models
 
 STATIC = Path(__file__).parent / "static"
 
@@ -76,10 +80,11 @@ def reloaded_app() -> Any:
     change, with the workspace and models `avoc app` put in the environment."""
     models = tuple(m for m in os.environ.get(RELOAD_MODELS, "").split(",") if m)
     device = os.environ.get(RELOAD_DEVICE, "cpu")
+    ws_path = Path(os.environ[RELOAD_WORKSPACE])
     return create_app(
         AppState(
-            Path(os.environ[RELOAD_WORKSPACE]),
-            models or DEFAULT_MODELS,
+            ws_path,
+            models or detect_workspace_models(ws_path),
             device=device,
             background=True,
         )
@@ -96,6 +101,7 @@ DEMO_OFF = (
     "/api/subtitles",
     "/api/export",
     "/api/update",
+    "/api/workspaces",
 )
 """What the online demo turns off: everything that reads or writes files on the server's disk
 outside the workspace, or starts long work on it. Commands that add or export are refused in
@@ -103,7 +109,9 @@ outside the workspace, or starts long work on it. Commands that add or export ar
 
 
 def _demo_off(method: str, path: str) -> bool:
-    if path == "/api/doctor" or path == "/api/update" or path.startswith("/api/update/"):
+    if path in ("/api/doctor", "/api/update", "/api/workspaces") or path.startswith(
+        ("/api/update/", "/api/workspaces/")
+    ):
         return True
     return method == "POST" and any(path == p or path.startswith(p + "/") for p in DEMO_OFF)
 
@@ -299,6 +307,31 @@ def create_app(
             summary = state.summary()
             return {"state": summary, "clips": [state.view(c) for c in state.workspace.clips]}
 
+    @app.get("/api/workspaces")
+    def get_workspaces() -> list[dict[str, Any]]:
+        from avoc.workspaces import list_workspaces
+
+        with state.lock:
+            active_root = state.workspace.root
+        return list_workspaces(active_root)
+
+    @app.post("/api/workspaces/switch", response_model=SummaryView)
+    def post_switch_workspace(body: WorkspacePathBody) -> dict[str, Any]:
+        if not body.path.strip():
+            raise ValueError(say("请提供工作区路径", "Please provide a workspace path"))
+        return state.switch_workspace(clean_path(body.path))
+
+    @app.post("/api/workspaces/forget")
+    def post_forget_workspace(body: WorkspacePathBody) -> list[dict[str, Any]]:
+        from avoc.workspaces import forget_workspace, list_workspaces
+
+        if not body.path.strip():
+            raise ValueError(say("请提供工作区路径", "Please provide a workspace path"))
+        forget_workspace(str(clean_path(body.path)))
+        with state.lock:
+            active_root = state.workspace.root
+        return list_workspaces(active_root)
+
     @app.get("/api/state", response_model=SummaryView)
     def read_state() -> dict[str, Any]:
         with state.lock:
@@ -354,6 +387,10 @@ def create_app(
     def post_clip_edit(body: EditClipBody) -> dict[str, Any]:
         return state.operations.execute("edit_clip", body.model_dump())
 
+    @app.post("/api/clip/fork")
+    def post_clip_fork(body: ForkClipBody) -> dict[str, Any]:
+        return state.operations.execute("fork_clip", body.model_dump())
+
     @app.get("/api/clip/{clip_id}/waveform")
     def read_clip_waveform(clip_id: str, pad: float = 2.0, bins: int = 200) -> dict[str, Any]:
         try:
@@ -388,10 +425,29 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.post("/api/export-preview")
+    def post_export_preview(body: ExportPreviewBody) -> dict[str, Any]:
+        with state.lock:
+            return state.preview_export(
+                body.roles, body.include_auto, body.min_purity, form=body.form
+            )
+
+    @app.post("/api/export-viz")
+    def post_export_viz(body: ExportVizBody) -> dict[str, Any]:
+        with state.lock:
+            return state.export_viz(body.roles)
+
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:
         try:
-            return state.export(body.roles, body.include_auto, body.form, clean_path(body.out))
+            return state.export(
+                body.roles,
+                body.include_auto,
+                body.form,
+                clean_path(body.out),
+                min_purity=body.min_purity,
+                sample_rate=body.sample_rate,
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

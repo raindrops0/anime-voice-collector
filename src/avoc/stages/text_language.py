@@ -62,6 +62,14 @@ MIN_SHARE = 0.3
 """A place in the file is Japanese (or Korean) when at least this share of its lines are clearly
 Japanese (or Korean). In our Japanese subtitles it was 97%, in our Chinese ones 0%."""
 
+PURE_SHARE = 0.75
+"""Above this clear-language share, a place is monolingual Japanese (or Korean) so its few
+kanji-only or ASCII lines inherit that language. Between `MIXED_MIN_SHARE` and `PURE_SHARE`
+(with at least `MIXED_MIN_LINES` lines), the same style holds two languages as separate events."""
+
+MIXED_MIN_SHARE = 0.2
+MIXED_MIN_LINES = 10
+
 IN_FILE = 0.3
 """A subtitle file counts as having a language when at least this share of its lines are in it.
 A bilingual file has about half in each."""
@@ -94,6 +102,16 @@ def clear_language(text: str) -> str | None:
     return None
 
 
+def _fallback_language(texts: Sequence[str]) -> str | None:
+    """Language of lines that have no kana or Hangul: Chinese if any carry Han characters,
+    otherwise English if any carry Latin letters."""
+    han = sum(bool(HAN.search(t)) for t in texts)
+    latin = sum(bool(LATIN.search(t)) and not HAN.search(t) for t in texts)
+    if han == latin == 0:
+        return None
+    return "zh" if han >= latin else "en"
+
+
 def place_language(texts: Sequence[str]) -> str | None:
     """The language of the lines at one place in a file. None if none of them has letters."""
     if not texts:
@@ -102,29 +120,90 @@ def place_language(texts: Sequence[str]) -> str | None:
     for code in ("ja", "ko"):
         if clear[code] >= MIN_SHARE * len(texts):
             return code
-    han = sum(bool(HAN.search(t)) for t in texts)
-    latin = sum(bool(LATIN.search(t)) and not HAN.search(t) for t in texts)
-    if han == latin == 0:
-        return None
-    return "zh" if han >= latin else "en"
+    return _fallback_language(texts)
 
 
 Place = tuple[str, int]
 """Where a line sits in a file: its style, and its line number within the entry."""
 
 
-def line_languages(entries: Iterable[tuple[str, list[str]]]) -> list[list[str | None]]:
-    """The language of each line, for entries given as (style, lines)."""
-    entries = list(entries)
+def _is_mixed_place(texts: Sequence[str]) -> str | None:
+    """Return the clear language (`ja` or `ko`) if `texts` looks like a single-style bilingual
+    mixture (both clear-language and translation events sharing one style and line index)."""
+    n = len(texts)
+    if n < MIXED_MIN_LINES:
+        return None
+    clear = Counter(clear_language(t) for t in texts)
+    for code in ("ja", "ko"):
+        share = clear[code] / n
+        if MIXED_MIN_SHARE <= share < PURE_SHARE:
+            return code
+    return None
+
+
+def line_languages(
+    entries: Iterable[tuple[str, list[str]] | tuple[str, str, list[str]]],
+) -> list[list[str | None]]:
+    """The language of each line, for entries given as `(style, lines)` or `(style, actor, lines)`.
+
+    Handles all three common bilingual layouts:
+    - Two styles (`JP` vs `CHS`): each `(style, k)` is pure.
+    - Two lines per entry (`日本語\\N中文`): `(style, 0)` and `(style, 1)` are each pure.
+    - Same style, separate events (e.g. `.scjp.ass` with both languages in `Text`): when a
+      `(style, k)` place is mixed (`MIXED_MIN_SHARE <= share < PURE_SHARE`), first checks whether
+      the ASS `actor` field cleanly separates pure sub-places (preserving kanji-only Japanese
+      lines); otherwise assigns non-kana lines the residual translation language (`zh` or `en`).
+    """
+    norm: list[tuple[str, str, list[str]]] = []
+    for item in entries:
+        if len(item) == 3:
+            style, actor, lines = item
+            norm.append((style, actor, lines))
+        else:
+            style, lines = item
+            norm.append((style, "", lines))
+
     by_place: dict[Place, list[str]] = {}
-    for style, lines in entries:
+    by_actor: dict[Place, dict[str, list[str]]] = {}
+    for style, actor, lines in norm:
         for k, line in enumerate(lines):
-            by_place.setdefault((style, k), []).append(line)
-    places = {place: place_language(texts) for place, texts in by_place.items()}
-    return [
-        [clear_language(line) or places[(style, k)] for k, line in enumerate(lines)]
-        for style, lines in entries
-    ]
+            place = (style, k)
+            by_place.setdefault(place, []).append(line)
+            by_actor.setdefault(place, {}).setdefault(actor, []).append(line)
+
+    places: dict[Place, str | None] = {}
+    actor_places: dict[Place, dict[str, str | None]] = {}
+    for place, texts in by_place.items():
+        mixed_code = _is_mixed_place(texts)
+        if mixed_code is None:
+            places[place] = place_language(texts)
+            continue
+        # Check whether the ASS actor field cleanly separates pure sub-places.
+        sub = by_actor[place]
+        major = {a: ts for a, ts in sub.items() if len(ts) >= 5}
+        has_pure_clear = any(
+            sum(clear_language(t) == mixed_code for t in ts) >= PURE_SHARE * len(ts)
+            for ts in major.values()
+        )
+        has_pure_other = any(
+            sum(clear_language(t) == mixed_code for t in ts) < 0.15 * len(ts)
+            for ts in major.values()
+        )
+        if has_pure_clear and has_pure_other:
+            actor_places[place] = {a: place_language(ts) for a, ts in sub.items()}
+        else:
+            non_clear = [t for t in texts if clear_language(t) is None]
+            places[place] = _fallback_language(non_clear)
+
+    result: list[list[str | None]] = []
+    for style, actor, lines in norm:
+        row: list[str | None] = []
+        for k, line in enumerate(lines):
+            place = (style, k)
+            default = actor_places[place].get(actor) if place in actor_places else places[place]
+            row.append(clear_language(line) or default)
+        result.append(row)
+    return result
 
 
 def file_languages(found: Iterable[str | None]) -> dict[str, float]:

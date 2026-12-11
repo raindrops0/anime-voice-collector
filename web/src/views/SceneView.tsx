@@ -1,3 +1,4 @@
+import { cn } from "cn";
 import {
   type CSSProperties,
   memo,
@@ -247,7 +248,9 @@ export function SceneView({
             <Kbd>F</Kbd>
           </Button>
         </div>
-        <div className="mt-1.5">
+        <div
+          className={cn("mt-1.5", smartOrder && "opacity-55 transition-opacity hover:opacity-100")}
+        >
           <PartFilter
             items={items}
             ticked={parts}
@@ -269,6 +272,15 @@ export function SceneView({
         (loading ? (
           <Empty>
             <Spinner className="mx-auto size-6" />
+          </Empty>
+        ) : smartOrder ? (
+          <Empty title={tr("当前没有待优先标注的片段", "No high-priority lines left")}>
+            <p>
+              {tr(
+                "可关闭「智能排序」按时间顺序浏览或复查已标注台词。",
+                'Turn off "Smart order" to browse or review lines in episode order.',
+              )}
+            </p>
           </Empty>
         ) : parts.size === 0 ? (
           <Empty title={tr("未勾选筛选条件", "Nothing ticked")}>

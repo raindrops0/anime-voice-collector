@@ -574,7 +574,9 @@ def fit_mil(
     *,
     tau: float = MIL_TAU,
     strength: float = MIL_STRENGTH,
+    starter: MILModel | None = None,
     start: MILModel | None = None,
+    maxiter: int = 300,
 ) -> MILModel:
     """Train an end-to-end window-mean MIL logistic regression with LogSumExp inside the loss.
 
@@ -582,6 +584,7 @@ def fit_mil(
     threshold shift while focusing gradients on the most contaminated 0.4 s windows of low-quality
     clips and suppressing false alarms on loud clean breaths or fricatives. Fully vectorized via
     `reduceat` + single BLAS matrix-vector products for millisecond-scale online retraining.
+    When `starter` is provided, weights are regularized toward `starter` for cross-anime cold start.
     """
     import numpy as np
     from scipy.optimize import minimize
@@ -597,9 +600,17 @@ def fit_mil(
     lens = np.maximum(offsets[1:] - starts, 1)
     log_lens = np.log(lens.astype(np.float64))
 
-    mean = x.mean(axis=0)
-    scale = x.std(axis=0)
-    scale[scale == 0.0] = 1.0
+    if starter is not None and len(starter.weights) == x.shape[1]:
+        mean = np.asarray(starter.mean, dtype=np.float64)
+        scale = np.asarray(starter.scale, dtype=np.float64)
+        w0 = np.asarray(starter.weights, dtype=np.float64)
+        b0 = float(starter.offset)
+    else:
+        mean = x.mean(axis=0)
+        scale = x.std(axis=0)
+        scale[scale == 0.0] = 1.0
+        w0 = np.zeros(x.shape[1], dtype=np.float64)
+        b0 = 0.0
     z = (x - mean) / scale
     width = z.shape[1]
 
@@ -611,7 +622,7 @@ def fit_mil(
     if start is not None and len(start.weights) == width:
         init = np.append(np.asarray(start.weights, dtype=np.float64), float(start.offset))
     else:
-        init = np.zeros(width + 1, dtype=np.float64)
+        init = np.append(w0, b0)
 
     def loss(theta: Any) -> tuple[float, Any]:
         w, b = theta[:-1], float(theta[-1])
@@ -625,15 +636,103 @@ def fit_mil(
 
         each = np.logaddexp(0.0, s_clip) - y * s_clip
         grad_s = weight * (expit(s_clip) - y)
-        value = float((weight * each).sum()) + (float((w * w).sum()) + b * b) / (2.0 * strength)
-        grad_w = z.T @ (att * np.repeat(grad_s, lens)) + w / strength
-        grad_b = float(grad_s.sum()) + b / strength
+        dw = w - w0
+        db = b - b0
+        value = float((weight * each).sum()) + (float((dw * dw).sum()) + db * db) / (2.0 * strength)
+        grad_w = z.T @ (att * np.repeat(grad_s, lens)) + dw / strength
+        grad_b = float(grad_s.sum()) + db / strength
         return value, np.append(grad_w, grad_b)
 
     found = minimize(
-        loss, init, jac=True, method="L-BFGS-B", options={"maxiter": 300, "gtol": 1e-6}
+        loss, init, jac=True, method="L-BFGS-B", options={"maxiter": maxiter, "gtol": 1e-6}
     )
     return MILModel(mean, scale, found.x[:-1], float(found.x[-1]), temperature=t)
+
+
+def calibrate(
+    features: Any,
+    low: Any,
+    *,
+    starter: Starter | None = None,
+    windows: MILWindows | None = None,
+    full_model: Starter | None = None,
+    full_mil: MILModel | None = None,
+    mil_starter: MILModel | None = None,
+    folds: int = 5,
+) -> tuple[float, float]:
+    """Fit out-of-fold Platt scaling `(a, b)` so `expit(a * logit + b)` is a calibrated posterior.
+
+    Both `fit` and `fit_mil` train with balanced class weights (an artificial 50/50 prior) so
+    ranking stays sharp on imbalanced anime, which inflates raw logits when true low-quality clips
+    are a minority (typically 15%–30%). Calibrating `(a, b)` on stratified out-of-fold logits
+    corrects both the prior shift and logit overconfidence automatically per workspace.
+    """
+    import numpy as np
+    from scipy.optimize import minimize
+    from scipy.special import expit
+
+    y = np.asarray(low, dtype=np.float64)
+    n = len(y)
+    if n < 10:
+        return (1.0, 0.0)
+    n_low = int(y.sum())
+    n_clean = n - n_low
+    # Beta(2.5, 7.5) prior (mean 25%) smoothly converges to the workspace's empirical low rate.
+    pi = (n_low + 2.5) / (n + 10.0)
+    b_prior = float(np.log(pi / (1.0 - pi)))
+    min_class = min(n_low, n_clean)
+    if min_class < 5:
+        return (1.0, b_prior)
+
+    x = np.asarray(features, dtype=np.float64)
+    k = min(folds, min_class)
+    # Deterministic stratified round-robin folds (no sklearn dependency needed).
+    fold_id = np.empty(n, dtype=np.int32)
+    for cls in (0, 1):
+        idx = np.flatnonzero((y > 0.5) == bool(cls))
+        fold_id[idx] = np.arange(len(idx)) % k
+
+    use_mil = windows is not None and len(windows) == n
+    fold_mil_min = max(2, (MIN_EACH * (k - 1)) // k)
+    oof_s = np.empty(n, dtype=np.float64)
+    for f in range(k):
+        te = np.flatnonzero(fold_id == f)
+        tr = np.flatnonzero(fold_id != f)
+        m = fit(x[tr], y[tr], starter=starter, start=full_model)
+        g = logits(m, x[te])
+        if use_mil and windows is not None:
+            tr_low = int(y[tr].sum())
+            tr_clean = len(tr) - tr_low
+            if min(tr_low, tr_clean) >= fold_mil_min:
+                mm = fit_mil(
+                    windows.subset(tr.tolist()),
+                    y[tr],
+                    starter=mil_starter,
+                    maxiter=80,
+                )
+                g = 0.5 * g + 0.5 * mil_scores(mm, windows.subset(te.tolist()))
+        oof_s[te] = g
+
+    def nll(ab: Any) -> tuple[float, Any]:
+        a, b = float(ab[0]), float(ab[1])
+        s = a * oof_s + b
+        each = np.logaddexp(0.0, s) - y * s
+        p = expit(s)
+        diff = (p - y) / n
+        reg = 0.05
+        val = float(each.mean()) + reg * ((a - 1.0) ** 2 + (b - b_prior) ** 2)
+        grad_a = float(np.dot(diff, oof_s)) + 2.0 * reg * (a - 1.0)
+        grad_b = float(diff.sum()) + 2.0 * reg * (b - b_prior)
+        return val, np.array([grad_a, grad_b], dtype=np.float64)
+
+    res = minimize(
+        nll,
+        np.array([1.0, b_prior], dtype=np.float64),
+        jac=True,
+        method="L-BFGS-B",
+        bounds=[(0.2, 2.0), (-5.0, 5.0)],
+    )
+    return (float(res.x[0]), float(res.x[1]))
 
 
 def mil_scores(model: MILModel, windows: MILWindows) -> Any:
