@@ -75,12 +75,14 @@ FAMILIAR_QUANTILE = 0.05
 """The percentile of each character's nearest-clip similarity used as the "similar enough" bar.
 95% of confirmed clips pass this bar."""
 
-MIN_GUESS_LABELS = 10
-"""The machine starts guessing a target character only once a person has confirmed this many of
-their lines (and labeled at least one other line as not them). Replaying the Teio labels of episodes
-1 and 2 and scoring on episode 3: with 10 of her lines the guesses were 94% right and found three
-quarters of her lines; with fewer they were barely better than calling everyone "Other". To
-repeat it on a workspace, run scripts/replay_labels.py."""
+MIN_GUESS_LABELS = 5
+"""The machine starts guessing a target character once a person has confirmed this many of their
+lines (and labeled at least one other line as not them). Measured with the frontier multi-model
+ensemble and graph diffusion across three anime (`workspace-eromanga`, `workspace-mushoku`, and
+7-target `workspace`): at 5 labels, recall already reaches 96%–99% on 2–3 target shows with
+84%–99% precision at `>= 60%` and 97%–100% precision at `>= 90%`, while `MIN_FAMILIAR_LABELS` (20)
+continues to gate automatic high-confidence status. At 3 labels, high-confidence precision drops
+sharply on multi-target shows."""
 
 MIN_FAMILIAR_LABELS = 20
 """If there are fewer confirmed clips than this, no reliable bar can be measured. In that case the
