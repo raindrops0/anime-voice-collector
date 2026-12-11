@@ -1,6 +1,6 @@
 import { useExportJob } from "../useExportJob";
 import { useEffect, useRef, useState } from "react";
-import { call, type ExportResult, type Summary } from "../api";
+import { call, type ExportPreview, type ExportResult, type Summary } from "../api";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -106,6 +106,7 @@ function SpokenTexts({
   );
 }
 type Form = "gpt-sovits" | "folder";
+type PurityPreset = "0.995" | "0.99" | "0.97" | "all";
 
 export function ExportView({
   state,
@@ -128,7 +129,33 @@ export function ExportView({
   const soundOnly = !needsText();
   const [form, setForm] = useState<Form>(soundOnly ? "folder" : "gpt-sovits");
   const [includeAuto, setIncludeAuto] = useState(false);
+  const [purity, setPurity] = useState<PurityPreset>("0.99");
+  const [preview, setPreview] = useState<ExportPreview | null>(null);
   const [out, setOut] = useState(state.export_folder);
+  const minPurity = includeAuto && purity !== "all" ? Number(purity) : null;
+  const roleKey = [...picked].sort().join("\0");
+  useEffect(() => {
+    const roles = roleKey ? roleKey.split("\0") : [];
+    if (roles.length === 0) {
+      setPreview(null);
+      return;
+    }
+    let stale = false;
+    call<ExportPreview>("/api/export-preview", {
+      roles,
+      include_auto: includeAuto,
+      min_purity: minPurity,
+    })
+      .then((res) => {
+        if (!stale) setPreview(res);
+      })
+      .catch(() => {
+        if (!stale) setPreview(null);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [roleKey, includeAuto, minPurity, state.revision]);
   /* The default folder now in the box. After an export it moves on to the next free one, unless the person typed
      or picked their own. */
   const [suggested, setSuggested] = useState(state.export_folder);
@@ -159,7 +186,16 @@ export function ExportView({
   const run = async () => {
     setResult(null);
     try {
-      await job.start({ roles: [...picked], include_auto: includeAuto, form, out }, state.revision);
+      await job.start(
+        {
+          roles: [...picked],
+          include_auto: includeAuto,
+          min_purity: minPurity,
+          form,
+          out,
+        },
+        state.revision,
+      );
     } catch (e) {
       toast((e as Error).message, true);
     }
@@ -194,7 +230,12 @@ export function ExportView({
               <RoleName role={r} name={r.name} />
               <span className="ml-auto text-[11px] text-muted-foreground tabular-nums">
                 {lines(r.confirmed)}
-                {includeAuto && r.predicted ? ` + ${r.predicted}` : ""}
+                {includeAuto
+                  ? (() => {
+                      const autoCount = preview?.by_role[r.name]?.auto ?? r.predicted;
+                      return autoCount ? ` + ${autoCount}` : "";
+                    })()
+                  : ""}
               </span>
             </label>
           ))}
@@ -209,12 +250,53 @@ export function ExportView({
           ]}
           onPick={(v) => setIncludeAuto(v === "auto")}
         />
+        {includeAuto && (
+          <div className="mt-2 flex flex-col gap-1.5">
+            <Choice
+              value={purity}
+              options={[
+                ["0.995", tr("极致纯净 99.5%", "Strict 99.5%")],
+                ["0.99", tr("均衡 99%", "Balanced 99%")],
+                ["0.97", tr("高召回 97%", "High recall 97%")],
+                [
+                  "all",
+                  tr(
+                    `全部高置信（≥${pct(state.model.auto_confidence)}）`,
+                    `All confident (≥${pct(state.model.auto_confidence)})`,
+                  ),
+                ],
+              ]}
+              onPick={setPurity}
+            />
+          </div>
+        )}
         <Note>
           {includeAuto
-            ? tr(
-                `高置信度指置信度不低于 ${pct(state.model.auto_confidence)}（第 3 集实测准确率约 97%）。若训练数据混入其他说话人声音，会影响模型训练效果。`,
-                `Confident means at least ${pct(state.model.auto_confidence)} sure; on episode 3 about 97% of these were right. Other people's voices in the training data make the voice model learn the wrong thing.`,
-              )
+            ? preview
+              ? (() => {
+                  const totalLines = preview.confirmed + preview.auto;
+                  const totalMin =
+                    Math.round((preview.confirmed_seconds + preview.auto_seconds) / 6) / 10;
+                  const fpText =
+                    preview.expected_fp < 0.1 && preview.auto > 0
+                      ? "< 0.1"
+                      : preview.expected_fp.toFixed(1);
+                  const cutText =
+                    preview.min_confidence != null
+                      ? tr(
+                          `，实际门槛 ≥ ${pct(preview.min_confidence)}`,
+                          `, effective cutoff ≥ ${pct(preview.min_confidence)}`,
+                        )
+                      : "";
+                  return tr(
+                    `基于校准后概率筛选：预计导出 ${totalLines} 句（约 ${totalMin} 分钟），其中模型预测 ${preview.auto} 句，预计误收约 ${fpText} 句${cutText}。`,
+                    `Filtered by calibrated probabilities: about ${lines(totalLines)} (${totalMin} min) to export, including ${lines(preview.auto)} predicted by the machine, ~${fpText} expected wrong${cutText}.`,
+                  );
+                })()
+              : tr(
+                  `按校准后概率控制自动导出风险；不设纯度上限时使用默认门槛 ${pct(state.model.auto_confidence)}。`,
+                  `Controls auto-export risk using calibrated probabilities; without a purity target, uses the ${pct(state.model.auto_confidence)} floor.`,
+                )
             : tr(
                 "最干净。数据量不足时再考虑加入模型高置信度预测。",
                 "The cleanest. Add the machine's confident ones only if you don't have enough.",

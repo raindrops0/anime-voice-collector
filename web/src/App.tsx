@@ -19,6 +19,7 @@ import {
   DONE_PARTS,
   IGNORED,
   NEEDS_WORK,
+  orderedGroupClips,
   otherName,
   OTHER,
   PARTS,
@@ -591,7 +592,11 @@ export function App() {
     }
     if (view === "roles") return roleIds(laidOut, role, roleParts);
     if (view === "groups")
-      return groups.flatMap((g) => g.clips.filter((c) => !c.label).map((c) => c.id));
+      return groups.flatMap((g) =>
+        orderedGroupClips(g)
+          .filter((c) => !c.label)
+          .map((c) => c.id),
+      );
     return [];
   }, [view, clips, laidOut, parts, roleParts, role, groups, smartIds]);
   /* The open character's lines as an updated list holds them: the lines waiting outside joined, and the server's

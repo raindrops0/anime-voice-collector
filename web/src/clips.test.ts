@@ -6,6 +6,7 @@ import {
   maybeListOf,
   missedChanges,
   needsRecheck,
+  orderedGroupClips,
   OTHER,
   otherName,
   partOf,
@@ -154,4 +155,21 @@ test("skipped lines say why: the rule or the person", () => {
   expect(skipReason(clip("1", { status: "likely_low", low: 0.95 }))).toBeNull();
   expect(skipReason(clip("1", { short: true, label: IGNORED }))).toBe("ignored");
   expect(skipReason(clip("1", { low: 0.6 }))).toBeNull();
+});
+
+test("orderedGroupClips pins representative lines first only for groups larger than 3", () => {
+  const c1 = clip("1");
+  const c2 = clip("2");
+  const c3 = clip("3");
+  const c4 = clip("4");
+  const c5 = clip("5");
+  expect(
+    orderedGroupClips({ clips: [c1, c2, c3], representatives: ["3", "1"] }).map((c) => c.id),
+  ).toEqual(["1", "2", "3"]);
+  expect(
+    orderedGroupClips({
+      clips: [c1, c2, c3, c4, c5],
+      representatives: ["4", "2", "5", "missing", "4"],
+    }).map((c) => c.id),
+  ).toEqual(["4", "2", "5", "1", "3"]);
 });

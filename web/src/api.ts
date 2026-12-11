@@ -68,6 +68,7 @@ export interface Group {
   size: number;
   seconds: number;
   hint: { name: string; share: number } | null;
+  representatives?: string[];
   clips: Clip[];
 }
 
@@ -205,6 +206,20 @@ export interface Adding {
   seconds: number;
   /* Every episode of the latest queue, in order; empty when a single episode was added. */
   queue?: { episode: string; state: "waiting" | "running" | "done" | "failed" | "stopped" }[];
+}
+
+export interface ExportPreview {
+  confirmed: number;
+  confirmed_seconds: number;
+  auto: number;
+  auto_seconds: number;
+  expected_fp: number;
+  expected_purity: number;
+  min_confidence: number | null;
+  by_role: Record<
+    string,
+    { confirmed: number; auto: number; seconds: number; expected_fp: number }
+  >;
 }
 
 export interface ExportResult {

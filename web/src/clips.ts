@@ -243,3 +243,24 @@ export const rolePartOf = (clip: Clip, role: string | null): RolePart | null =>
               : clip.status === "auto"
                 ? "auto"
                 : "review";
+
+/* Put a group's representative lines (core, farthest boundary, middle) at the top when the group
+   has more than 3 lines, so listening to the first 3 verifies the whole cluster. */
+export function orderedGroupClips(group: { clips: Clip[]; representatives?: string[] }): Clip[] {
+  const reps = group.representatives;
+  if (!reps || reps.length === 0 || group.clips.length <= 3) return group.clips;
+  const byId = new Map(group.clips.map((c) => [c.id, c]));
+  const picked: Clip[] = [];
+  const seen = new Set<string>();
+  for (const id of reps) {
+    const clip = byId.get(id);
+    if (clip && !seen.has(id)) {
+      picked.push(clip);
+      seen.add(id);
+    }
+  }
+  for (const clip of group.clips) {
+    if (!seen.has(clip.id)) picked.push(clip);
+  }
+  return picked;
+}
