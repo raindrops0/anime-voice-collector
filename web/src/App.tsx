@@ -48,6 +48,13 @@ import { Divider } from "./components/Divider";
 import { Dock } from "./components/Dock";
 import { type Flash, LOW_KEY, NEW_KEY, UNDO_KEY } from "./flash";
 import { Guide, GUIDE_SEEN } from "./components/Guide";
+import {
+  createRegroupTracker,
+  isCalmMomentForRegroup,
+  mergeRegrouped,
+  recordRegroupWork,
+  type RegroupTracker,
+} from "./groupsRegroup";
 import { autoText, heldText } from "./held";
 import { Help } from "./components/Help";
 import { History } from "./components/History";
@@ -179,6 +186,21 @@ export function App() {
   const [groups, setGroups] = useState<KeyedGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
   const [groupIncludeOther, setGroupIncludeOther] = useState(false);
+  const [pendingGroups, setPendingGroups] = useState<{ forKey: string; groups: Group[] } | null>(
+    null,
+  );
+  const regroupTracker = useRef<RegroupTracker>(createRegroupTracker());
+  const regroupSeq = useRef(0);
+  const nextGroupKey = useRef(0);
+  const episodeNow = useRef(episode);
+  episodeNow.current = episode;
+  const groupIncludeOtherNow = useRef(groupIncludeOther);
+  groupIncludeOtherNow.current = groupIncludeOther;
+  const groupsKey = episode ? `groups|${episode}|${groupIncludeOther ? 1 : 0}` : "";
+  const groupsKeyNow = useRef(groupsKey);
+  groupsKeyNow.current = groupsKey;
+  const stateRolesNow = useRef(state?.roles ?? []);
+  stateRolesNow.current = state?.roles ?? [];
   /* The ticked lines in Groups, per group. Kept here because the keys label them too. Like focusNow, the newest
      ticks are kept in a ref as well, so a second quick key press doesn't label the same lines again. */
   const [picked, setPickedState] = useState<Picked>({});
@@ -536,6 +558,10 @@ export function App() {
         if (seq === loadSeq.current) setGroupsLoading(false);
       }
       setGroups(found);
+      nextGroupKey.current = found.length;
+      regroupSeq.current++;
+      setPendingGroups(null);
+      regroupTracker.current = createRegroupTracker(stateRolesNow.current);
       setListFor(`groups|${episode}|${groupIncludeOther ? 1 : 0}`);
       setPicked({});
       setClips(found.flatMap((g) => g.clips));
@@ -558,6 +584,8 @@ export function App() {
     /* Keep the same empty list when it is already empty, so React has nothing to draw again. */
     setClips((c) => (c.length ? [] : c));
     setGroups((g) => (g.length ? [] : g));
+    regroupSeq.current++;
+    setPendingGroups(null);
     setPlaced((p) => (Object.keys(p).length ? {} : p));
     setIncoming((c) => (c.length ? [] : c));
     setMissedNext(null);
@@ -635,9 +663,48 @@ export function App() {
     return join || leave || moved ? { join, leave } : null;
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- `roleFresh` reads only clips, incoming, missedNext and role
   }, [placed, incoming, missedNext, view, clips, parts, role, roleParts, order, listLoading]);
+  const applyPendingGroups = useCallback(() => {
+    if (!pendingGroups || pendingGroups.forKey !== groupsKeyNow.current) return;
+    const merged = mergeRegrouped(groups, pendingGroups.groups, nextGroupKey.current);
+    nextGroupKey.current = merged.nextKey;
+    setGroups(merged.groups);
+    setClips(merged.groups.flatMap((g) => g.clips));
+    setPicked({});
+    setPendingGroups(null);
+    regroupTracker.current = createRegroupTracker(stateRolesNow.current);
+    const curFocus = focusNow.current;
+    if (!curFocus || !merged.groups.some((g) => g.clips.some((c) => c.id === curFocus))) {
+      const firstClip = merged.groups[0] ? orderedGroupClips(merged.groups[0])[0]?.id : undefined;
+      setFocus(firstClip);
+    }
+    const msg =
+      merged.movedCount > 0
+        ? tr(
+            `已自动重新分组，${merged.movedCount} 句已移至「角色」视图`,
+            `Regrouped automatically; ${lines(merged.movedCount)} moved to Characters`,
+          )
+        : tr("已按最新模型自动重新分组", "Regrouped automatically with the latest predictions");
+    toast(msg, { id: "regroup", duration: merged.movedCount > 0 ? 3800 : 3200 });
+  }, [groups, pendingGroups, setFocus, setPicked]);
+
+  useEffect(() => {
+    if (
+      view === "groups" &&
+      pendingGroups &&
+      pendingGroups.forKey === groupsKey &&
+      isCalmMomentForRegroup(groups, picked, focus, busy)
+    ) {
+      applyPendingGroups();
+    }
+  }, [view, pendingGroups, groupsKey, groups, picked, focus, busy, applyPendingGroups]);
+
   /* Lay the list out again with the new guesses. The open line stays open if it is still in the list, else the
      next one after it that is. */
   const loadHeld = () => {
+    if (view === "groups") {
+      applyPendingGroups();
+      return;
+    }
     const before = order;
     const at = focusNow.current ? before.indexOf(focusNow.current) : -1;
     const fresh = view === "roles" ? roleFresh() : clips;
@@ -896,6 +963,36 @@ export function App() {
        unlabeled line next to it doesn't vanish with it, and undo puts things back exactly. Done in every view:
        with no groups loaded it changes nothing. */
     setGroups((gs) => gs.map((g) => ({ ...g, clips: g.clips.map((c) => updated[c.id] ?? c) })));
+    /* Track work in Groups and silently fetch a fresh grouping once enough work or a 10-line target
+       milestone is reached. Swapped in only at a calm moment (see `applyPendingGroups`). */
+    if (viewNow.current === "groups" && episodeNow.current && !result.undo) {
+      const labeledDelta = Math.max(0, result.updated.length - result.ripple);
+      const { next, shouldFetch } = recordRegroupWork(
+        regroupTracker.current,
+        labeledDelta,
+        result.ripple,
+        result.state.roles,
+      );
+      regroupTracker.current = next;
+      if (shouldFetch) {
+        const ep = episodeNow.current;
+        const inc = groupIncludeOtherNow.current;
+        const forKey = `groups|${ep}|${inc ? 1 : 0}`;
+        const seq = ++regroupSeq.current;
+        const extra = inc ? "&include_other=true" : "";
+        call<Group[]>(`/api/groups?episode=${encodeURIComponent(ep)}${extra}`)
+          .then((fresh) => {
+            if (
+              seq === regroupSeq.current &&
+              viewNow.current === "groups" &&
+              groupsKeyNow.current === forKey
+            ) {
+              setPendingGroups({ forKey, groups: fresh });
+            }
+          })
+          .catch(() => {});
+      }
+    }
     const flashing = new Set(result.updated.map((c) => c.id));
     setFlashes(flashing);
     clearTimeout(flashTimer.current);
@@ -1812,7 +1909,7 @@ export function App() {
           onNew={() => current && newRole(keyTargets())}
           canUndo={!!state.can_undo}
           onUndo={undo}
-          canRefresh={!!held}
+          canRefresh={view === "groups" ? !!pendingGroups : !!held}
           autoRefresh={autoRefresh}
           setAutoRefresh={setAutoRefresh}
           onRefresh={loadHeld}
