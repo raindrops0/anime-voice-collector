@@ -1,11 +1,12 @@
 import { useExportJob } from "../useExportJob";
-import { useEffect, useRef, useState } from "react";
-import { call, type ExportPreview, type ExportResult, type Summary } from "../api";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { call, type ExportPreview, type ExportResult, type ExportViz, type Summary } from "../api";
 import { cn } from "cn";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Avatar } from "../components/Avatar";
+import { ConfidenceChart, ExportVisuals } from "../components/ExportCharts";
 import { Note } from "../components/Notes";
 import { Choice } from "../components/Choice";
 import { PathInput } from "../components/PathInput";
@@ -106,7 +107,6 @@ function SpokenTexts({
   );
 }
 type Form = "gpt-sovits" | "fish-speech" | "jsonl" | "folder";
-type PurityPreset = "0.995" | "0.99" | "0.97" | "all";
 type SampleRateChoice = "orig" | "44100" | "32000" | "24000";
 
 export function ExportView({
@@ -131,10 +131,13 @@ export function ExportView({
   const [form, setForm] = useState<Form>(soundOnly ? "folder" : "gpt-sovits");
   const [sampleRate, setSampleRate] = useState<SampleRateChoice>("orig");
   const [includeAuto, setIncludeAuto] = useState(false);
-  const [purity, setPurity] = useState<PurityPreset>("0.99");
+  const autoFloor = state.model.auto_confidence;
+  const [cutoff, setCutoff] = useState<number>(0.99);
+  const [liveCutoff, setLiveCutoff] = useState<number>(0.99);
   const [preview, setPreview] = useState<ExportPreview | null>(null);
+  const [viz, setViz] = useState<ExportViz | null>(null);
   const [out, setOut] = useState(state.export_folder);
-  const minPurity = includeAuto && purity !== "all" ? Number(purity) : null;
+  const minPurity = includeAuto && cutoff > autoFloor + 1e-4 ? cutoff : null;
   const targetRate = sampleRate === "orig" ? null : Number(sampleRate);
   const roleKey = [...picked].sort().join("\0");
   useEffect(() => {
@@ -160,6 +163,60 @@ export function ExportView({
       stale = true;
     };
   }, [roleKey, includeAuto, minPurity, form, state.revision]);
+  useEffect(() => {
+    const roles = roleKey ? roleKey.split("\0") : [];
+    if (roles.length === 0) {
+      setViz(null);
+      return;
+    }
+    let stale = false;
+    call<ExportViz>("/api/export-viz", { roles })
+      .then((res) => {
+        if (!stale) setViz(res);
+      })
+      .catch(() => {
+        if (!stale) setViz(null);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [roleKey, state.revision]);
+  /* Live summary computed from viz.candidates so dragging the confidence cutoff updates at 60 fps. */
+  const liveSummary = useMemo(() => {
+    if (!viz) return null;
+    const confirmed = viz.roles.reduce((a, r) => a + r.confirmed, 0);
+    const confirmedSec = viz.roles.reduce((a, r) => a + r.confirmed_seconds, 0);
+    let auto = 0;
+    let autoSec = 0;
+    let expectedFp = 0;
+    const autoByRole: Record<string, number> = {};
+    for (const c of viz.candidates) {
+      if (c.p >= liveCutoff) {
+        auto += 1;
+        autoSec += c.d;
+        expectedFp += Math.max(0, 1 - c.p);
+        const name = viz.roles[c.r]?.name;
+        if (name) autoByRole[name] = (autoByRole[name] ?? 0) + 1;
+      }
+    }
+    return { confirmed, confirmedSec, auto, autoSec, expectedFp, autoByRole };
+  }, [viz, liveCutoff]);
+  const presetValue =
+    Math.abs(liveCutoff - 0.995) < 1e-4
+      ? "0.995"
+      : Math.abs(liveCutoff - 0.99) < 1e-4
+        ? "0.99"
+        : Math.abs(liveCutoff - 0.97) < 1e-4
+          ? "0.97"
+          : liveCutoff <= autoFloor + 1e-4
+            ? "all"
+            : "custom";
+  const applyPreset = (v: string) => {
+    const next = v === "all" ? autoFloor : Number(v);
+    if (!Number.isFinite(next)) return;
+    setLiveCutoff(next);
+    setCutoff(next);
+  };
   /* The default folder now in the box. After an export it moves on to the next free one, unless the person typed
      or picked their own. */
   const [suggested, setSuggested] = useState(state.export_folder);
@@ -218,7 +275,7 @@ export function ExportView({
     ["24000", "24 kHz"],
   ];
   return (
-    <div className="mx-auto flex max-w-[860px] flex-col gap-6 pt-3 pb-10">
+    <div className="mx-auto flex max-w-[960px] flex-col gap-6 pt-3 pb-10">
       <div className="flex flex-col gap-1 pt-3">
         <h2 className="text-lg font-semibold">{tr("导出训练数据", "Export training data")}</h2>
         <span className="text-[13px] text-muted-foreground">
@@ -245,7 +302,10 @@ export function ExportView({
                 {lines(r.confirmed)}
                 {includeAuto
                   ? (() => {
-                      const autoCount = preview?.by_role[r.name]?.auto ?? r.predicted;
+                      const autoCount =
+                        liveSummary?.autoByRole[r.name] ??
+                        preview?.by_role[r.name]?.auto ??
+                        r.predicted;
                       return autoCount ? ` + ${autoCount}` : "";
                     })()
                   : ""}
@@ -264,9 +324,9 @@ export function ExportView({
           onPick={(v) => setIncludeAuto(v === "auto")}
         />
         {includeAuto && (
-          <div className="mt-2 flex flex-col gap-1.5">
+          <div className="mt-2 flex flex-col gap-2">
             <Choice
-              value={purity}
+              value={presetValue}
               options={[
                 ["0.995", tr("极致纯净 99.5%", "Strict 99.5%")],
                 ["0.99", tr("均衡 99%", "Balanced 99%")],
@@ -279,31 +339,44 @@ export function ExportView({
                   ),
                 ],
               ]}
-              onPick={setPurity}
+              onPick={applyPreset}
             />
+            {viz && viz.candidates.length > 0 && (
+              <ConfidenceChart
+                viz={viz}
+                cutoff={liveCutoff}
+                onCutoffChange={setLiveCutoff}
+                onCutoffCommit={(next) => {
+                  setLiveCutoff(next);
+                  setCutoff(next);
+                }}
+              />
+            )}
           </div>
         )}
         <Note>
           {includeAuto
-            ? preview
+            ? liveSummary || preview
               ? (() => {
-                  const totalLines = preview.confirmed + preview.auto;
-                  const totalMin =
-                    Math.round((preview.confirmed_seconds + preview.auto_seconds) / 6) / 10;
-                  const fpText =
-                    preview.expected_fp < 0.1 && preview.auto > 0
-                      ? "< 0.1"
-                      : preview.expected_fp.toFixed(1);
-                  const cutText =
-                    preview.min_confidence != null
-                      ? tr(
-                          `，实际门槛 ≥ ${pct(preview.min_confidence)}`,
-                          `, effective cutoff ≥ ${pct(preview.min_confidence)}`,
-                        )
-                      : "";
+                  const confirmed = liveSummary ? liveSummary.confirmed : (preview?.confirmed ?? 0);
+                  const auto = liveSummary ? liveSummary.auto : (preview?.auto ?? 0);
+                  const totalSec = liveSummary
+                    ? liveSummary.confirmedSec + liveSummary.autoSec
+                    : (preview?.confirmed_seconds ?? 0) + (preview?.auto_seconds ?? 0);
+                  const expectedFp = liveSummary
+                    ? liveSummary.expectedFp
+                    : (preview?.expected_fp ?? 0);
+                  const totalLines = confirmed + auto;
+                  const totalMin = Math.round(totalSec / 6) / 10;
+                  const fpText = expectedFp < 0.1 && auto > 0 ? "< 0.1" : expectedFp.toFixed(1);
+                  const cutLabel =
+                    liveCutoff >= 0.99
+                      ? `${(liveCutoff * 100).toFixed(1)}%`
+                      : `${Math.round(liveCutoff * 100)}%`;
+                  const cutText = tr(`，实际门槛 ≥ ${cutLabel}`, `, cutoff ≥ ${cutLabel}`);
                   return tr(
-                    `基于校准后概率筛选：预计导出 ${totalLines} 句（约 ${totalMin} 分钟），其中模型预测 ${preview.auto} 句，预计误收约 ${fpText} 句${cutText}。`,
-                    `Filtered by calibrated probabilities: about ${lines(totalLines)} (${totalMin} min) to export, including ${lines(preview.auto)} predicted by the machine, ~${fpText} expected wrong${cutText}.`,
+                    `基于校准后概率筛选：预计导出 ${totalLines} 句（约 ${totalMin} 分钟），其中模型预测 ${auto} 句，预计误收约 ${fpText} 句${cutText}。`,
+                    `Filtered by calibrated probabilities: about ${lines(totalLines)} (${totalMin} min) to export, including ${lines(auto)} predicted by the machine, ~${fpText} expected wrong${cutText}.`,
                   );
                 })()
               : tr(
@@ -316,6 +389,11 @@ export function ExportView({
               )}
         </Note>
       </Section>
+      {viz && viz.roles.length > 0 && (
+        <Section title={tr("数据集可视化概览", "Dataset visual overview")}>
+          <ExportVisuals viz={viz} includeAuto={includeAuto} cutoff={liveCutoff} />
+        </Section>
+      )}
       <Section title={tr("格式", "Format")}>
         {soundOnly ? (
           <>

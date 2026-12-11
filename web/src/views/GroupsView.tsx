@@ -248,7 +248,7 @@ export function GroupsView({
         ref={summaryRef}
         className="sticky -top-2 z-[3] flex flex-wrap items-center gap-2.5 border-b bg-background px-1 pt-3 pb-2"
       >
-        <h2 className="text-base font-semibold">{episode}</h2>
+        <h2 className="text-base font-semibold">{episode ?? tr("全部集数", "All episodes")}</h2>
         <EpisodeProgress progress={progress} />
         <Tip
           text={
@@ -287,8 +287,8 @@ export function GroupsView({
         {groups.length > 0 && (
           <p className="m-0 basis-full text-xs text-muted-foreground">
             {tr(
-              "按声纹自动聚类：同组片段声音接近，但仍可能混入其他说话人。",
-              "The machine made these groups by itself, by voice: each sounds like one person, but may mix in others.",
+              "跨全部集数按声纹自动聚类：同组片段声音接近，但仍可能混入其他说话人。",
+              "Grouped by voice across all episodes: each group sounds like one person, but may mix in others.",
             )}
           </p>
         )}

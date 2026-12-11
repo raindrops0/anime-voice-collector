@@ -1549,3 +1549,26 @@ def test_export_formats_downsampling_and_qa_outliers(tmp_path: Path) -> None:
     assert first["text"] == "こんにちは0"
     assert (jsonl_out / first["file_name"]).is_file()
     assert sf.info(str(jsonl_out / first["file_name"])).samplerate == 48000
+
+
+def test_export_viz_returns_confidence_candidates_and_2d_clusters(tmp_path: Path) -> None:
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    a, b, o = [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]
+    feats = np.array([a] * 11 + [b] * 11 + [o] * 11, dtype=float)
+    spans = [{"start": 2.0 * i, "end": 2.0 * i + 1.5} for i in range(33)]
+    episode(root / "episodes", "ep1", feats, spans)
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    clips = state.workspace.clips
+    client.post("/api/label", json={"clips": [c.id for c in clips[:10]], "label": "A"})
+    client.post("/api/label", json={"clips": [c.id for c in clips[11:21]], "label": "B"})
+    client.post("/api/label", json={"clips": [c.id for c in clips[22:32]], "label": OTHER})
+
+    viz = client.post("/api/export-viz", json={"roles": ["A", "B"]}).json()
+    assert [r["name"] for r in viz["roles"]] == ["A", "B"]
+    assert len(viz["confirmed_durations"]) == 20
+    assert len(viz["candidates"]) == 2
+    assert len(viz["scatter"]) == 32
+    assert {c["name"] for c in viz["centroids"]} == {"A", "B"}
+    assert viz["projection"] == "centroid_pca"

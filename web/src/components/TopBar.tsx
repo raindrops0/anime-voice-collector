@@ -28,19 +28,19 @@ const allHint = () =>
 /* The tab says "Groups"; its hint says who made them. */
 const groupsHint = () =>
   tr(
-    "按声纹自动聚类，同组中仍可能混入其他说话人。",
-    "Groups the machine made by itself, by voice; a group may mix people. ",
+    "跨全部集数按声纹自动聚类，同组中仍可能混入其他说话人。",
+    "Groups across all episodes by voice; a group may mix people. ",
   );
 
 export type View = "groups" | "scene" | "roles" | "export";
 
-/* Groups and Scenes show the episode picked in the same box; Characters covers all episodes. Export is not a way of
+/* Scenes shows the episode picked in the same box; Groups and Characters cover all episodes. Export is not a way of
    looking at the lines but a thing to do with them, so it is a button on the right, away from the tabs. */
-const EPISODE_VIEWS = (): [View, string, string][] => [
+const EPISODE_VIEWS = (): [View, string, string][] => [["scene", tr("场景", "Scenes"), "S"]];
+const ALL_VIEWS = (): [View, string, string][] => [
   ["groups", tr("分组", "Groups"), "G"],
-  ["scene", tr("场景", "Scenes"), "S"],
+  ["roles", tr("角色", "Characters"), "O"],
 ];
-const ALL_VIEWS = (): [View, string, string][] => [["roles", tr("角色", "Characters"), "O"]];
 
 interface TopBarProps {
   episodes: string[];
@@ -116,7 +116,7 @@ export function TopBar(p: TopBarProps) {
         text={withKeys(
           (v === "groups" ? groupsHint() : "") +
             tr(`快捷键 [${key}]`, `Shortcut [${key}]`) +
-            (v === "roles" ? allHint() : "") +
+            (v === "roles" || v === "groups" ? `。${allHint()}` : "") +
             (v === "scene" ? workHint : v === "roles" ? checkHint : ""),
         )}
       >
@@ -159,12 +159,12 @@ export function TopBar(p: TopBarProps) {
         <DropdownMenu>
           <Tip
             text={
-              /* Only Characters and Export need a word on what the picker changes. */
+              /* Only Groups, Characters, and Export need a word on what the picker changes. */
               perEpisode
                 ? undefined
                 : tr(
-                    "「角色」和「导出」包括全部集数，换集只影响「分组」和「场景」",
-                    "Characters and Export cover all episodes; switching only changes Groups and Scenes",
+                    "「分组」「角色」和「导出」包括全部集数，换集只影响「场景」",
+                    "Groups, Characters, and Export cover all episodes; switching only changes Scenes",
                   )
             }
           >

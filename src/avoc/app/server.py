@@ -27,6 +27,7 @@ from avoc.contracts import (
     EditClipBody,
     ExportBody,
     ExportPreviewBody,
+    ExportVizBody,
     ForgetBody,
     ForkClipBody,
     JobView,
@@ -429,6 +430,11 @@ def create_app(
             return state.preview_export(
                 body.roles, body.include_auto, body.min_purity, form=body.form
             )
+
+    @app.post("/api/export-viz")
+    def post_export_viz(body: ExportVizBody) -> dict[str, Any]:
+        with state.lock:
+            return state.export_viz(body.roles)
 
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:

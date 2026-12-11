@@ -397,7 +397,6 @@ export function App() {
   } = useGroupsRegroup({
     view,
     viewNow,
-    episode,
     includeOther: groupIncludeOther,
     groups,
     setGroups,
@@ -485,20 +484,18 @@ export function App() {
     } else if (view === "roles") {
       /* No character open, for example after the open one was undone: no list, and no line on the stage. */
       setClips([]);
-    } else if (view === "groups" && episode) {
+    } else if (view === "groups") {
       setGroupsLoading(true);
       let found: KeyedGroup[];
       try {
-        const extra = groupIncludeOther ? "&include_other=true" : "";
-        found = (
-          await get<Group[]>(`/api/groups?episode=${encodeURIComponent(episode)}${extra}`)
-        ).map((g, i) => ({ ...g, key: i }));
+        const url = groupIncludeOther ? "/api/groups?include_other=true" : "/api/groups";
+        found = (await get<Group[]>(url)).map((g, i) => ({ ...g, key: i }));
       } finally {
         if (seq === loadSeq.current) setGroupsLoading(false);
       }
       setGroups(found);
       resetGroupsRegroup(found.length);
-      setListFor(`groups|${episode}|${groupIncludeOther ? 1 : 0}`);
+      setListFor(`groups|all|${groupIncludeOther ? 1 : 0}`);
       setPicked({});
       setClips(found.flatMap((g) => g.clips));
       setPlaced({});
@@ -1495,6 +1492,21 @@ export function App() {
       (counts.ignored || 0) || 1;
   const progress = { done: (counts.confirmed || 0) / total, auto: (counts.auto || 0) / total };
   const work = episodeInfo?.work ?? 0;
+  /* Groups covers all episodes, so aggregate confirmed / auto / work counts across the whole show. */
+  const allConfirmed = state.episodes.reduce((s, e) => s + (e.counts.confirmed || 0), 0);
+  const allAuto = state.episodes.reduce((s, e) => s + (e.counts.auto || 0), 0);
+  const allTotal =
+    state.episodes.reduce(
+      (s, e) =>
+        s +
+        Object.values(e.counts).reduce((a: number, b) => a + (b ?? 0), 0) -
+        (e.counts.skipped || 0) -
+        (e.counts.likely_low || 0) -
+        (e.counts.ignored || 0),
+      0,
+    ) || 1;
+  const allProgress = { done: allConfirmed / allTotal, auto: allAuto / allTotal };
+  const allWork = state.episodes.reduce((s, e) => s + e.work, 0);
   const showStage = view !== "export";
   const cropRole = crop ? roles[crop.name] : undefined;
 
@@ -1751,7 +1763,7 @@ export function App() {
           )}
           {view === "groups" && (
             <GroupsView
-              key={`${episode}-${groupIncludeOther ? 1 : 0}`}
+              key={`all-${groupIncludeOther ? 1 : 0}`}
               groups={groups}
               loading={groupsLoading}
               roles={roles}
@@ -1760,9 +1772,9 @@ export function App() {
               setFocus={pick}
               picked={picked}
               setPicked={setPicked}
-              episode={episode}
-              progress={progress}
-              work={work}
+              episode={null}
+              progress={allProgress}
+              work={allWork}
               includeOther={groupIncludeOther}
               onIncludeOther={setGroupIncludeOther}
               onGo={setView}

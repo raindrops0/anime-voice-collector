@@ -104,6 +104,10 @@ class ExportPreviewBody(Input):
     form: str = "gpt-sovits"
 
 
+class ExportVizBody(Input):
+    roles: list[str]
+
+
 class AddBody(Input):
     video: str = ""
     subtitles: str = ""

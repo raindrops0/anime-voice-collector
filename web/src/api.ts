@@ -256,6 +256,40 @@ export interface ExportPreview {
   qa: ExportQa;
 }
 
+export interface ExportVizCandidate {
+  r: number;
+  p: number;
+  d: number;
+}
+
+export interface ExportVizPoint {
+  x: number;
+  y: number;
+  r: number;
+  c: boolean;
+  p: number;
+  d: number;
+  ep: string;
+  t: string;
+}
+
+export interface ExportVizCentroid {
+  r: number;
+  name: string;
+  x: number;
+  y: number;
+}
+
+export interface ExportViz {
+  auto_confidence: number;
+  roles: { name: string; confirmed: number; confirmed_seconds: number }[];
+  candidates: ExportVizCandidate[];
+  confirmed_durations: number[];
+  scatter: ExportVizPoint[];
+  centroids: ExportVizCentroid[];
+  projection: "centroid_pca" | "pca";
+}
+
 export interface ExportResult {
   out: string;
   files: number;

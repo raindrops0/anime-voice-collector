@@ -16,7 +16,6 @@ import type { KeyedGroup, Picked } from "./views/GroupsView";
 interface UseGroupsRegroupOptions {
   view: View;
   viewNow: MutableRefObject<View>;
-  episode: string | null;
   includeOther: boolean;
   groups: KeyedGroup[];
   setGroups: (next: KeyedGroup[]) => void;
@@ -34,7 +33,6 @@ interface UseGroupsRegroupOptions {
 export function useGroupsRegroup({
   view,
   viewNow,
-  episode,
   includeOther,
   groups,
   setGroups,
@@ -55,11 +53,9 @@ export function useGroupsRegroup({
   const seqRef = useRef(0);
   const nextKey = useRef(0);
 
-  const episodeNow = useRef(episode);
-  episodeNow.current = episode;
   const includeOtherNow = useRef(includeOther);
   includeOtherNow.current = includeOther;
-  const groupsKey = episode ? `groups|${episode}|${includeOther ? 1 : 0}` : "";
+  const groupsKey = `groups|all|${includeOther ? 1 : 0}`;
   const groupsKeyNow = useRef(groupsKey);
   groupsKeyNow.current = groupsKey;
   const rolesNow = useRef(roles);
@@ -81,7 +77,7 @@ export function useGroupsRegroup({
 
   const trackResult = useCallback(
     (result: ChangeResult) => {
-      if (viewNow.current !== "groups" || !episodeNow.current || result.undo) return;
+      if (viewNow.current !== "groups" || result.undo) return;
       const labeledDelta = Math.max(0, result.updated.length - result.ripple);
       const { next, shouldFetch } = recordRegroupWork(
         tracker.current,
@@ -94,12 +90,11 @@ export function useGroupsRegroup({
          lights up right away without ever moving cards on its own. */
       if (!shouldFetch && (autoRefreshNow.current || (labeledDelta === 0 && result.ripple === 0)))
         return;
-      const ep = episodeNow.current;
       const inc = includeOtherNow.current;
-      const forKey = `groups|${ep}|${inc ? 1 : 0}`;
+      const forKey = `groups|all|${inc ? 1 : 0}`;
       const seq = ++seqRef.current;
-      const extra = inc ? "&include_other=true" : "";
-      call<Group[]>(`/api/groups?episode=${encodeURIComponent(ep)}${extra}`)
+      const url = inc ? "/api/groups?include_other=true" : "/api/groups";
+      call<Group[]>(url)
         .then((fresh) => {
           if (
             seq === seqRef.current &&

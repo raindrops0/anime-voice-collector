@@ -1666,6 +1666,192 @@ class WorkspaceService:
             "qa": qa,
         }
 
+    def export_viz(self, roles: list[str]) -> dict[str, Any]:
+        """Confidence distribution, duration data, and 2D speaker-cluster projection for Export."""
+        import numpy as np
+
+        wanted = set(roles)
+        role_index = {name: i for i, name in enumerate(roles)}
+        confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
+        other_confirmed: list[Clip] = []
+        for clip in self.workspace.clips:
+            if clip.id in self.store.unusable:
+                continue
+            if self.status(clip) != "confirmed":
+                continue
+            label = self.store.labels.get(clip.id)
+            if label in wanted and label is not None:
+                confirmed_by_role[label].append(clip)
+            elif label == OTHER and clip.row is not None:
+                other_confirmed.append(clip)
+
+        auto_by_role = self._auto_clips_for_roles(roles, min_purity=None)
+        role_summaries = [
+            {
+                "name": name,
+                "confirmed": len(confirmed_by_role[name]),
+                "confirmed_seconds": round(
+                    sum(self.clip_duration(c) for c in confirmed_by_role[name]), 1
+                ),
+            }
+            for name in roles
+        ]
+        candidates: list[dict[str, Any]] = []
+        for name in roles:
+            r_idx = role_index[name]
+            for clip, p in auto_by_role[name]:
+                candidates.append(
+                    {
+                        "r": r_idx,
+                        "p": round(float(p), 4),
+                        "d": round(self.clip_duration(clip), 2),
+                    }
+                )
+        confirmed_durations = [
+            round(self.clip_duration(c), 2) for name in roles for c in confirmed_by_role[name]
+        ]
+
+        # Build 2D projection of voiceprint clusters (deterministic subsampling for large sets).
+        feats = self.workspace.features
+        scatter: list[dict[str, Any]] = []
+        centroids_out: list[dict[str, Any]] = []
+        projection = "pca"
+
+        if len(feats) > 0 and roles:
+            # Tuple: (row, role_idx (-1 for other), is_confirmed, conf, clip)
+            sample_items: list[tuple[int, int, bool, float, Clip]] = []
+
+            def take_evenly(items: list[Any], cap: int) -> list[Any]:
+                if len(items) <= cap:
+                    return items
+                step = len(items) / cap
+                return [items[int(i * step)] for i in range(cap)]
+
+            max_per_role_conf = max(60, 480 // max(1, len(roles)))
+            max_per_role_auto = max(80, 600 // max(1, len(roles)))
+            for name in roles:
+                r_idx = role_index[name]
+                conf_voiced = [c for c in confirmed_by_role[name] if c.row is not None]
+                for c in take_evenly(conf_voiced, max_per_role_conf):
+                    assert c.row is not None
+                    sample_items.append((c.row, r_idx, True, 1.0, c))
+                auto_voiced = [(c, p) for c, p in auto_by_role[name] if c.row is not None]
+                # Sort by confidence so even sampling covers the full confidence tail + core.
+                auto_voiced.sort(key=lambda item: item[1])
+                for c, p in take_evenly(auto_voiced, max_per_role_auto):
+                    assert c.row is not None
+                    sample_items.append((c.row, r_idx, False, float(p), c))
+
+            for c in take_evenly(other_confirmed, 120):
+                assert c.row is not None
+                sample_items.append((c.row, -1, True, 1.0, c))
+
+            if len(sample_items) >= 3:
+                rows = [item[0] for item in sample_items]
+                vecs = np.asarray(feats[rows], dtype=np.float32)
+                vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+                mean_v = vecs.mean(axis=0)
+                xc = vecs - mean_v
+
+                # Compute class centroids in feature space for clean cluster separation.
+                class_ids = sorted({item[1] for item in sample_items})
+                class_centroids: dict[int, Any] = {}
+                for cid in class_ids:
+                    mask = np.array([item[1] == cid for item in sample_items], dtype=bool)
+                    c_vec = vecs[mask].mean(axis=0)
+                    c_vec = c_vec / max(float(np.linalg.norm(c_vec)), 1e-12)
+                    class_centroids[cid] = c_vec
+
+                def top_pcs(mat: Any, k: int) -> Any:
+                    # Gram eigendecomposition is O(n^2 d) and fast for n <= 1200.
+                    gram = mat @ mat.T
+                    vals, eigvecs = np.linalg.eigh(gram)
+                    order = np.argsort(vals)[::-1][:k]
+                    dirs = []
+                    for idx in order:
+                        if vals[idx] <= 1e-12:
+                            continue
+                        u = mat.T @ eigvecs[:, idx]
+                        norm = float(np.linalg.norm(u))
+                        if norm > 1e-12:
+                            dirs.append(u / norm)
+                    while len(dirs) < k:
+                        basis = np.zeros(mat.shape[1], dtype=np.float32)
+                        basis[min(len(dirs), mat.shape[1] - 1)] = 1.0
+                        dirs.append(basis)
+                    return np.stack(dirs, axis=0)
+
+                if len(class_centroids) >= 3:
+                    projection = "centroid_pca"
+                    c_mat = np.stack([class_centroids[cid] for cid in class_ids], axis=0)
+                    c_centered = c_mat - c_mat.mean(axis=0)
+                    axes = top_pcs(c_centered, 2)
+                elif len(class_centroids) == 2:
+                    projection = "centroid_pca"
+                    c0, c1 = class_centroids[class_ids[0]], class_centroids[class_ids[1]]
+                    diff = c1 - c0
+                    d_norm = float(np.linalg.norm(diff))
+                    if d_norm > 1e-12:
+                        u1 = diff / d_norm
+                        res = xc - (xc @ u1)[:, None] * u1[None, :]
+                        u2 = top_pcs(res, 1)[0]
+                        axes = np.stack([u1, u2], axis=0)
+                    else:
+                        axes = top_pcs(xc, 2)
+                else:
+                    axes = top_pcs(xc, 2)
+
+                coords = xc @ axes.T
+                scale = (
+                    float(np.percentile(np.abs(coords), 99))
+                    if len(coords) > 10
+                    else float(np.max(np.abs(coords)))
+                )
+                scale = max(scale, 1e-6)
+                coords = np.clip(coords / scale, -1.25, 1.25)
+
+                for (x_val, y_val), (_, r_idx, is_conf, conf, clip) in zip(
+                    coords, sample_items, strict=True
+                ):
+                    edit = self.store.edits.get(clip.id)
+                    raw_text = str(edit["text"]) if edit and edit.get("text") else clip.text
+                    snippet = raw_text[:40] + ("…" if len(raw_text) > 40 else "")
+                    scatter.append(
+                        {
+                            "x": round(float(x_val), 3),
+                            "y": round(float(y_val), 3),
+                            "r": r_idx,
+                            "c": is_conf,
+                            "p": round(conf, 4),
+                            "d": round(self.clip_duration(clip), 2),
+                            "ep": clip.episode,
+                            "t": snippet,
+                        }
+                    )
+
+                for cid in class_ids:
+                    if cid < 0:
+                        continue
+                    c_proj = (class_centroids[cid] - mean_v) @ axes.T / scale
+                    centroids_out.append(
+                        {
+                            "r": cid,
+                            "name": roles[cid],
+                            "x": round(float(np.clip(c_proj[0], -1.2, 1.2)), 3),
+                            "y": round(float(np.clip(c_proj[1], -1.2, 1.2)), 3),
+                        }
+                    )
+
+        return {
+            "auto_confidence": AUTO_CONFIDENCE,
+            "roles": role_summaries,
+            "candidates": candidates,
+            "confirmed_durations": confirmed_durations,
+            "scatter": scatter,
+            "centroids": centroids_out,
+            "projection": projection,
+        }
+
     def plan_export(
         self,
         roles: list[str],
