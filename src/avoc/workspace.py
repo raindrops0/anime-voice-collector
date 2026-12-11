@@ -24,10 +24,26 @@ from avoc.language import Words
 from avoc.project import episode_dirs as episode_dirs
 from avoc.project import load_episode
 from avoc.settings import DEFAULT_MODELS as DEFAULT_MODELS
+from avoc.settings import FRONTIER_MODELS as FRONTIER_MODELS
 from avoc.settings import GROUPING_MODEL as GROUPING_MODEL
 from avoc.stages.subtitle import subtitle_lines as subtitle_lines
 from avoc.stages.text_subtitle import TextLine
 from avoc.stages.text_subtitle import text_for as text_for
+
+
+def detect_workspace_models(root: Path) -> tuple[str, ...]:
+    """Detect which voiceprint model suite an existing workspace uses, defaulting to
+    `FRONTIER_MODELS` for brand-new workspaces while preserving legacy caches without recompute."""
+    dirs = episode_dirs(root)
+    if not dirs:
+        return FRONTIER_MODELS
+    for candidate in (FRONTIER_MODELS, DEFAULT_MODELS):
+        if any(
+            all((d / "embeddings" / m / "vectors.npy").is_file() for m in candidate) for d in dirs
+        ):
+            return candidate
+    return FRONTIER_MODELS
+
 
 SCENE_GAP = 3.0
 """If the pause between two lines of dialogue is longer than this many seconds, a new scene starts.

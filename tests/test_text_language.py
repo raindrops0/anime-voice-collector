@@ -33,6 +33,23 @@ def test_bilingual_styles_are_told_apart() -> None:
     assert file_languages(["ja"] * 9 + ["zh"]) == {"ja": 0.9}
 
 
+def test_single_style_bilingual_separate_events_are_told_apart() -> None:
+    # Case 1: Same style with ASS actor field separating JP ("") and ZH ("NTP"),
+    # including kanji-only Japanese ("紗霧") that must stay "ja".
+    ja_rows = [("Text", "", [f"これはテスト{i}です"]) for i in range(6)] + [("Text", "", ["紗霧"])]
+    zh_rows = [("Text", "NTP", [f"这是测试{i}"]) for i in range(6)] + [("Text", "NTP", ["纱雾"])]
+    got = line_languages(ja_rows + zh_rows)
+    assert got[:7] == [["ja"]] * 7
+    assert got[7:] == [["zh"]] * 7
+
+    # Case 2: Same style with empty actor on both languages (no metadata hint).
+    ja_plain = [("Text", [f"これはテスト{i}です"]) for i in range(6)]
+    zh_plain = [("Text", [f"这是测试{i}"]) for i in range(6)]
+    got_plain = line_languages(ja_plain + zh_plain)
+    assert got_plain[:6] == [["ja"]] * 6
+    assert got_plain[6:] == [["zh"]] * 6
+
+
 def test_track_tags() -> None:
     assert from_tag("jpn") == from_tag("ja-JP") == "ja"
     assert from_tag("chi") == "zh" and from_tag("und") is None and from_tag("") is None

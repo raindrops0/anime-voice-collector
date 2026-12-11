@@ -8,6 +8,7 @@ import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import soundfile as sf
 
@@ -261,29 +262,119 @@ def make_analysis_copy(src: Path, dst: Path) -> None:
     )
 
 
+def _intervals_from_probs(
+    probs: Any,
+    chunk_samples: int,
+    sample_rate: int,
+    total_samples: int,
+    *,
+    threshold: float = VAD_THRESHOLD,
+    min_silence_ms: int = VAD_MIN_SILENCE_MS,
+    speech_pad_ms: int = VAD_SPEECH_PAD_MS,
+    end_bias: float = VAD_END_BIAS,
+) -> list[tuple[float, float]]:
+    """Derive `(start, end)` speech intervals (seconds) from 32 ms Silero VAD probabilities."""
+    neg_threshold = max(threshold - 0.15, 0.01)
+    min_silence_samples = int(sample_rate * min_silence_ms / 1000)
+    min_speech_samples = int(sample_rate * 0.25)
+    pad_samples = int(sample_rate * speech_pad_ms / 1000)
+
+    triggered = False
+    speeches: list[dict[str, int]] = []
+    current: dict[str, int] = {}
+    temp_end = 0
+
+    for i, prob in enumerate(probs):
+        cur_sample = chunk_samples * i
+        if prob >= threshold and temp_end:
+            temp_end = 0
+        if prob >= threshold and not triggered:
+            triggered = True
+            current = {"start": cur_sample}
+            continue
+        if prob < neg_threshold and triggered:
+            if not temp_end:
+                temp_end = cur_sample
+            if cur_sample - temp_end >= min_silence_samples:
+                current["end"] = temp_end
+                if current["end"] - current["start"] >= min_speech_samples:
+                    speeches.append(current)
+                current = {}
+                temp_end = 0
+                triggered = False
+    if current and total_samples - current["start"] >= min_speech_samples:
+        current["end"] = total_samples
+        speeches.append(current)
+
+    for i, sp in enumerate(speeches):
+        if i == 0:
+            sp["start"] = max(0, sp["start"] - pad_samples)
+        if i != len(speeches) - 1:
+            silence_dur = speeches[i + 1]["start"] - sp["end"]
+            if silence_dur < 2 * pad_samples:
+                sp["end"] += silence_dur // 2
+                speeches[i + 1]["start"] = max(0, speeches[i + 1]["start"] - silence_dur // 2)
+            else:
+                sp["end"] = min(total_samples, sp["end"] + pad_samples)
+                speeches[i + 1]["start"] = max(0, speeches[i + 1]["start"] - pad_samples)
+        else:
+            sp["end"] = min(total_samples, sp["end"] + pad_samples)
+
+    return [
+        (
+            float(s["start"]) / sample_rate,
+            max(float(s["start"]) / sample_rate + 0.05, float(s["end"]) / sample_rate - end_bias),
+        )
+        for s in speeches
+    ]
+
+
+def detect_speech_with_probs(wav: Path) -> tuple[list[tuple[float, float]], Any]:
+    """Run Silero VAD once on a 16 kHz mono WAV file, returning both speech intervals (seconds)
+    and 10 ms frame-aligned speech probabilities in `[0, 1]` for `stages/trim.py`."""
+    import numpy as np
+    import torch
+    from silero_vad import load_silero_vad
+
+    from avoc.stages.trim import FRAME
+
+    samples, sample_rate = sf.read(str(wav), dtype="float32")
+    if samples.ndim > 1:
+        samples = samples.mean(axis=1)
+    sr = int(sample_rate)
+    win = 512 if sr == 16000 else 256
+    n_chunks = len(samples) // win
+    if n_chunks <= 0:
+        return [], np.empty(0, dtype=np.float32)
+
+    model = load_silero_vad()
+    model.reset_states()
+    tensor = torch.from_numpy(np.ascontiguousarray(samples[: n_chunks * win])).reshape(
+        n_chunks, win
+    )
+    probs_chunk = np.empty(n_chunks, dtype=np.float32)
+    with torch.inference_mode():
+        for i in range(n_chunks):
+            probs_chunk[i] = float(model(tensor[i], sr).item())
+
+    intervals = _intervals_from_probs(probs_chunk, win, sr, len(samples))
+
+    # Interpolate 32 ms chunk probabilities onto the 10 ms frame grid used by `trim.voice_span`.
+    hop = max(1, int(FRAME * sr))
+    n_frames = len(samples) // hop
+    if n_frames <= 0:
+        return intervals, np.empty(0, dtype=np.float32)
+    chunk_times = (np.arange(n_chunks, dtype=np.float64) + 0.5) * (win / sr)
+    frame_times = (np.arange(n_frames, dtype=np.float64) + 0.5) * (hop / sr)
+    probs_10ms = np.interp(frame_times, chunk_times, probs_chunk).astype(np.float32)
+    return intervals, probs_10ms
+
+
 def detect_speech(wav: Path) -> list[tuple[float, float]]:
     """Find speech intervals in a 16 kHz mono WAV file using Silero VAD.
 
     Runs on CPU with no Hugging Face token or gated-model login required. Returns `(start, end)`
     tuples in seconds.
     """
-    import torch
-    from silero_vad import get_speech_timestamps, load_silero_vad
-
-    samples, sample_rate = sf.read(str(wav), dtype="float32")
-    if samples.ndim > 1:
-        samples = samples.mean(axis=1)
-    model = load_silero_vad()
-    timestamps = get_speech_timestamps(
-        torch.from_numpy(samples),
-        model,
-        sampling_rate=int(sample_rate),
-        threshold=VAD_THRESHOLD,
-        min_silence_duration_ms=VAD_MIN_SILENCE_MS,
-        speech_pad_ms=VAD_SPEECH_PAD_MS,
-        return_seconds=True,
-    )
-    return [
-        (float(s["start"]), max(float(s["start"]) + 0.05, float(s["end"]) - VAD_END_BIAS))
-        for s in timestamps
-    ]
+    intervals, _ = detect_speech_with_probs(wav)
+    return intervals

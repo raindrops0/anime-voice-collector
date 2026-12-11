@@ -1316,3 +1316,59 @@ def test_groups_include_other_clusters_confident_other_clips(
         assert [x["id"] for x in found[0]["clips"]] == [x.id for x in clips[45:]]
     finally:
         ws.close()
+
+
+def test_export_preview_and_purity_budget(tmp_path: Path) -> None:
+    """`/api/export-preview` estimates counts, duration, and expected false positives under a
+    calibrated purity budget, and `/api/export` enforces the same `min_purity` cutoff."""
+    import soundfile as sf
+
+    from avoc.model import Guess
+
+    root = _workspace(tmp_path)
+    sf.write(root / "episodes/ep1/ep1.wav", np.zeros(44100 * 60), 44100)
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    clips = state.workspace.clips
+    client.post("/api/label", json={"clips": [clips[0].id], "label": "A"})
+
+    # Inject calibrated auto guesses for clips 1 (0.995) and 2 (0.80) belonging to A.
+    state.guesses[clips[1].row] = Guess(
+        names=("A", OTHER), probabilities=(0.995, 0.005), similarity=0.95, familiar=True
+    )
+    state.guesses[clips[2].row] = Guess(
+        names=("A", OTHER), probabilities=(0.80, 0.20), similarity=0.85, familiar=True
+    )
+
+    # Without purity budget: both auto clips are included (confirmed 1 + auto 2).
+    loose = client.post(
+        "/api/export-preview",
+        json={"roles": ["A"], "include_auto": True, "min_purity": None},
+    ).json()
+    assert loose["confirmed"] == 1
+    assert loose["auto"] == 2
+    assert loose["by_role"]["A"]["auto"] == 2
+    assert loose["expected_fp"] == pytest.approx(0.205, abs=0.01)
+
+    # Strict 0.99 purity budget: only clip 1 (0.995) fits; adding clip 2 drops mean to 0.8975.
+    strict = client.post(
+        "/api/export-preview",
+        json={"roles": ["A"], "include_auto": True, "min_purity": 0.99},
+    ).json()
+    assert strict["confirmed"] == 1
+    assert strict["auto"] == 1
+    assert strict["min_confidence"] == pytest.approx(0.995, abs=1e-3)
+    assert strict["expected_fp"] == pytest.approx(0.01, abs=0.01)
+
+    # Actual export respects the exact same min_purity cutoff (1 confirmed + 1 auto = 2 files).
+    exported = client.post(
+        "/api/export",
+        json={
+            "roles": ["A"],
+            "include_auto": True,
+            "min_purity": 0.99,
+            "form": "folder",
+            "out": str(tmp_path / "out-strict"),
+        },
+    ).json()
+    assert exported["files"] == 2

@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from avoc import edit_features, quality
-from avoc.active import active_learning_order, cluster_mutual_knn
+from avoc.active import active_learning_order, cluster_mutual_knn, pick_cluster_representatives
 from avoc.adding import Adding
 from avoc.labels import IGNORED, OTHER, LabelStore
 from avoc.language import Words, say
@@ -25,9 +25,13 @@ from avoc.model import (
     MIN_GUESS_LABELS,
     Guess,
     Weights,
+    adapt_subspace,
     build_affinity_graph,
+    calibrate_temperature,
     guessed_targets,
+    select_by_purity_budget,
     train_and_predict,
+    whiten_features,
 )
 from avoc.project import free_export_folder as free_export_folder
 from avoc.project import read_json, resolve_device, write_json
@@ -113,6 +117,9 @@ class WorkspaceService:
         self._starter: quality.Starter | None = None
         self._quality_model: quality.Starter | None = None
         self._mil_model: quality.MILModel | None = None
+        self._temp_cache: tuple[tuple[str, ...], int, float] | None = None
+        self._whitened_cache: tuple[int, Any] | None = None
+        self._subspace_cache: tuple[int, tuple[str, ...], int, Any, Any] | None = None
         self._quality_key: Any = None
         self._text_cache: dict[tuple[str, str | None], tuple[str, str | None]] = {}
         self._groups_cache: tuple[Any, list[list[str]]] | None = None
@@ -237,6 +244,21 @@ class WorkspaceService:
 
     # Model
 
+    def _scene_edges(self) -> list[tuple[int, int]]:
+        ws = self.workspace
+        ordered = sorted(
+            (c for c in ws.clips if c.row is not None),
+            key=lambda c: (c.episode, c.start),
+        )
+        return [
+            (a.row, b.row)
+            for a, b in pairwise(ordered)
+            if a.row is not None
+            and b.row is not None
+            and a.episode == b.episode
+            and a.scene == b.scene
+        ]
+
     def _affinity_graph(self) -> Any:
         """Cached sparse kNN + same-scene affinity matrix for transductive score diffusion.
 
@@ -249,21 +271,18 @@ class WorkspaceService:
         ws_id = id(ws)
         if self._graph_cache is not None and self._graph_cache[0] == ws_id:
             return self._graph_cache[1]
-        ordered = sorted(
-            (c for c in ws.clips if c.row is not None),
-            key=lambda c: (c.episode, c.start),
-        )
-        scene_edges = [
-            (a.row, b.row)
-            for a, b in pairwise(ordered)
-            if a.row is not None
-            and b.row is not None
-            and a.episode == b.episode
-            and a.scene == b.scene
-        ]
-        graph = build_affinity_graph(ws.features, scene_edges=scene_edges)
+        graph = build_affinity_graph(ws.features, scene_edges=self._scene_edges())
         self._graph_cache = (ws_id, graph)
         return graph
+
+    def _whitened_features(self) -> Any:
+        ws = self.workspace
+        ws_id = id(ws)
+        if self._whitened_cache is not None and self._whitened_cache[0] == ws_id:
+            return self._whitened_cache[1]
+        whitened = whiten_features(ws.features)
+        self._whitened_cache = (ws_id, whitened)
+        return whitened
 
     def retrain_if_changed(self) -> None:
         if self.store.refresh():
@@ -306,6 +325,7 @@ class WorkspaceService:
         began = time.perf_counter()
         graph = self._affinity_graph()
         guessed = guessed_targets(targets, answers, MIN_GUESS_LABELS)
+        use_frontier = graph is not None and bool(guessed)
         prior_logits = (
             text_prior_logits(
                 self.workspace.clips,
@@ -314,18 +334,114 @@ class WorkspaceService:
                 answers,
                 max_logit=0.5,
             )
-            if graph is not None and guessed
+            if use_frontier
             else None
         )
+        kernel_w = 0.4 if use_frontier else 0.0
+        diff_alpha = 0.65 if use_frontier else 0.35
+        diff_steps = 15 if use_frontier else 10
+        temperature: float | None = None
+        active_features = self.workspace.features
+        active_graph = graph
+        if use_frontier:
+            ws_id = id(self.workspace)
+            guessed_key = tuple(guessed)
+            n_ans = len(answers)
+            need_cal = (
+                self._temp_cache is None
+                or self._temp_cache[0] != guessed_key
+                or abs(n_ans - self._temp_cache[1]) >= max(10, self._temp_cache[1] // 5)
+                or self._subspace_cache is None
+                or self._subspace_cache[0] != ws_id
+                or self._subspace_cache[1] != guessed_key
+            )
+            if need_cal and n_ans >= 15:
+                import numpy as np
+
+                # 1-step transductive WCCN + Fisher adaptation on show-whitened voiceprints.
+                pass0 = train_and_predict(
+                    self.workspace.features,
+                    targets,
+                    answers,
+                    rejects,
+                    MIN_GUESS_LABELS,
+                    self.device,
+                    None,
+                    graph=graph,
+                    diffusion_alpha=diff_alpha,
+                    diffusion_steps=diff_steps,
+                    kernel_weight=kernel_w,
+                    open_set_weight=0.3,
+                    prior_logits=prior_logits,
+                )
+                pseudo_cls: dict[str, list[int]] = {t: [] for t in guessed}
+                for row, may in answers.items():
+                    if len(may) == 1:
+                        nm = next(iter(may))
+                        if nm in pseudo_cls:
+                            pseudo_cls[nm].append(row)
+                seen_rows = set(answers)
+                for row, guess in pass0.guesses.items():
+                    if (
+                        row not in seen_rows
+                        and guess.names[0] in pseudo_cls
+                        and guess.confidence >= 0.85
+                        and bool(guess.familiar)
+                    ):
+                        pseudo_cls[guess.names[0]].append(row)
+                adapted = adapt_subspace(
+                    self._whitened_features(),
+                    pseudo_cls,
+                    lam=0.05,
+                    between_boost=0.3,
+                )
+                adapted_graph = build_affinity_graph(adapted, scene_edges=self._scene_edges())
+                self._subspace_cache = (ws_id, guessed_key, n_ans, adapted, adapted_graph)
+
+                cal_rows, cal_choices = [], []
+                for row, may in answers.items():
+                    allowed = [name in may for name in guessed]
+                    allowed.append(OTHER in may or any(n not in guessed for n in may))
+                    if not all(allowed):
+                        cal_rows.append(row)
+                        cal_choices.append(allowed)
+                if len(cal_rows) >= 15:
+                    temp = calibrate_temperature(
+                        adapted[cal_rows],
+                        np.array(cal_choices, dtype=bool),
+                        device=self.device,
+                        all_features=adapted,
+                        train_rows=cal_rows,
+                        graph=adapted_graph,
+                        prior_logits=prior_logits,
+                        diffusion_alpha=diff_alpha,
+                        diffusion_steps=diff_steps,
+                        kernel_weight=kernel_w,
+                    )
+                    self._temp_cache = (guessed_key, n_ans, temp)
+            if (
+                self._subspace_cache is not None
+                and self._subspace_cache[0] == ws_id
+                and self._subspace_cache[1] == guessed_key
+            ):
+                active_features = self._subspace_cache[3]
+                active_graph = self._subspace_cache[4]
+            if self._temp_cache is not None and self._temp_cache[0] == guessed_key:
+                temperature = self._temp_cache[2]
         trained = train_and_predict(
-            self.workspace.features,
+            active_features,
             targets,
             answers,
             rejects,
             MIN_GUESS_LABELS,
             self.device,
             self._weights,
-            graph=graph,
+            graph=active_graph,
+            diffusion_alpha=diff_alpha,
+            diffusion_steps=diff_steps,
+            kernel_weight=kernel_w,
+            temperature=temperature,
+            open_set_weight=0.3 if use_frontier else 0.0,
             prior_logits=prior_logits,
         )
         self.guesses, self._weights = trained.guesses, trained.weights
@@ -884,11 +1000,12 @@ class WorkspaceService:
             grouped_ids = cached[1]
         elif len(pool) >= 30:
             row_to_clip = {c.row: c for c in pool if c.row is not None}
+            multi_target = len(self.store.targets()) >= 3
             row_groups = cluster_mutual_knn(
                 self.workspace.features,
                 [c.row for c in pool if c.row is not None],
-                k=12,
-                min_similarity=0.58,
+                k=10 if multi_target else 12,
+                min_similarity=0.64 if multi_target else 0.58,
             )
             grouped_ids = []
             for group_rows in row_groups:
@@ -930,6 +1047,10 @@ class WorkspaceService:
                 for c in clips
                 if c.row in self.guesses and self.guesses[c.row].names[0] != OTHER
             ).most_common(1)
+            rows_in_group = [c.row for c in clips if c.row is not None]
+            rep_rows = pick_cluster_representatives(self.workspace.features, rows_in_group)
+            row_to_cid = {c.row: c.id for c in clips if c.row is not None}
+            rep_ids = [row_to_cid[r] for r in rep_rows if r in row_to_cid]
             result.append(
                 {
                     "size": len(clips),
@@ -937,6 +1058,7 @@ class WorkspaceService:
                     "hint": {"name": hints[0][0], "share": round(hints[0][1] / len(clips), 2)}
                     if hints
                     else None,
+                    "representatives": rep_ids,
                     "clips": [self.view(c) for c in clips],
                 }
             )
@@ -960,12 +1082,18 @@ class WorkspaceService:
         if not candidates:
             return []
         by_row = {c.row: c for c in candidates if c.row is not None}
+        class_counts: dict[str, int] = {}
+        for clip_id, label in self.store.labels.items():
+            if clip_id not in self.store.unusable and label not in (None, IGNORED):
+                class_counts[label] = class_counts.get(label, 0) + 1
         ranked = active_learning_order(
             self.guesses,
             self._affinity_graph(),
             list(by_row),
             limit=limit,
             diversity_penalty=0.5,
+            class_counts=class_counts,
+            other_name=OTHER,
         )
         return [
             {**self.view(by_row[row]), "active_score": score}
@@ -1184,8 +1312,93 @@ class WorkspaceService:
             clips[:] = kept
         return say("、", ", ").join(name_of(code) for code in sorted(wanted))
 
+    def _auto_clips_for_roles(
+        self, roles: list[str], min_purity: float | None
+    ) -> dict[str, list[tuple[Clip, float]]]:
+        """Collect auto-predicted clips per role, optionally filtered by a calibrated purity
+        budget (`mean(p_i) >= min_purity`)."""
+        role_set = set(roles)
+        raw: dict[str, list[tuple[Clip, float]]] = {name: [] for name in roles}
+        for clip in self.workspace.clips:
+            if self.status(clip) != "auto" or clip.row is None or clip.id in self.store.unusable:
+                continue
+            guess = self.guesses.get(clip.row)
+            if guess is None:
+                continue
+            top = guess.names[0]
+            if top in role_set:
+                raw[top].append((clip, float(guess.confidence)))
+        if min_purity is None:
+            return raw
+        return {name: select_by_purity_budget(items, min_purity) for name, items in raw.items()}
+
+    def preview_export(
+        self, roles: list[str], include_auto: bool, min_purity: float | None = None
+    ) -> dict[str, Any]:
+        """Estimate exported clip counts, duration, and expected false positives under the
+        requested purity budget without touching disk."""
+        role_set = set(roles)
+        confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
+        for clip in self.workspace.clips:
+            if clip.id in self.store.unusable:
+                continue
+            label = self.store.labels.get(clip.id)
+            if self.status(clip) == "confirmed" and label in role_set:
+                confirmed_by_role[label].append(clip)
+
+        auto_by_role = (
+            self._auto_clips_for_roles(roles, min_purity)
+            if include_auto
+            else {name: [] for name in roles}
+        )
+
+        by_role: dict[str, dict[str, Any]] = {}
+        total_confirmed = 0
+        total_confirmed_sec = 0.0
+        total_auto = 0
+        total_auto_sec = 0.0
+        total_fp = 0.0
+        min_conf: float | None = None
+
+        for name in roles:
+            conf_clips = confirmed_by_role[name]
+            auto_pairs = auto_by_role[name]
+            conf_sec = sum(self.clip_duration(c) for c in conf_clips)
+            auto_sec = sum(self.clip_duration(c) for c, _ in auto_pairs)
+            fp = sum(max(0.0, 1.0 - p) for _, p in auto_pairs)
+            if auto_pairs:
+                role_min = min(p for _, p in auto_pairs)
+                min_conf = role_min if min_conf is None else min(min_conf, role_min)
+            total_confirmed += len(conf_clips)
+            total_confirmed_sec += conf_sec
+            total_auto += len(auto_pairs)
+            total_auto_sec += auto_sec
+            total_fp += fp
+            by_role[name] = {
+                "confirmed": len(conf_clips),
+                "auto": len(auto_pairs),
+                "seconds": round(conf_sec + auto_sec, 1),
+                "expected_fp": round(fp, 2),
+            }
+
+        return {
+            "confirmed": total_confirmed,
+            "confirmed_seconds": round(total_confirmed_sec, 1),
+            "auto": total_auto,
+            "auto_seconds": round(total_auto_sec, 1),
+            "expected_fp": round(total_fp, 2),
+            "expected_purity": round(1.0 - total_fp / total_auto, 4) if total_auto > 0 else 1.0,
+            "min_confidence": round(min_conf, 3) if min_conf is not None else None,
+            "by_role": by_role,
+        }
+
     def plan_export(
-        self, roles: list[str], include_auto: bool, form: str, out: Path
+        self,
+        roles: list[str],
+        include_auto: bool,
+        form: str,
+        out: Path,
+        min_purity: float | None = None,
     ) -> dict[str, Any]:
         """Capture exactly which clips and text to export before the slow file writes."""
         if form not in ("gpt-sovits", "folder"):
@@ -1199,6 +1412,10 @@ class WorkspaceService:
             )
         assigned: dict[str, list[Clip]] = {name: [] for name in roles}
         rejected: list[dict[str, Any]] = []
+        auto_allowed: set[str] | None = None
+        if include_auto and min_purity is not None:
+            auto_by_role = self._auto_clips_for_roles(roles, min_purity)
+            auto_allowed = {clip.id for pairs in auto_by_role.values() for clip, _ in pairs}
         for clip in self.workspace.clips:
             label = self.store.labels.get(clip.id)
             state = self.status(clip)
@@ -1206,6 +1423,8 @@ class WorkspaceService:
             if state == "confirmed" and label in assigned:
                 role = label
             elif include_auto and state == "auto" and clip.row is not None:
+                if auto_allowed is not None and clip.id not in auto_allowed:
+                    continue
                 top = self.guesses[clip.row].names[0]
                 role = top if top in assigned else None
             if role is None:
@@ -1269,11 +1488,18 @@ class WorkspaceService:
             "out": str(out.resolve()),
         }
 
-    def export(self, roles: list[str], include_auto: bool, form: str, out: Path) -> dict[str, Any]:
+    def export(
+        self,
+        roles: list[str],
+        include_auto: bool,
+        form: str,
+        out: Path,
+        min_purity: float | None = None,
+    ) -> dict[str, Any]:
         """The synchronous entry point; callers need not hold the workspace lock."""
         from avoc.exporting import run_export
 
         with self.lock:
-            plan = self.plan_export(roles, include_auto, form, out)
+            plan = self.plan_export(roles, include_auto, form, out, min_purity=min_purity)
         result = run_export(plan)
         return {**result, "next": str(free_export_folder(self.workspace.root))}

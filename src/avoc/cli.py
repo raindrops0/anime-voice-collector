@@ -613,7 +613,7 @@ def run_app(
         AppState,
         create_app,
     )
-    from avoc.workspace import DEFAULT_MODELS
+    from avoc.workspace import detect_workspace_models
 
     choice = choose_port(workspace, DEFAULT_PORT if port is None else port, fixed=port is not None)
     if choice is None:
@@ -656,7 +656,7 @@ def run_app(
         # The server runs in a child process that is started again after each change, so it reads
         # its settings from the environment; see `reloaded_app`.
         os.environ[RELOAD_WORKSPACE] = str(workspace.resolve())
-        os.environ[RELOAD_MODELS] = ",".join(model or DEFAULT_MODELS)
+        os.environ[RELOAD_MODELS] = ",".join(model or detect_workspace_models(workspace))
         os.environ[RELOAD_DEVICE] = device
         url = f"http://127.0.0.1:{port}/"
         typer.echo(f"Open {url} (restarts when avoc's Python files change)")
@@ -677,7 +677,10 @@ def run_app(
         return
 
     state = AppState(
-        workspace, tuple(model) if model else DEFAULT_MODELS, device=device, background=True
+        workspace,
+        tuple(model) if model else detect_workspace_models(workspace),
+        device=device,
+        background=True,
     )
     typer.echo(
         f"{len(state.workspace.episodes)} episodes, {len(state.workspace.clips)} clips, "

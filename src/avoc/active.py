@@ -17,14 +17,21 @@ def active_learning_order(
     *,
     limit: int | None = None,
     diversity_penalty: float = 0.5,
+    class_counts: dict[str, int] | None = None,
+    other_name: str = "other",
 ) -> list[tuple[int, float]]:
-    """Rank unlabeled candidate rows by expected information gain per human label.
+    """Rank unlabeled candidate rows by asymmetric export-risk information gain per human label.
 
-    Each candidate's base value is `normalized_entropy * (0.25 + unlabeled_density)`:
-    - `normalized_entropy` measures how uncertain the current classifier is on that clip.
-    - `unlabeled_density` is the clip's total affinity to *other unlabeled* candidates in the
-      voiceprint graph, measuring how many neighboring clips are likely to flip once this one is
-      labeled.
+    Each candidate's base value combines four signals:
+    - Top-2 margin uncertainty `1 - (p1 - p2)`, focusing directly on the boundary between the two
+      most plausible speakers instead of multi-way ambiguous noise.
+    - Asymmetric target-risk weight (`1.5` when a target character is in the top-2, `0.7` when
+      only non-targets compete), reflecting that a wrong speaker exported into a voice-cloning
+      dataset is far costlier than missing one line.
+    - Optional class-scarcity weight `sqrt((max_count + 2) / (count + 2))` from `class_counts` so
+      under-labeled targets in multi-character shows are never starved.
+    - Local unlabeled graph density `(0.35 + 0.65 * density)` measuring how many neighboring clips
+      will flip once this line is labeled.
 
     When `diversity_penalty > 0` and `limit` is set, greedy submodular suppression down-weights
     candidates strongly connected to already-selected ones so a batch covers distinct voices and
@@ -48,20 +55,56 @@ def active_learning_order(
     else:
         density_all = np.ones(n_total, dtype=np.float64)
 
+    max_count = (
+        max((cnt for name, cnt in class_counts.items() if name != other_name), default=1)
+        if class_counts
+        else 1
+    )
+
     base_scores = np.zeros(len(candidate_rows), dtype=np.float64)
     for idx, row in enumerate(candidate_rows):
         guess = guesses.get(row)
         if guess is None or not guess.probabilities:
-            entropy = 1.0
+            margin_u = 1.0
+            asym = 1.0
+            scarce = 1.0
+        elif len(guess.probabilities) == 1:
+            margin_u = 0.0
+            asym = 1.0
+            scarce = 1.0
         else:
-            probs = np.array([p for p in guess.probabilities if p > 0.0], dtype=np.float64)
-            if len(probs) <= 1:
-                entropy = 0.0
-            else:
-                probs = probs / probs.sum()
-                entropy = float(-np.sum(probs * np.log(probs)) / np.log(len(probs)))
+            p1, p2 = float(guess.probabilities[0]), float(guess.probabilities[1])
+            margin_u = max(0.0, 1.0 - (p1 - p2))
+            names = getattr(guess, "names", ())
+            c1 = names[0] if len(names) > 0 else other_name
+            c2 = names[1] if len(names) > 1 else other_name
+            asym = (1.5 if (c1 != other_name or c2 != other_name) else 0.7) if names else 1.0
+            scarce = 1.0
+            if class_counts:
+                for cname in (c1, c2):
+                    if cname != other_name:
+                        cnt = class_counts.get(cname, 0)
+                        scarce = max(scarce, float(np.sqrt((max_count + 2.0) / (cnt + 2.0))))
         density = float(density_all[row]) if 0 <= row < n_total else 1.0
-        base_scores[idx] = entropy * (0.25 + 0.75 * density)
+        disagree_boost = 1.0
+        g_names = getattr(guess, "names", ()) if guess is not None else ()
+        if graph is not None and 0 <= row < n_total and len(g_names) > 0:
+            top_name = g_names[0]
+            if top_name != other_name:
+                sp, ep = graph.indptr[row], graph.indptr[row + 1]
+                w_tot = 0.0
+                w_diff = 0.0
+                for col, w_edge in zip(graph.indices[sp:ep], graph.data[sp:ep], strict=True):
+                    nb_g = guesses.get(int(col))
+                    nb_names = getattr(nb_g, "names", ()) if nb_g is not None else ()
+                    if nb_names:
+                        w_f = float(w_edge)
+                        w_tot += w_f
+                        if nb_names[0] != top_name:
+                            w_diff += w_f
+                if w_tot > 1e-12:
+                    disagree_boost = 1.0 + 0.35 * (w_diff / w_tot)
+        base_scores[idx] = margin_u * asym * scarce * disagree_boost * (0.35 + 0.65 * density)
 
     if limit is None or diversity_penalty <= 0.0 or graph is None:
         order = np.argsort(-base_scores, kind="stable")
@@ -162,3 +205,38 @@ def cluster_mutual_knn(
     groups = [g for g in groups_by_label.values() if len(g) >= min_size]
     groups.sort(key=len, reverse=True)
     return groups
+
+
+def pick_cluster_representatives(
+    features: Any,
+    group_rows: list[int],
+    *,
+    count: int = 3,
+) -> list[int]:
+    """Select up to `count` representative rows for fast human verification of a micro-cluster.
+
+    1st pick: medoid (closest to cluster centroid — confirms the cluster's main speaker).
+    2nd pick: farthest boundary member (confirms the cluster has no stray speaker merged in).
+    3rd+ picks: intermediate members spanning the spread.
+    """
+    import numpy as np
+
+    if len(group_rows) <= count:
+        return list(group_rows)
+    x = np.asarray(features[group_rows], dtype=np.float32)
+    x = x / np.maximum(np.linalg.norm(x, axis=1, keepdims=True), 1e-12)
+    centroid = x.mean(axis=0)
+    centroid = centroid / max(float(np.linalg.norm(centroid)), 1e-12)
+    sims = x @ centroid
+    order = np.argsort(-sims)  # descending similarity to centroid
+    picked_idx = [int(order[0]), int(order[-1])]
+    if count >= 3 and len(order) >= 3:
+        mid = int(order[len(order) // 2])
+        if mid not in picked_idx:
+            picked_idx.append(mid)
+    for idx in order:
+        if len(picked_idx) >= count:
+            break
+        if int(idx) not in picked_idx:
+            picked_idx.append(int(idx))
+    return [group_rows[i] for i in picked_idx[:count]]

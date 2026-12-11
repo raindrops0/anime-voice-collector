@@ -147,10 +147,12 @@ def prepare(
     """
     from avoc.audio import (
         MODELS_DIR,
+        SEPARATION_MODEL,
+        SEPARATION_MODEL_CPU,
         audio_info,
         audio_tracks,
         can_read,
-        detect_speech,
+        detect_speech_with_probs,
         extract_audio,
         make_analysis_copy,
         separate_vocals,
@@ -256,17 +258,24 @@ def prepare(
                 )
             )
     if vocals is None:
-        # Half precision is only faster on the GPU, so use full precision on the CPU.
+        # Half precision is only faster on the GPU; on CPU-only machines use the fast ONNX model.
         precision = "fp16" if device == "cuda" else "fp32"
+        sep_model = SEPARATION_MODEL if device == "cuda" else SEPARATION_MODEL_CPU
         vocals = separate_vocals(
-            audio, out / "separated", MODELS_DIR, source.sample_rate, precision=precision
+            audio,
+            out / "separated",
+            MODELS_DIR,
+            source.sample_rate,
+            model_filename=sep_model,
+            precision=precision,
         )
     analysis = out / "analysis_16k.wav"
     make_analysis_copy(vocals, analysis)
     overlap = None
+    speech_probs: Any = None
     parts = [(0.0, offset)] if offset is not None else None
     if parts is None:
-        speech = detect_speech(analysis)
+        speech, speech_probs = detect_speech_with_probs(analysis)
         parts, overlap = find_offsets(lines, speech, source.duration)
         offset = parts[0][1]
         if not alignment_matches(lines, speech, source.duration, parts, overlap):
@@ -285,7 +294,10 @@ def prepare(
     # Remove duplicate times from bilingual subtitles. Do not join adjacent lines. Each line's ends
     # move inward to its voice (see stages/trim.py); nothing is dropped.
     spans = sorted({(max(0.0, a), min(source.duration, b)) for a, b in shift_lines(lines, parts)})
-    rows = segment_rows(name, tightened(analysis, [(a, b) for a, b in spans if b > a]))
+    rows = segment_rows(
+        name,
+        tightened(analysis, [(a, b) for a, b in spans if b > a], speech_probs=speech_probs),
+    )
     if not rows:
         raise ValueError(say("字幕全都落在音轨外面", "All subtitles fall outside the audio track"))
     unlink_after: Path | None = None
@@ -341,7 +353,12 @@ def prepare(
     }
 
 
-def tightened(analysis: Path, spans: list[tuple[float, float]]) -> list[dict[str, float]]:
+def tightened(
+    analysis: Path,
+    spans: list[tuple[float, float]],
+    *,
+    speech_probs: Any = None,
+) -> list[dict[str, float]]:
     """One clip per subtitle span, its ends moved inward to the voice in the separated vocals
     (`analysis` is their 16 kHz copy). Adjacent spans that share an exact boundary (such as
     multi-speaker turns split from one subtitle entry) have their internal cut point refined to
@@ -377,7 +394,14 @@ def tightened(analysis: Path, spans: list[tuple[float, float]]) -> list[dict[str
         prev_end = running_max_end
         next_start = working[i + 1][0] if i + 1 < len(working) else None
         start, end = voice_span(
-            mono, rate, wa, wb, prev_end=prev_end, next_start=next_start, levels=levels
+            mono,
+            rate,
+            wa,
+            wb,
+            prev_end=prev_end,
+            next_start=next_start,
+            levels=levels,
+            speech_probs=speech_probs,
         )
         rows.append({"start": start, "end": end, "line_start": a, "line_end": b})
         running_max_end = wb if running_max_end is None else max(running_max_end, wb)
@@ -645,7 +669,8 @@ def add_episode(
     "output folder already exists". If no episode name is given, first look for an episode already
     processed with the same video. If none is found, take the next `epNN`.
     """
-    from avoc.settings import DEFAULT_MODELS, GROUPING_MODEL
+    from avoc.settings import GROUPING_MODEL
+    from avoc.workspace import detect_workspace_models
 
     # Say a mistyped path before anything else is printed or loaded.
     if skip_separation and vocals is not None:
@@ -746,9 +771,17 @@ def add_episode(
                 )
             )
         else:
-            from avoc.audio import download_separation_model
+            from avoc.audio import (
+                MODELS_DIR,
+                SEPARATION_MODEL,
+                SEPARATION_MODEL_CPU,
+                download_separation_model,
+            )
 
-            download_separation_model(report)
+            sep_model = (
+                SEPARATION_MODEL if resolve_device(device) == "cuda" else SEPARATION_MODEL_CPU
+            )
+            download_separation_model(report, MODELS_DIR, sep_model)
             report(
                 say(
                     "正在提取音轨、分离人声并按字幕切分片段",
@@ -827,7 +860,7 @@ def add_episode(
                 )
             )
 
-    models = list(dict.fromkeys((*DEFAULT_MODELS, GROUPING_MODEL)))
+    models = list(dict.fromkeys((*detect_workspace_models(workspace), GROUPING_MODEL)))
     for model in models:
         report(say(f"计算声纹：{model}", f"Computing voiceprints: {model}"))
         embed(out, model, device)

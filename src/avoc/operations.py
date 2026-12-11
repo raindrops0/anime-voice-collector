@@ -199,6 +199,7 @@ class Operations:
                 export_body.include_auto,
                 export_body.form,
                 clean_path(export_body.out),
+                min_purity=export_body.min_purity,
             )
             return ws.jobs.create("export", plan, ws.store._db)
         if operation == "suggest":

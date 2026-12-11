@@ -26,6 +26,7 @@ from avoc.contracts import (
     CommandBody,
     EditClipBody,
     ExportBody,
+    ExportPreviewBody,
     ForgetBody,
     JobView,
     LabelBody,
@@ -62,7 +63,7 @@ from avoc.service import WorkspaceService as AppState
 from avoc.stages.captions import marked_note
 from avoc.updater import UpdateManager
 from avoc.video import COPY_FOLDER
-from avoc.workspace import DEFAULT_MODELS
+from avoc.workspace import detect_workspace_models
 
 STATIC = Path(__file__).parent / "static"
 
@@ -76,10 +77,11 @@ def reloaded_app() -> Any:
     change, with the workspace and models `avoc app` put in the environment."""
     models = tuple(m for m in os.environ.get(RELOAD_MODELS, "").split(",") if m)
     device = os.environ.get(RELOAD_DEVICE, "cpu")
+    ws_path = Path(os.environ[RELOAD_WORKSPACE])
     return create_app(
         AppState(
-            Path(os.environ[RELOAD_WORKSPACE]),
-            models or DEFAULT_MODELS,
+            ws_path,
+            models or detect_workspace_models(ws_path),
             device=device,
             background=True,
         )
@@ -388,10 +390,21 @@ def create_app(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    @app.post("/api/export-preview")
+    def post_export_preview(body: ExportPreviewBody) -> dict[str, Any]:
+        with state.lock:
+            return state.preview_export(body.roles, body.include_auto, body.min_purity)
+
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:
         try:
-            return state.export(body.roles, body.include_auto, body.form, clean_path(body.out))
+            return state.export(
+                body.roles,
+                body.include_auto,
+                body.form,
+                clean_path(body.out),
+                min_purity=body.min_purity,
+            )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 

@@ -85,7 +85,9 @@ def _entries(
 def _languages(entries: list[tuple[Any, list[tuple[str, str]]]]) -> list[list[str | None]]:
     from avoc.stages.text_language import line_languages
 
-    return line_languages((e.style, [text for text, _ in parts]) for e, parts in entries)
+    return line_languages(
+        (e.style, (e.name or "").strip(), [text for text, _ in parts]) for e, parts in entries
+    )
 
 
 def subtitle_languages(path: Path, styles: list[str] | None = None) -> dict[str, float]:

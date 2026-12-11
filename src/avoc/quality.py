@@ -574,6 +574,7 @@ def fit_mil(
     *,
     tau: float = MIL_TAU,
     strength: float = MIL_STRENGTH,
+    starter: MILModel | None = None,
     start: MILModel | None = None,
 ) -> MILModel:
     """Train an end-to-end window-mean MIL logistic regression with LogSumExp inside the loss.
@@ -582,6 +583,7 @@ def fit_mil(
     threshold shift while focusing gradients on the most contaminated 0.4 s windows of low-quality
     clips and suppressing false alarms on loud clean breaths or fricatives. Fully vectorized via
     `reduceat` + single BLAS matrix-vector products for millisecond-scale online retraining.
+    When `starter` is provided, weights are regularized toward `starter` for cross-anime cold start.
     """
     import numpy as np
     from scipy.optimize import minimize
@@ -597,9 +599,17 @@ def fit_mil(
     lens = np.maximum(offsets[1:] - starts, 1)
     log_lens = np.log(lens.astype(np.float64))
 
-    mean = x.mean(axis=0)
-    scale = x.std(axis=0)
-    scale[scale == 0.0] = 1.0
+    if starter is not None and len(starter.weights) == x.shape[1]:
+        mean = np.asarray(starter.mean, dtype=np.float64)
+        scale = np.asarray(starter.scale, dtype=np.float64)
+        w0 = np.asarray(starter.weights, dtype=np.float64)
+        b0 = float(starter.offset)
+    else:
+        mean = x.mean(axis=0)
+        scale = x.std(axis=0)
+        scale[scale == 0.0] = 1.0
+        w0 = np.zeros(x.shape[1], dtype=np.float64)
+        b0 = 0.0
     z = (x - mean) / scale
     width = z.shape[1]
 
@@ -611,7 +621,7 @@ def fit_mil(
     if start is not None and len(start.weights) == width:
         init = np.append(np.asarray(start.weights, dtype=np.float64), float(start.offset))
     else:
-        init = np.zeros(width + 1, dtype=np.float64)
+        init = np.append(w0, b0)
 
     def loss(theta: Any) -> tuple[float, Any]:
         w, b = theta[:-1], float(theta[-1])
@@ -625,9 +635,11 @@ def fit_mil(
 
         each = np.logaddexp(0.0, s_clip) - y * s_clip
         grad_s = weight * (expit(s_clip) - y)
-        value = float((weight * each).sum()) + (float((w * w).sum()) + b * b) / (2.0 * strength)
-        grad_w = z.T @ (att * np.repeat(grad_s, lens)) + w / strength
-        grad_b = float(grad_s.sum()) + b / strength
+        dw = w - w0
+        db = b - b0
+        value = float((weight * each).sum()) + (float((dw * dw).sum()) + db * db) / (2.0 * strength)
+        grad_w = z.T @ (att * np.repeat(grad_s, lens)) + dw / strength
+        grad_b = float(grad_s.sum()) + db / strength
         return value, np.append(grad_w, grad_b)
 
     found = minimize(

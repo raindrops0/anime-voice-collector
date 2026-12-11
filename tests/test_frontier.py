@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -294,3 +295,175 @@ def test_end_to_end_mil_learns_localized_burst_without_threshold_shift() -> None
     # Clean clips stay well below 0.5; single-window dirty clips score well above 0.5.
     assert float(va_probs[~va_y].max()) < 0.45
     assert float(va_probs[va_y].min()) > 0.65
+
+
+def test_post_diffusion_temperature_and_adaptive_kernel_lambda() -> None:
+    from avoc.model import adaptive_kernel_lambda
+
+    assert adaptive_kernel_lambda(10) == 0.25
+    assert adaptive_kernel_lambda(500) == 0.06
+    assert adaptive_kernel_lambda(10) > adaptive_kernel_lambda(200) > adaptive_kernel_lambda(500)
+
+    rng = np.random.default_rng(19)
+    d = 32
+    a = _unit_cluster(rng, np.eye(d)[0], 20, noise=0.12)
+    b = _unit_cluster(rng, np.eye(d)[1], 20, noise=0.12)
+    feats = np.vstack([a, b])
+    graph = build_affinity_graph(feats, k=6)
+    rows = list(range(15)) + list(range(20, 35))
+    choices = np.zeros((len(rows), 2), dtype=bool)
+    choices[:15, 0] = True
+    choices[15:, 1] = True
+    temp = calibrate_temperature(
+        feats[rows],
+        choices,
+        all_features=feats,
+        train_rows=rows,
+        graph=graph,
+        diffusion_alpha=0.65,
+        diffusion_steps=15,
+        kernel_weight=0.4,
+    )
+    assert np.isfinite(temp) and 0.08 <= temp <= 5.0
+
+
+def test_split_turn_acoustically_uses_spectral_change_on_seamless_turn() -> None:
+    """When two speakers latch with no silence valley, spectral cosine jump finds the switch."""
+    rate = 16_000
+    t = np.arange(int(4.0 * rate)) / rate
+    # Constant amplitude throughout (no silence valley!), sharp timbre change at 2.35 s.
+    low_voice = 0.2 * np.sin(2 * np.pi * 220 * t) + 0.15 * np.sin(2 * np.pi * 440 * t)
+    high_voice = 0.2 * np.sin(2 * np.pi * 1200 * t) + 0.15 * np.sin(2 * np.pi * 2400 * t)
+    switch = int(2.35 * rate)
+    audio = np.concatenate([low_voice[:switch], high_voice[switch:]]).astype(np.float32)
+
+    parts = split_turn_acoustically(audio, rate, 0.0, 4.0, [5.0, 5.0])
+    assert len(parts) == 2
+    assert abs(parts[0][1] - 2.35) < 0.12
+
+
+def test_detect_workspace_models_prefers_frontier_for_new_and_preserves_legacy(
+    tmp_path: Path,
+) -> None:
+    from avoc.settings import DEFAULT_MODELS, FRONTIER_MODELS
+    from avoc.workspace import detect_workspace_models
+
+    # Brand-new workspace defaults to FRONTIER_MODELS.
+    assert detect_workspace_models(tmp_path) == FRONTIER_MODELS
+
+    # Legacy workspace with DEFAULT_MODELS caches stays on DEFAULT_MODELS.
+    ep = tmp_path / "episodes" / "ep01"
+    ep.mkdir(parents=True, exist_ok=True)
+    (ep / "episode.json").write_text("{}", encoding="utf-8")
+    for m in DEFAULT_MODELS:
+        p = ep / "embeddings" / m / "vectors.npy"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"stub")
+    assert detect_workspace_models(tmp_path) == DEFAULT_MODELS
+
+
+def test_pick_cluster_representatives_selects_medoid_and_farthest_boundary() -> None:
+    from avoc.active import pick_cluster_representatives
+
+    # 5 vectors: 0,1,2 tightly near [1,0], 3 slightly below, 4 farthest boundary [0.7, 0.7]
+    feats = np.array(
+        [
+            [1.0, 0.0, 0.0],
+            [0.99, 0.05, 0.0],
+            [0.99, -0.05, 0.0],
+            [0.98, -0.15, 0.0],
+            [0.70, 0.71, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    reps = pick_cluster_representatives(feats, [0, 1, 2, 3, 4], count=3)
+    assert len(reps) == 3
+    assert reps[0] in (0, 1, 2)  # medoid near centroid
+    assert reps[1] == 4  # farthest boundary clip for purity check
+
+
+def test_open_set_density_ratio_reduces_unseen_speaker_target_confidence() -> None:
+    rng = np.random.default_rng(29)
+    d = 32
+    target_a = _unit_cluster(rng, np.eye(d)[0], 20, noise=0.05)
+    other_b = _unit_cluster(rng, np.eye(d)[1], 20, noise=0.05)
+    # Unseen character sitting in an orthogonal direction far from target_a
+    unseen = _unit_cluster(rng, np.eye(d)[10], 5, noise=0.03)
+    feats = np.vstack([target_a, other_b, unseen])
+    answers = {i: frozenset({"A"}) for i in range(15)} | {
+        i: frozenset({OTHER}) for i in range(20, 35)
+    }
+    plain = train_and_predict(feats, ["A"], answers, {}, min_labels=5, kernel_weight=0.4)
+    open_set = train_and_predict(
+        feats, ["A"], answers, {}, min_labels=5, kernel_weight=0.4, open_set_weight=0.5
+    )
+    # Unseen speaker's probability of being target A is strictly lower with open-set density ratio.
+    assert open_set.guesses[40].p("A") < plain.guesses[40].p("A")
+
+
+def test_whiten_and_adapt_subspace_compress_nuisance_and_separate_targets() -> None:
+    from avoc.model import adapt_subspace, whiten_features
+
+    rng = np.random.default_rng(41)
+    d = 24
+    # Two close targets sharing a large nuisance axis (dim 0: e.g. emotion/channel drift)
+    # and differing mainly on dim 1.
+    n_per = 25
+    nuisance = rng.normal(0.0, 1.2, size=(2 * n_per, 1))
+    a = np.zeros((n_per, d), dtype=np.float32)
+    b = np.zeros((n_per, d), dtype=np.float32)
+    a[:, 0:1] = nuisance[:n_per]
+    b[:, 0:1] = nuisance[n_per:]
+    a[:, 1] = 0.6 + rng.normal(0.0, 0.05, size=n_per)
+    b[:, 1] = -0.6 + rng.normal(0.0, 0.05, size=n_per)
+    a[:, 2] = 1.0
+    b[:, 2] = 1.0
+    feats = np.vstack([a, b])
+    feats /= np.linalg.norm(feats, axis=1, keepdims=True)
+
+    whitened = whiten_features(feats, power=0.25, shrink=0.05)
+    assert whitened.shape == feats.shape
+    assert np.allclose(np.linalg.norm(whitened, axis=1), 1.0, atol=1e-4)
+
+    class_rows = {"A": list(range(n_per)), "B": list(range(n_per, 2 * n_per))}
+    adapted = adapt_subspace(whitened, class_rows, lam=0.05, between_boost=0.3)
+    assert adapted.shape == feats.shape
+    assert np.allclose(np.linalg.norm(adapted, axis=1), 1.0, atol=1e-4)
+
+    # Fisher-adapted space must increase margin (within-class sim minus between-class sim).
+    raw_within = float((feats[:n_per] @ feats[:n_per].T).mean())
+    raw_between = float((feats[:n_per] @ feats[n_per:].T).mean())
+    ad_within = float((adapted[:n_per] @ adapted[:n_per].T).mean())
+    ad_between = float((adapted[:n_per] @ adapted[n_per:].T).mean())
+    assert (ad_within - ad_between) > (raw_within - raw_between) + 0.1
+
+    # Degenerate empty / single-item class dict must fall back safely without NaNs.
+    safe = adapt_subspace(feats[:5], {"A": [0]})
+    assert np.all(np.isfinite(safe))
+
+
+def test_select_by_purity_budget_monotonic_prefix_and_floor() -> None:
+    from avoc.model import select_by_purity_budget
+
+    scored = [
+        ("c1", 0.999),
+        ("c2", 0.995),
+        ("c3", 0.980),
+        ("c4", 0.900),
+        ("c5", 0.550),  # below AUTO_CONFIDENCE floor (0.6)
+    ]
+    # Strict 0.995: mean([0.999, 0.995]) = 0.997 >= 0.995; adding 0.980 gives 0.9913 < 0.995.
+    strict = select_by_purity_budget(scored, 0.995)
+    assert [x[0] for x in strict] == ["c1", "c2"]
+
+    # Balanced 0.99: mean([0.999, 0.995, 0.980]) = 0.9913 >= 0.99; adding 0.900 gives 0.9685 < 0.99.
+    balanced = select_by_purity_budget(scored, 0.99)
+    assert [x[0] for x in balanced] == ["c1", "c2", "c3"]
+
+    # Loose 0.90 still respects the 0.6 floor, excluding c5 (0.55).
+    loose = select_by_purity_budget(scored, 0.90)
+    assert [x[0] for x in loose] == ["c1", "c2", "c3", "c4"]
+
+    # Unreachable purity target returns empty rather than violating the guarantee.
+    impossible = select_by_purity_budget([("a", 0.92), ("b", 0.91)], 0.99)
+    assert impossible == []

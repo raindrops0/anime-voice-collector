@@ -119,7 +119,17 @@ def read_episode(directory: Path) -> dict[str, Any]:
     for key in EPISODE_PATHS:
         if episode.get(key):
             # Not resolve(): that would follow the links the online demo makes (app/demo.py).
-            episode[key] = os.path.normpath(here / episode[key])
+            resolved = Path(os.path.normpath(here / episode[key]))
+            if not resolved.exists() and Path(episode[key]).is_absolute():
+                name = Path(episode[key].replace("\\", "/")).name
+                candidates = (
+                    (here / "separated" / name, here / name) if key == "vocals" else (here / name,)
+                )
+                for candidate in candidates:
+                    if candidate.exists():
+                        resolved = candidate
+                        break
+            episode[key] = str(resolved)
     return episode
 
 
