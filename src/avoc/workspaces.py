@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +17,72 @@ def registry_path() -> Path:
     from platformdirs import user_data_dir
 
     return Path(user_data_dir("avoc")) / "workspaces.json"
+
+
+def _norm_key(path: Path) -> str:
+    resolved = path.resolve() if path.exists() else path
+    return os.path.normcase(str(resolved))
+
+
+def _is_ephemeral_temp(root: Path) -> bool:
+    """True for throwaway test or OS-temp workspaces that should not pollute the global registry."""
+    if os.environ.get("AVOC_WORKSPACES_FILE"):
+        return False
+    resolved = root.resolve() if root.exists() else root
+    lower = str(resolved).lower()
+    if "pytest-of-" in lower or resolved.name.lower().startswith("avoc-e2e-"):
+        return True
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        resolved.relative_to(temp_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _is_workspace_dir(root: Path) -> bool:
+    """True when `root` looks like an avoc workspace (has labels DB or at least one episode)."""
+    if not root.is_dir():
+        return False
+    if (root / "labels" / "workspace.sqlite3").is_file():
+        return True
+    ep_root = root / "episodes"
+    if not ep_root.is_dir():
+        return False
+    try:
+        for child in ep_root.iterdir():
+            if child.is_dir() and (child / "episode.json").is_file():
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _discover_sibling_workspaces(active_root: Path) -> list[Path]:
+    """Find other avoc workspaces next to `active_root` in the same parent folder."""
+    resolved = active_root.resolve() if active_root.exists() else active_root
+    parent = resolved.parent
+    if parent == resolved or not parent.is_dir():
+        return []
+    try:
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        if parent == temp_root:
+            return []
+    except OSError:
+        pass
+
+    found: list[Path] = []
+    try:
+        for child in parent.iterdir():
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            if _norm_key(child) == _norm_key(resolved):
+                continue
+            if _is_workspace_dir(child):
+                found.append(child.resolve())
+    except OSError:
+        return []
+    return found
 
 
 def _load_registry() -> dict[str, dict[str, Any]]:
@@ -38,25 +105,30 @@ def _save_registry(data: dict[str, dict[str, Any]]) -> None:
 
 
 def remember_workspace(root: Path) -> None:
-    """Record `root` as opened right now (ignoring pytest temporary directories unless a custom
+    """Record `root` as opened right now (ignoring ephemeral temp/test directories unless a custom
     registry file is explicitly configured for tests)."""
-    key = str(root.resolve())
-    if not os.environ.get("AVOC_WORKSPACES_FILE") and "pytest-of-" in key.lower():
+    if _is_ephemeral_temp(root):
         return
+    key = str(root.resolve())
     data = _load_registry()
     data[key] = {"last_opened": datetime.now(UTC).isoformat(timespec="seconds")}
     _save_registry(data)
 
 
 def forget_workspace(path_str: str) -> None:
-    """Remove a workspace path from the registry (e.g. a deleted folder)."""
+    """Remove a workspace path from the registry (or hide an auto-discovered sibling folder)."""
+    target = Path(path_str)
+    target_norm = _norm_key(target)
     data = _load_registry()
     removed = False
-    for candidate in (path_str, str(Path(path_str).resolve())):
-        if candidate in data:
-            del data[candidate]
+    for existing in list(data):
+        if existing == path_str or _norm_key(Path(existing)) == target_norm:
+            del data[existing]
             removed = True
-    if removed:
+    if _is_workspace_dir(target):
+        data[str(target.resolve())] = {"hidden": True}
+        _save_registry(data)
+    elif removed:
         _save_registry(data)
 
 
@@ -127,31 +199,72 @@ def summarize_workspace(
 
 
 def list_workspaces(active_root: Path) -> list[dict[str, Any]]:
-    """Return every remembered workspace (including missing ones) with the active one first."""
-    active_key = str(active_root.resolve())
+    """Return every remembered and sibling workspace with the active one first."""
+    active_resolved = active_root.resolve() if active_root.exists() else active_root
+    active_norm = _norm_key(active_resolved)
     data = _load_registry()
-    if active_key not in data:
-        remember_workspace(active_root)
+
+    # Prune any previously leaked ephemeral temp/test entries from the global registry.
+    pruned = False
+    for path_str in list(data):
+        if _norm_key(Path(path_str)) != active_norm and _is_ephemeral_temp(Path(path_str)):
+            del data[path_str]
+            pruned = True
+    if pruned:
+        _save_registry(data)
+
+    if not any(_norm_key(Path(k)) == active_norm for k in data) and not _is_ephemeral_temp(
+        active_resolved
+    ):
+        remember_workspace(active_resolved)
         data = _load_registry()
 
-    entries = [
-        summarize_workspace(
-            Path(path_str),
-            last_opened=info.get("last_opened") if isinstance(info, dict) else None,
-            active=(path_str == active_key),
+    hidden_norms: set[str] = set()
+    seen_norms: set[str] = set()
+    entries: list[dict[str, Any]] = []
+
+    for path_str, info in data.items():
+        path = Path(path_str)
+        norm = _norm_key(path)
+        is_active = norm == active_norm
+        if isinstance(info, dict) and info.get("hidden") and not is_active:
+            hidden_norms.add(norm)
+            continue
+        seen_norms.add(norm)
+        entries.append(
+            summarize_workspace(
+                path,
+                last_opened=info.get("last_opened") if isinstance(info, dict) else None,
+                active=is_active,
+            )
         )
-        for path_str, info in data.items()
-    ]
-    # Keep active first, then existing sorted by newest last_opened, then missing.
+
+    if active_norm not in seen_norms:
+        seen_norms.add(active_norm)
+        entries.append(summarize_workspace(active_resolved, last_opened=None, active=True))
+
+    for sibling in _discover_sibling_workspaces(active_resolved):
+        norm = _norm_key(sibling)
+        if norm in seen_norms or norm in hidden_norms:
+            continue
+        seen_norms.add(norm)
+        entries.append(summarize_workspace(sibling, last_opened=None, active=False))
+
+    # Keep active first, then opened workspaces by newest last_opened, then discovered siblings
+    # alphabetically, then missing workspaces.
     active_items = [e for e in entries if e["active"]]
-    present_items = sorted(
-        (e for e in entries if not e["active"] and not e["missing"]),
+    opened_items = sorted(
+        (e for e in entries if not e["active"] and not e["missing"] and e["last_opened"]),
         key=lambda e: e["last_opened"] or "",
         reverse=True,
+    )
+    discovered_items = sorted(
+        (e for e in entries if not e["active"] and not e["missing"] and not e["last_opened"]),
+        key=lambda e: e["name"].lower(),
     )
     missing_items = sorted(
         (e for e in entries if not e["active"] and e["missing"]),
         key=lambda e: e["last_opened"] or "",
         reverse=True,
     )
-    return [*active_items, *present_items, *missing_items]
+    return [*active_items, *opened_items, *discovered_items, *missing_items]
