@@ -136,7 +136,7 @@ def spoken_text(episode: dict[str, Any]) -> SpokenText:
     try:
         if episode.get("segmentation") == "speaker_turns":
             # Cut one person at a time, so each clip's text is its own line; see `turn_lines`.
-            lines = turn_lines(path, styles)
+            lines = turn_lines(path, styles, spoken)
             return SpokenText(spoken, assumed, "cut", None, tuple(shifted(lines, parts)))
         if spoken in subtitle_languages(path, styles):
             lines = load_text_lines(path, styles, spoken)
@@ -186,6 +186,10 @@ class Workspace:
     """The low-quality hint's features, one float16 row per clip that has them (see quality.py)."""
     quality_rows: dict[str, int] = field(default_factory=dict)
     """Clip ID to its row in `quality`."""
+    quality_windows: quality.MILWindows | None = None
+    """Packed 3072-dim 0.4 s local-window mean features for end-to-end MIL quality scoring."""
+    quality_window_rows: dict[str, int] = field(default_factory=dict)
+    """Clip ID to its clip index in `quality_windows`."""
     quality_missing: list[str] = field(default_factory=list)
     """Episodes whose quality features are not computed yet."""
 
@@ -256,6 +260,9 @@ def load_workspace(
     spoken: dict[str, SpokenText] = {}
     quality_parts: list[Any] = []
     quality_rows: dict[str, int] = {}
+    quality_win_data: list[Any] = []
+    quality_win_lens: list[Any] = []
+    quality_window_rows: dict[str, int] = {}
     quality_missing: list[str] = []
     for directory in episode_dirs(root):
         try:
@@ -297,6 +304,14 @@ def load_workspace(
             first = sum(len(q) for q in quality_parts)
             quality_rows.update({clip_id: first + k for k, clip_id in enumerate(found[0])})
             quality_parts.append(found[1])
+            wins = quality.load_windows(directory)
+            if wins is not None and len(wins) == len(found[0]):
+                win_first = len(quality_window_rows)
+                quality_window_rows.update(
+                    {clip_id: win_first + k for k, clip_id in enumerate(found[0])}
+                )
+                quality_win_data.append(wins.data)
+                quality_win_lens.append(np.diff(wins.offsets))
 
         said = spoken[episode["name"]] = spoken_text(episode)
         said_starts = [x.start for x in said.lines]
@@ -338,6 +353,16 @@ def load_workspace(
                 )
             )
     width = feature_rows[0].shape[0] if feature_rows else 0
+    if quality_win_data:
+        all_lens = np.concatenate(quality_win_lens).astype(np.int32)
+        win_offsets = np.concatenate(
+            [np.zeros(1, dtype=np.int32), np.cumsum(all_lens, dtype=np.int32)]
+        )
+        quality_windows: quality.MILWindows | None = quality.MILWindows(
+            np.vstack(quality_win_data), win_offsets
+        )
+    else:
+        quality_windows = None
     return Workspace(
         root=root,
         episodes=episodes,
@@ -349,6 +374,8 @@ def load_workspace(
         spoken=spoken,
         quality=np.concatenate(quality_parts) if quality_parts else None,
         quality_rows=quality_rows,
+        quality_windows=quality_windows,
+        quality_window_rows=quality_window_rows,
         quality_missing=quality_missing,
     )
 

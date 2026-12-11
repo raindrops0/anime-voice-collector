@@ -13,10 +13,12 @@ from pathlib import Path
 from typing import Any, Protocol
 
 FRONTIER = "redimnet2-b6"
+REDIMNET2_PLUS = "redimnet2-plus"
 BASELINE = "wespeaker-resnet293"
 ANIME_CHAR = "anime-char"
 ANIME_VA = "anime-va"
-MODELS = (FRONTIER, BASELINE, ANIME_CHAR, ANIME_VA)
+KYARAEMBED = "kyaraembed"
+MODELS = (FRONTIER, REDIMNET2_PLUS, BASELINE, ANIME_CHAR, ANIME_VA, KYARAEMBED)
 
 ANIME_VARIANTS = {ANIME_CHAR: "char", ANIME_VA: "va"}
 """The two variants of litagin02/anime_speaker_embedding.
@@ -47,6 +49,10 @@ get 0.81, which is marginally useful, so they are kept for now."""
 
 REDIMNET2_REPO = "PalabraAI/redimnet2"
 REDIMNET2_SIZE = "b6"
+REDIMNET2_PLUS_REPO = "lab260/redimnet2-plus"
+REDIMNET2_PLUS_WEIGHTS = "pytorch_model_fsdp.bin"
+KYARAEMBED_REPO = "spellbrush/kyaraembed"
+KYARAEMBED_WEIGHTS = "kyaraembed_v1.0.pt"
 WESPEAKER_REPO = "Wespeaker/wespeaker-voxceleb-resnet293-LM"
 WESPEAKER_ONNX = "voxceleb_resnet293_LM.onnx"
 """pyannote's loader looks for the file name `speaker-embedding.onnx` by default, but this
@@ -129,6 +135,68 @@ def _load_wespeaker(device: str) -> Extractor:
     return extract
 
 
+def _load_redimnet2_plus(device: str) -> Extractor:
+    """ReDimNet2-B6 backbone with Lab260 ReDimNet2+ LMFT weights (Apache-2.0).
+
+    Trained across 7 corpora with codec and channel-mismatch augmentations, using the exact same
+    backbone and 72-mel frontend as `redimnet2-b6`.
+    """
+    import numpy as np
+    import torch
+    from huggingface_hub import hf_hub_download
+
+    weights_path = hf_hub_download(repo_id=REDIMNET2_PLUS_REPO, filename=REDIMNET2_PLUS_WEIGHTS)
+    raw = torch.load(weights_path, map_location="cpu", weights_only=False)
+    state_dict: dict[str, Any] = {}
+    for key, value in raw.items():
+        clean = key.replace("_orig_mod.", "").replace("module.", "")
+        if clean.startswith("encoder.model."):
+            state_dict[clean[len("encoder.model.") :]] = value
+        elif clean.startswith("encoder.spec_frontend."):
+            state_dict["spec." + clean[len("encoder.spec_frontend.") :]] = value
+
+    model = torch.hub.load(  # type: ignore[no-untyped-call]
+        REDIMNET2_REPO,
+        "redimnet2",
+        model_name=REDIMNET2_SIZE,
+        train_type="lm",
+        pretrained=True,
+        trust_repo=True,
+    )
+    missing, _ = model.load_state_dict(state_dict, strict=False)
+    if missing:
+        raise RuntimeError(f"ReDimNet2+ weights did not match backbone ({len(missing)} missing)")
+    model = model.to(device).eval()
+
+    def extract(mono: Any) -> Any:
+        wave = torch.from_numpy(np.ascontiguousarray(mono)).unsqueeze(0).to(device)
+        with torch.inference_mode():
+            return model(wave).squeeze(0).float().cpu().numpy()
+
+    return extract
+
+
+def _load_kyaraembed(device: str) -> Extractor:
+    """Spellbrush KyaraEmbed v1.0 weights on the anime ECAPA-TDNN character backbone."""
+    import numpy as np
+    import torch
+    from anime_speaker_embedding import AnimeSpeakerEmbedding
+    from huggingface_hub import hf_hub_download
+
+    weights_path = hf_hub_download(repo_id=KYARAEMBED_REPO, filename=KYARAEMBED_WEIGHTS)
+    model = AnimeSpeakerEmbedding(variant="char", device=device)
+    model.load_state_dict(torch.load(weights_path, map_location=device, weights_only=True))
+    model.eval()
+
+    def extract(mono: Any) -> Any:
+        wave = torch.from_numpy(np.ascontiguousarray(mono)).float().unsqueeze(0).to(device)
+        with torch.inference_mode():
+            vector = model(wave).squeeze(0).squeeze(0).float()
+            return torch.nn.functional.normalize(vector, dim=0).cpu().numpy()
+
+    return extract
+
+
 def load_extractor(model: str, device: str = "cuda") -> Extractor:
     """Load a voiceprint model by its code name.
 
@@ -136,10 +204,14 @@ def load_extractor(model: str, device: str = "cuda") -> Extractor:
     """
     if model == FRONTIER:
         return _load_redimnet2(device)
+    if model == REDIMNET2_PLUS:
+        return _load_redimnet2_plus(device)
     if model == BASELINE:
         return _load_wespeaker(device)
     if model in ANIME_VARIANTS:
         return _load_anime(ANIME_VARIANTS[model], device)
+    if model == KYARAEMBED:
+        return _load_kyaraembed(device)
     raise ValueError(f"Unknown model {model!r}, must be one of {' or '.join(MODELS)}")
 
 

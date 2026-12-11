@@ -131,7 +131,7 @@ def _window(spec: dict[str, Any]) -> str:
             filetypes=[tuple(t) for t in spec["types"]],
         )
     root.destroy()
-    return path
+    return path if isinstance(path, str) else ""
 
 
 if __name__ == "__main__":

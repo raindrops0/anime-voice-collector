@@ -106,9 +106,27 @@ class Trained:
     weights: Weights | None = None
 
 
+def _topk_count(other_count: int) -> int:
+    """How many nearest confirmed clips to average for the familiarity check: up to 5, scaling
+    with the character's confirmed count so one noisy clip cannot pass or skew the bar."""
+    return min(5, max(1, other_count // 10))
+
+
+def _topk_mean(similarity: Any, k: int) -> Any:
+    """Row-wise mean of the `k` largest similarities, clamped to at least -1.0."""
+    import numpy as np
+
+    cols = similarity.shape[1]
+    if k <= 1 or cols <= 1:
+        return np.maximum(similarity.max(axis=1), -1.0)
+    k = min(k, cols)
+    top = np.partition(similarity, cols - k, axis=1)[:, -k:]
+    return np.maximum(top.mean(axis=1), -1.0)
+
+
 def _role_threshold(features: Any, rows: list[int]) -> float | None:
     """Per-character familiarity bar: the `FAMILIAR_QUANTILE` percentile of each confirmed clip's
-    highest similarity to the other confirmed clips of the same character."""
+    top-k mean similarity to the other confirmed clips of the same character."""
     import numpy as np
 
     if len(rows) < MIN_FAMILIAR_LABELS:
@@ -116,29 +134,34 @@ def _role_threshold(features: Any, rows: list[int]) -> float | None:
     labeled = features[rows]
     similarity = labeled @ labeled.T
     np.fill_diagonal(similarity, -np.inf)
-    return float(np.quantile(similarity.max(axis=1), FAMILIAR_QUANTILE))
+    scores = _topk_mean(similarity, _topk_count(len(rows) - 1))
+    return float(np.quantile(scores, FAMILIAR_QUANTILE))
 
 
 def familiar_threshold(features: Any, rows: list[int], names: list[str]) -> float | None:
-    """For each confirmed clip, its highest similarity to the other confirmed clips of the same
+    """For each confirmed clip, its top-k mean similarity to the other confirmed clips of the same
     character. Then take a low-end percentile of those values."""
     import numpy as np
 
     if len(rows) < MIN_FAMILIAR_LABELS:
         return None
-    labeled = features[rows]
-    similarity = labeled @ labeled.T
-    np.fill_diagonal(similarity, -np.inf)
-    roles = np.array(names)
-    best = []
-    for i, name in enumerate(names):
-        same = roles == name
-        same[i] = False
-        if same.any():
-            best.append(float(similarity[i, same].max()))
-    if len(best) < MIN_FAMILIAR_LABELS:
+    by_role: dict[str, list[int]] = {}
+    for row, name in zip(rows, names, strict=True):
+        by_role.setdefault(name, []).append(row)
+    best: list[Any] = []
+    for role_rows in by_role.values():
+        if len(role_rows) < 2:
+            continue
+        labeled = features[role_rows]
+        similarity = labeled @ labeled.T
+        np.fill_diagonal(similarity, -np.inf)
+        best.append(_topk_mean(similarity, _topk_count(len(role_rows) - 1)))
+    if not best:
         return None
-    return float(np.quantile(best, FAMILIAR_QUANTILE))
+    pooled = np.concatenate(best)
+    if len(pooled) < MIN_FAMILIAR_LABELS:
+        return None
+    return float(np.quantile(pooled, FAMILIAR_QUANTILE))
 
 
 def guessed_targets(
@@ -167,6 +190,8 @@ def fit(
     plus `sum(W**2) / STRENGTH`. Computed with L-BFGS in 64-bit floats, on `device` ("cpu" or
     "cuda"). Returns the weights and the offsets as NumPy arrays. Without torch installed (the
     online demo, see avoc.app.demo) the same sum is lowered with SciPy on the CPU."""
+    if device == "cpu":
+        return _fit_scipy(features, choices, start)
     try:
         import torch
     except ImportError:
@@ -238,6 +263,192 @@ def _fit_scipy(features: Any, choices: Any, start: tuple[Any, Any] | None) -> tu
     return found.x[: width * count].reshape(width, count), found.x[width * count :]
 
 
+def fit_kernel(
+    features: Any,
+    train_rows: list[int],
+    choices: Any,
+    lam: float = 0.01,
+    gamma: float = 3.0,
+    rbf_weight: float = 0.3,
+) -> Any:
+    """Hybrid linear + RBF-cosine kernel softmax regression solved in the dual space.
+
+    For unit-norm voiceprints, `exp(gamma * (cos - 1))` is the exact Gaussian RBF kernel. Blending
+    it with the linear cosine kernel lets one target character span multiple emotion sub-clusters
+    and lets "other" surround target characters non-linearly, while keeping optimization size at
+    `(len(train_rows) + 1) * classes` regardless of feature width.
+    """
+    import numpy as np
+    from scipy.optimize import minimize
+    from scipy.special import logsumexp
+
+    x = np.asarray(features, dtype=np.float64)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    x_norm = x / np.maximum(norms, 1e-12)
+    x_tr = x_norm[train_rows]
+    cos_tr = np.clip(x_tr @ x_tr.T, -1.0, 1.0)
+    k_tr = (1.0 - rbf_weight) * cos_tr + rbf_weight * np.exp(gamma * (cos_tr - 1.0))
+
+    allowed = np.asarray(choices, dtype=bool)
+    n, count = allowed.shape
+    theta0 = np.zeros((n + 1) * count, dtype=np.float64)
+
+    def loss(theta: Any) -> tuple[float, Any]:
+        alpha = theta[: n * count].reshape(n, count)
+        bias = theta[n * count :]
+        scores = k_tr @ alpha + bias
+        whole = logsumexp(scores, axis=1)
+        masked = np.where(allowed, scores, -np.inf)
+        kept = logsumexp(masked, axis=1)
+        grad_s = np.exp(scores - whole[:, None]) - np.exp(masked - kept[:, None])
+        ka = k_tr @ alpha
+        total = float((whole - kept).sum()) + 0.5 * lam * float(np.sum(alpha * ka))
+        grad_a = k_tr @ (grad_s + lam * alpha)
+        grad_b = grad_s.sum(axis=0)
+        return total, np.concatenate([grad_a.ravel(), grad_b])
+
+    found = minimize(
+        loss,
+        theta0,
+        jac=True,
+        method="L-BFGS-B",
+        options={"maxiter": 500, "gtol": 1e-8, "ftol": 1e-12},
+    )
+    alpha = found.x[: n * count].reshape(n, count)
+    bias = found.x[n * count :]
+    cos_all = np.clip(x_norm @ x_tr.T, -1.0, 1.0)
+    k_all = (1.0 - rbf_weight) * cos_all + rbf_weight * np.exp(gamma * (cos_all - 1.0))
+    return k_all @ alpha + bias
+
+
+def build_affinity_graph(
+    features: Any,
+    scene_edges: list[tuple[int, int]] | None = None,
+    k: int = 15,
+    power: float = 3.0,
+    scene_weight: float = 0.05,
+    min_similarity: float = 0.25,
+) -> Any:
+    """Build a symmetric normalized sparse affinity matrix over all voiceprints.
+
+    Each clip connects to its `k` nearest cosine neighbors above `min_similarity` (weighted by
+    `cos ** power`), plus optional weak edges between consecutive lines in the same scene.
+    Dropping edges below `min_similarity` keeps isolated outliers from getting artificially
+    connected by degree normalization.
+    """
+    import numpy as np
+    from scipy.sparse import coo_matrix, csr_matrix, diags
+
+    n = len(features)
+    if n < 2:
+        return csr_matrix((n, n), dtype=np.float32)
+    x = np.asarray(features, dtype=np.float32)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    x = x / np.maximum(norms, 1e-12)
+
+    k_eff = min(k, n - 1)
+    # Process in chunks to keep peak memory small on large multi-season workspaces.
+    row_parts: list[Any] = []
+    col_parts: list[Any] = []
+    val_parts: list[Any] = []
+    chunk = 1024
+    for start in range(0, n, chunk):
+        end = min(n, start + chunk)
+        sim = x[start:end] @ x.T
+        local_rows = np.arange(end - start)
+        sim[local_rows, start + local_rows] = -np.inf
+        top_idx = np.argpartition(sim, n - k_eff, axis=1)[:, -k_eff:]
+        top_sim = sim[local_rows[:, None], top_idx]
+        weights = np.where(top_sim >= min_similarity, np.maximum(top_sim, 0.0) ** power, 0.0)
+        row_ids = np.repeat(np.arange(start, end, dtype=np.int32), k_eff)
+        flat_w = weights.astype(np.float32).ravel()
+        keep = flat_w > 0.0
+        if keep.any():
+            row_parts.append(row_ids[keep])
+            col_parts.append(top_idx.astype(np.int32).ravel()[keep])
+            val_parts.append(flat_w[keep])
+
+    if scene_edges and scene_weight > 0.0:
+        valid = [(a, b) for a, b in scene_edges if 0 <= a < n and 0 <= b < n and a != b]
+        if valid:
+            a_arr = np.array([a for a, _ in valid], dtype=np.int32)
+            b_arr = np.array([b for _, b in valid], dtype=np.int32)
+            w_arr = np.full(len(valid), scene_weight, dtype=np.float32)
+            row_parts.extend([a_arr, b_arr])
+            col_parts.extend([b_arr, a_arr])
+            val_parts.extend([w_arr, w_arr])
+
+    if not val_parts:
+        return csr_matrix((n, n), dtype=np.float32)
+
+    w = coo_matrix(
+        (np.concatenate(val_parts), (np.concatenate(row_parts), np.concatenate(col_parts))),
+        shape=(n, n),
+        dtype=np.float32,
+    ).tocsr()
+    w = (w + w.T) * 0.5
+    deg = np.asarray(w.sum(axis=1)).ravel()
+    inv_sqrt = np.where(deg > 1e-12, 1.0 / np.sqrt(np.maximum(deg, 1e-12)), 0.0).astype(np.float32)
+    d = diags(inv_sqrt)
+    return (d @ w @ d).tocsr()
+
+
+def diffuse_scores(scores: Any, graph: Any, alpha: float = 0.35, steps: int = 10) -> Any:
+    """Propagate per-clip class scores across the affinity graph via power iteration."""
+    import numpy as np
+
+    if graph is None or alpha <= 0.0 or steps <= 0:
+        return scores
+    base = np.asarray(scores, dtype=np.float64)
+    current = base.copy()
+    keep = 1.0 - alpha
+    for _ in range(steps):
+        current = alpha * (graph @ current) + keep * base
+    return current
+
+
+def calibrate_temperature(
+    features: Any,
+    choices: Any,
+    device: str = "cpu",
+    folds: int = 5,
+) -> float:
+    """Estimate a scalar temperature `T` by out-of-fold partial-label negative log-likelihood.
+
+    Dividing raw logits by `T` keeps predicted probabilities aligned with real accuracy in both
+    few-shot and multi-target regimes. Returns `1.0` when there are too few labels to fold cleanly.
+    """
+    import numpy as np
+    from scipy.optimize import minimize_scalar
+    from scipy.special import logsumexp
+
+    n = len(features)
+    if n < max(15, folds * 3):
+        return 1.0
+    oof_scores = np.zeros((n, choices.shape[1]), dtype=np.float64)
+    indices = np.arange(n)
+    # Deterministic interleaved folds so every class stays represented across folds.
+    for fold in range(folds):
+        val_mask = (indices % folds) == fold
+        tr_mask = ~val_mask
+        if not tr_mask.any() or not val_mask.any():
+            continue
+        w_f, b_f = fit(features[tr_mask], choices[tr_mask], device=device)
+        oof_scores[val_mask] = features[val_mask] @ w_f + b_f
+
+    allowed = np.asarray(choices, dtype=bool)
+
+    def nll(log_t: float) -> float:
+        temp = float(np.exp(log_t))
+        scaled = oof_scores / temp
+        whole = logsumexp(scaled, axis=1)
+        kept = logsumexp(np.where(allowed, scaled, -np.inf), axis=1)
+        return float((whole - kept).sum())
+
+    res = minimize_scalar(nll, bounds=(-0.7, 1.8), method="bounded")
+    return float(np.exp(res.x))
+
+
 def train_and_predict(
     features: Any,
     targets: list[str],
@@ -246,6 +457,13 @@ def train_and_predict(
     min_labels: int = MIN_GUESS_LABELS,
     device: str = "cpu",
     start: Weights | None = None,
+    *,
+    graph: Any = None,
+    diffusion_alpha: float = 0.35,
+    diffusion_steps: int = 10,
+    kernel_weight: float = 0.0,
+    calibrate: bool = False,
+    prior_logits: Any = None,
 ) -> Trained:
     """Give a prediction for each row of the voiceprint table.
 
@@ -256,6 +474,12 @@ def train_and_predict(
     to 1. Only the targets of `guessed_targets` are choices; a clip that may be a target not
     guessed yet may be "other" in their place. `start` is the last training's answer; it is used
     as the starting point when the choices are the same.
+
+    Optional frontier extensions (all composable in log-odds space):
+    - `kernel_weight > 0`: uses dual-space hybrid linear + RBF-cosine kernel softmax.
+    - `calibrate=True`: scales logits by out-of-fold temperature `T`.
+    - `prior_logits`: additive `(N, len(guessed) + 1)` log-prior from orthogonal cues (text/visual).
+    - `graph`: precomputed sparse kNN + scene affinity matrix for transductive score diffusion.
     """
     import numpy as np
 
@@ -279,45 +503,73 @@ def train_and_predict(
         if not all(allowed):
             rows.append(row)
             choices.append(allowed)
+    choice_arr = np.array(choices, dtype=bool)
     begin = (start.weights, start.offsets) if start and start.names == names else None
-    w, b = fit(features[rows], np.array(choices), device, begin)
-    scores = features @ w + b
-    scores -= scores.max(axis=1, keepdims=True)
+    if kernel_weight > 0.0:
+        scores = fit_kernel(features, rows, choice_arr, rbf_weight=kernel_weight)
+        w, b = None, None
+    else:
+        w, b = fit(features[rows], choice_arr, device, begin)
+        scores = features @ w + b
+        if calibrate:
+            temp = calibrate_temperature(features[rows], choice_arr, device=device)
+            scores = scores / temp
+    if prior_logits is not None:
+        scores = scores + np.asarray(prior_logits, dtype=np.float64)
+    if graph is not None and diffusion_alpha > 0.0:
+        scores = diffuse_scores(scores, graph, alpha=diffusion_alpha, steps=diffusion_steps)
+    scores = scores - scores.max(axis=1, keepdims=True)
     chances = np.exp(scores)
     chances /= chances.sum(axis=1, keepdims=True)
 
-    # Similarity of each row to the most similar confirmed clip of each guessed target. A confirmed
-    # clip is not compared with itself. Each target with enough confirmed clips gets its own bar so
-    # an expressive character and a steady one do not skew each other; smaller targets fall back to
-    # the pooled bar.
+    # Top-k mean similarity of each row to the closest confirmed clips of each guessed target.
+    # A confirmed clip is not compared with itself. Each target with enough confirmed clips gets
+    # its own bar so an expressive character and a steady one do not skew each other; smaller
+    # targets fall back to the pooled bar.
     nearest = np.full((len(features), len(guessed)), -1.0)
     per_target: dict[str, float] = {}
     for k, target in enumerate(guessed):
-        similarity = features @ features[positives[target]].T
-        similarity[positives[target], np.arange(len(positives[target]))] = -np.inf
-        nearest[:, k] = np.maximum(similarity.max(axis=1), -1.0)
-        bar = _role_threshold(features, positives[target])
-        if bar is not None:
-            per_target[target] = bar
+        pos = positives[target]
+        similarity = features @ features[pos].T
+        similarity[pos, np.arange(len(pos))] = -np.inf
+        topk = _topk_count(len(pos) - 1) if len(pos) > 1 else 1
+        nearest[:, k] = _topk_mean(similarity, topk)
+        if len(pos) >= MIN_FAMILIAR_LABELS:
+            per_target[target] = float(np.quantile(nearest[pos, k], FAMILIAR_QUANTILE))
+
+    if rejects:
+        guessed_idx = {name: i for i, name in enumerate(guessed)}
+        for row, rejected_names in rejects.items():
+            if row < len(chances):
+                for name in rejected_names:
+                    idx = guessed_idx.get(name)
+                    if idx is not None:
+                        chances[row, idx] = 0.0
+                total = float(chances[row].sum())
+                if total > 0.0:
+                    chances[row] /= total
+
+    best_idx = np.argmax(chances[:, :-1], axis=1)
+    order = np.argsort(-chances, axis=1, kind="stable")
+    unguessed = tuple(t for t in targets if t not in guessed)
+    zero_pad = (0.0,) * len(unguessed)
+    bars = [per_target.get(t, threshold) for t in guessed]
 
     guesses = {}
     for row in range(len(features)):
-        own = chances[row].copy()
-        for name in rejects.get(row, ()):
-            if name in guessed:
-                own[guessed.index(name)] = 0.0
-        own /= own.sum() or 1.0
-        best = int(np.argmax(own[:-1]))
-        scored = [(name, float(p)) for name, p in zip(names, own, strict=True)]
-        scored += [(t, 0.0) for t in targets if t not in guessed]
-        scored.sort(key=lambda pair: -pair[1])
+        row_order = order[row]
+        row_probs = chances[row]
+        top_names = tuple(names[i] for i in row_order) + unguessed
+        top_probs = tuple(round(float(row_probs[i]), 4) for i in row_order) + zero_pad
+        best = int(best_idx[row])
         close = float(nearest[row, best])
-        bar = per_target.get(guessed[best], threshold)
-        familiar = None if bar is None else (scored[0][0] == OTHER or close >= bar)
+        bar = bars[best]
+        familiar = None if bar is None else (top_names[0] == OTHER or close >= bar)
         guesses[row] = Guess(
-            names=tuple(name for name, _ in scored),
-            probabilities=tuple(round(p, 4) for _, p in scored),
+            names=top_names,
+            probabilities=top_probs,
             similarity=round(close, 4),
             familiar=familiar,
         )
-    return Trained(guesses, threshold, Weights(names, w, b))
+    weights = Weights(names, w, b) if w is not None and b is not None else None
+    return Trained(guesses, threshold, weights)

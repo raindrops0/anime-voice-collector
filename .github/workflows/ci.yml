@@ -28,7 +28,7 @@ jobs:
 
       # ty is not in the project dependencies, so run a pinned version on the fly. It finds the .venv made in the previous step by itself.
       - name: Type check
-        run: uvx ty@0.0.91 check src
+        run: uvx ty@1.4.0 check src
 
       - name: Shared web types match the server
         run: uv run python scripts/generate_contracts.py --check

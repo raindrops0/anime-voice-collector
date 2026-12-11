@@ -385,3 +385,43 @@ class PageView(BaseModel):
     revision: int
     items: list[ClipView]
     next: str | None
+
+
+class UpdateReleaseView(BaseModel):
+    version: str
+    tag: str
+    prerelease: bool
+    published_at: str
+    zip_url: str
+    zip_sha256: str
+    zip_size: int
+    release_url: str
+    notes_zh: str
+    notes_en: str
+
+
+class UpdateStatusView(BaseModel):
+    current_version: str
+    install_mode: Literal["portable", "git", "other"]
+    channel: Literal["stable", "prerelease"]
+    mirror: str
+    auto_check: bool
+    skipped_version: str | None
+    checked_at: float | None
+    available: bool
+    latest: UpdateReleaseView | None
+    phase: Literal["idle", "checking", "downloading", "verifying", "ready", "applying", "error"]
+    progress: float
+    downloaded_bytes: int
+    total_bytes: int
+    message: str
+    error: str | None
+    busy_reason: str | None
+
+
+class UpdateSettingsBody(Input):
+    channel: Literal["stable", "prerelease"] | None = None
+    mirror: str | None = None
+    auto_check: bool | None = None
+    skipped_version: str | None = None
+    clear_skipped: bool = False

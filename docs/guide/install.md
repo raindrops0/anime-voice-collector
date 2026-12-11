@@ -17,7 +17,7 @@ What the two files do:
 - `start.bat` starts the app on the folder `workspace` inside the download. To open another workspace, drag its folder onto `start.bat`, or run `start.bat D:\my-workspace`. Options after the folder go to `avoc app`, such as `--port 8800`.
 - `terminal.bat` opens a command prompt where every `uv run avoc …` command in these docs works as written, such as `uv run avoc doctor`.
 
-Python, the libraries and the downloaded models stay inside the unzipped folder ([how](../../scripts/release/env.bat)), so deleting the folder removes everything; only the Hugging Face token stays in your user folder. To update, unzip the new version over the old folder: your workspace, the libraries and the models stay, and the next start installs only what changed.
+Python, the libraries and the downloaded models stay inside the unzipped folder ([how](../../scripts/release/env.bat)), so deleting the folder removes everything; only the Hugging Face token stays in your user folder. To update, click the update button in the top bar of the app (or run `uv run avoc update` in `terminal.bat`): it downloads and verifies the new version, removes files dropped in the new release, keeps your workspace and models, and syncs only changed dependencies. You can switch between stable and pre-release versions or adjust download acceleration in the update dialog. Manual overwrite-unzipping still works as a fallback.
 
 ## With git
 

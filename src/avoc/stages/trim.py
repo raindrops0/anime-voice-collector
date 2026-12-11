@@ -67,10 +67,28 @@ BLEED_CONT = 0.10
 """Window outside the boundary checked to confirm the bleed run continues into the neighbor."""
 
 
-def _frame_levels(audio: Any, sample_rate: int, start: float, end: float) -> Any:
+def frame_levels(audio: Any, sample_rate: int) -> Any:
+    """Loudness in dBFS for every `FRAME`-second block of a mono audio array."""
     import numpy as np
 
     hop = max(1, int(FRAME * sample_rate))
+    frames = len(audio) // hop
+    if frames <= 0:
+        return np.empty(0, dtype=np.float64)
+    energy = (audio[: frames * hop].reshape(frames, hop).astype(np.float64) ** 2).mean(axis=1)
+    return 10.0 * np.log10(energy + 1e-18)
+
+
+def _frame_levels(
+    audio: Any, sample_rate: int, start: float, end: float, levels: Any = None
+) -> Any:
+    import numpy as np
+
+    hop = max(1, int(FRAME * sample_rate))
+    if levels is not None:
+        f0 = max(0, int(start * sample_rate) // hop)
+        f1 = min(len(levels), int(end * sample_rate) // hop)
+        return levels[f0:f1] if f1 > f0 else np.empty(0, dtype=np.float64)
     i0 = max(0, int(start * sample_rate))
     i1 = min(len(audio), int(end * sample_rate))
     chunk = audio[i0:i1]
@@ -89,26 +107,39 @@ def voice_span(
     *,
     prev_end: float | None = None,
     next_start: float | None = None,
+    levels: Any = None,
+    speech_probs: Any = None,
 ) -> tuple[float, float]:
     """The part of `start`..`end` that has voice, with `KEEP_BEFORE` and `KEEP_AFTER` around it.
 
     When `prev_end` or `next_start` is provided, short edge runs separated by a silence valley and
     physically continuous with the adjacent line are trimmed as neighbor bleed, and boundaries
     cutting through strong speech may snap outward up to `MAX_EXPAND` seconds without crossing
-    the neighbor. Unchanged when no frame has voice or the clip is too short to measure.
+    the neighbor. When `speech_probs` (10 ms frame-aligned VAD probabilities in [0, 1]) is given,
+    low-energy speech frames are preserved and loud non-speech SFX bursts do not trigger outward
+    expansion. Unchanged when no frame has voice or the clip is too short to measure.
     `audio` is the mono vocal track.
     """
     import numpy as np
 
     duration = len(audio) / sample_rate
     hop = max(1, int(FRAME * sample_rate))
-    level = _frame_levels(audio, sample_rate, start, end)
+    level = _frame_levels(audio, sample_rate, start, end, levels)
     frames = len(level)
     if frames < 10:
         return start, end
+    probs = None
+    if speech_probs is not None:
+        f0 = max(0, int(start * sample_rate) // hop)
+        f1 = min(len(speech_probs), f0 + frames)
+        if f1 - f0 == frames:
+            probs = speech_probs[f0:f1]
     loud = float(np.percentile(level, 95))
     bar = max(loud - BELOW_PEAK, FLOOR)
     voiced = level > bar
+    if probs is not None:
+        # Rescue quiet unvoiced speech (e.g. soft fricatives) while filtering loud non-speech SFX.
+        voiced = (voiced & (probs >= 0.15)) | ((level > FLOOR) & (probs >= 0.45))
     if not voiced.any():
         return start, end
     edges = np.flatnonzero(np.diff(np.concatenate([[False], voiced, [False]]).astype(np.int8)))
@@ -141,7 +172,7 @@ def voice_span(
         and runs[0][0] <= 2
         and is_bleed_shape((runs[0][1] - runs[0][0]) * FRAME, (runs[1][0] - runs[0][1]) * FRAME)
     ):
-        before_lvl = _frame_levels(audio, sample_rate, max(0.0, start - BLEED_CONT), start)
+        before_lvl = _frame_levels(audio, sample_rate, max(0.0, start - BLEED_CONT), start, levels)
         if len(before_lvl) >= 3 and float((before_lvl > bar).mean()) >= 0.6:
             dropped = runs.pop(0)
             bleed_floor = start + dropped[1] * hop / sample_rate
@@ -154,7 +185,7 @@ def voice_span(
         and runs[-1][1] >= frames - 2
         and is_bleed_shape((runs[-1][1] - runs[-1][0]) * FRAME, (runs[-1][0] - runs[-2][1]) * FRAME)
     ):
-        after_lvl = _frame_levels(audio, sample_rate, end, min(duration, end + BLEED_CONT))
+        after_lvl = _frame_levels(audio, sample_rate, end, min(duration, end + BLEED_CONT), levels)
         if len(after_lvl) >= 3 and float((after_lvl > bar).mean()) >= 0.6:
             dropped = runs.pop()
             bleed_ceil = start + dropped[0] * hop / sample_rate
@@ -163,21 +194,29 @@ def voice_span(
     last = start + runs[-1][1] * hop / sample_rate
     out_start = max(start, first - KEEP_BEFORE)
     if bleed_floor is not None:
-        out_start = max(out_start, bleed_floor)
+        # Leave half the silence valley as a buffer so decay from the dropped bleed stays out.
+        out_start = max(out_start, 0.5 * (bleed_floor + first))
     out_end = min(end, last + KEEP_AFTER)
     if bleed_ceil is not None:
-        out_end = min(out_end, bleed_ceil)
+        out_end = min(out_end, 0.5 * (last + bleed_ceil))
 
     # Bounded outward snap when strong speech is cut off right at a boundary and reaches a real
     # silence onset/offset within MAX_EXPAND (ignoring continuous background noise or tones).
     expand_bar = max(loud - EXPAND_BELOW_PEAK, FLOOR)
-    if runs[0][0] == 0 and frames >= 2 and level[0] > expand_bar and level[1] > expand_bar:
+    left_is_speech = probs is None or (float(probs[0]) >= 0.30 and float(probs[1]) >= 0.30)
+    if (
+        runs[0][0] == 0
+        and frames >= 2
+        and level[0] > expand_bar
+        and level[1] > expand_bar
+        and left_is_speech
+    ):
         full_min = max(0.0, start - MAX_EXPAND)
         min_start = full_min
         if prev_end is not None:
             min_start = max(min_start, prev_end) if prev_end <= start else start
         if min_start < start - FRAME:
-            ext = _frame_levels(audio, sample_rate, full_min, start)
+            ext = _frame_levels(audio, sample_rate, full_min, start, levels)
             k = len(ext)
             while k > 0 and ext[k - 1] > bar:
                 k -= 1
@@ -185,13 +224,20 @@ def voice_span(
                 onset = full_min + k * hop / sample_rate
                 out_start = max(min_start, onset - EXPAND_PAD)
 
-    if runs[-1][1] == frames and frames >= 2 and level[-1] > expand_bar and level[-2] > expand_bar:
+    right_is_speech = probs is None or (float(probs[-1]) >= 0.30 and float(probs[-2]) >= 0.30)
+    if (
+        runs[-1][1] == frames
+        and frames >= 2
+        and level[-1] > expand_bar
+        and level[-2] > expand_bar
+        and right_is_speech
+    ):
         full_max = min(duration, end + MAX_EXPAND)
         max_end = full_max
         if next_start is not None:
             max_end = min(max_end, next_start) if next_start >= end else end
         if max_end > end + FRAME:
-            ext = _frame_levels(audio, sample_rate, end, full_max)
+            ext = _frame_levels(audio, sample_rate, end, full_max, levels)
             k = 0
             while k < len(ext) and ext[k] > bar:
                 k += 1
@@ -200,3 +246,72 @@ def voice_span(
                 out_end = min(max_end, offset_t + EXPAND_PAD)
 
     return out_start, out_end
+
+
+def split_turn_acoustically(
+    audio: Any,
+    sample_rate: int,
+    start: float,
+    end: float,
+    weights: list[float],
+    *,
+    levels: Any = None,
+) -> list[tuple[float, float]]:
+    """Split a multi-speaker subtitle span `[start, end]` at acoustic silence valleys.
+
+    Instead of dividing time blindly by syllable proportions, each internal boundary searches a
+    bounded window around its syllable-weighted prior for the deepest smoothed energy valley in
+    the separated vocal track. A gentle quadratic prior keeps the split near the syllable estimate
+    when speakers overlap without a pause.
+    """
+    import numpy as np
+
+    if len(weights) <= 1 or end <= start:
+        return [(start, end)]
+    total_w = float(sum(max(w, 1e-6) for w in weights))
+    span = end - start
+    priors: list[float] = []
+    acc = 0.0
+    for w in weights[:-1]:
+        acc += max(w, 1e-6)
+        priors.append(start + span * acc / total_w)
+
+    level = _frame_levels(audio, sample_rate, start, end, levels)
+    frames = len(level)
+    if frames < 15:
+        cuts = [start, *priors, end]
+        return [(cuts[i], cuts[i + 1]) for i in range(len(weights))]
+
+    # Smooth frame energy over 50 ms (5 frames) so single-frame dips do not fool the valley finder.
+    kernel = np.ones(5, dtype=np.float64) / 5.0
+    smooth = np.convolve(level, kernel, mode="same")
+    loud = float(np.percentile(smooth, 95))
+    hop_sec = max(1, int(FRAME * sample_rate)) / sample_rate
+
+    cuts = [start]
+    for idx, prior in enumerate(priors):
+        prev_cut = cuts[-1]
+        next_bound = priors[idx + 1] if idx + 1 < len(priors) else end
+        # Allow up to 35% of the shorter adjacent segment, capped at [0.15 s, 1.0 s].
+        half_win = min(1.0, max(0.15, 0.35 * min(prior - prev_cut, next_bound - prior)))
+        lo_t = max(prev_cut + 0.10, prior - half_win)
+        hi_t = min(next_bound - 0.10, prior + half_win)
+        lo_f = max(0, int((lo_t - start) / hop_sec))
+        hi_f = min(frames, int((hi_t - start) / hop_sec) + 1)
+        if hi_f <= lo_f:
+            cuts.append(prior)
+            continue
+        window = smooth[lo_f:hi_f]
+        times = start + (np.arange(lo_f, hi_f) + 0.5) * hop_sec
+        # Combine relative energy (dB from loud peak) with a gentle prior pull (6 dB at edge).
+        rel_db = window - loud
+        prior_pen = 6.0 * ((times - prior) / max(half_win, 1e-6)) ** 2
+        best_pos = int(np.argmin(rel_db + prior_pen))
+        # Only move off the prior if the valley is genuinely quieter than the prior by >= 4 dB.
+        prior_f = min(frames - 1, max(0, int((prior - start) / hop_sec)))
+        if float(smooth[prior_f] - window[best_pos]) >= 4.0:
+            cuts.append(float(times[best_pos]))
+        else:
+            cuts.append(prior)
+    cuts.append(end)
+    return [(cuts[i], cuts[i + 1]) for i in range(len(weights))]

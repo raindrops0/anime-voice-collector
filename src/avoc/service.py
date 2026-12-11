@@ -11,10 +11,12 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
 from avoc import edit_features, quality
+from avoc.active import active_learning_order, cluster_mutual_knn
 from avoc.adding import Adding
 from avoc.labels import IGNORED, OTHER, LabelStore
 from avoc.language import Words, say
@@ -23,11 +25,13 @@ from avoc.model import (
     MIN_GUESS_LABELS,
     Guess,
     Weights,
+    build_affinity_graph,
     guessed_targets,
     train_and_predict,
 )
 from avoc.project import free_export_folder as free_export_folder
 from avoc.project import read_json, resolve_device, write_json
+from avoc.signals import text_prior_logits
 from avoc.video import (
     PICTURE_PAD,
     copy_ready,
@@ -107,7 +111,12 @@ class WorkspaceService:
         self.low: dict[str, float] = {}
         """Clip ID to the chance it is low quality (see quality.py). Empty until the hint works."""
         self._starter: quality.Starter | None = None
+        self._quality_model: quality.Starter | None = None
+        self._mil_model: quality.MILModel | None = None
         self._quality_key: Any = None
+        self._text_cache: dict[tuple[str, str | None], tuple[str, str | None]] = {}
+        self._groups_cache: tuple[Any, list[list[str]]] | None = None
+        self._graph_cache: tuple[int, Any] | None = None
         self.quality_info: dict[str, Any] = {}
         self.background = background
         self.demo = False
@@ -139,6 +148,9 @@ class WorkspaceService:
             self.grouping_model,
         )
         self.workspace = updated
+        self._text_cache.clear()
+        self._groups_cache = None
+        self._graph_cache = None
         if requeue and missing and self.background and not self.demo:
             self._queue_reembed(missing)
 
@@ -225,6 +237,34 @@ class WorkspaceService:
 
     # Model
 
+    def _affinity_graph(self) -> Any:
+        """Cached sparse kNN + same-scene affinity matrix for transductive score diffusion.
+
+        Built once per workspace load when there are enough voiceprints (>= 30) to form a
+        meaningful manifold; smaller synthetic workspaces skip diffusion.
+        """
+        ws = self.workspace
+        if len(ws.features) < 30:
+            return None
+        ws_id = id(ws)
+        if self._graph_cache is not None and self._graph_cache[0] == ws_id:
+            return self._graph_cache[1]
+        ordered = sorted(
+            (c for c in ws.clips if c.row is not None),
+            key=lambda c: (c.episode, c.start),
+        )
+        scene_edges = [
+            (a.row, b.row)
+            for a, b in pairwise(ordered)
+            if a.row is not None
+            and b.row is not None
+            and a.episode == b.episode
+            and a.scene == b.scene
+        ]
+        graph = build_affinity_graph(ws.features, scene_edges=scene_edges)
+        self._graph_cache = (ws_id, graph)
+        return graph
+
     def retrain_if_changed(self) -> None:
         if self.store.refresh():
             self._base_workspace = load_workspace(
@@ -264,6 +304,19 @@ class WorkspaceService:
             if may and may != everyone:
                 answers[clip.row] = may
         began = time.perf_counter()
+        graph = self._affinity_graph()
+        guessed = guessed_targets(targets, answers, MIN_GUESS_LABELS)
+        prior_logits = (
+            text_prior_logits(
+                self.workspace.clips,
+                len(self.workspace.features),
+                (*guessed, OTHER),
+                answers,
+                max_logit=0.5,
+            )
+            if graph is not None and guessed
+            else None
+        )
         trained = train_and_predict(
             self.workspace.features,
             targets,
@@ -272,9 +325,11 @@ class WorkspaceService:
             MIN_GUESS_LABELS,
             self.device,
             self._weights,
+            graph=graph,
+            prior_logits=prior_logits,
         )
         self.guesses, self._weights = trained.guesses, trained.weights
-        guessed = set(guessed_targets(targets, answers, MIN_GUESS_LABELS))
+        guessed_set = set(guessed)
         self.trained = {
             "labels": len(answers),
             "roles": len(targets),
@@ -289,7 +344,7 @@ class WorkspaceService:
                     "others": sum(t not in s for s in answers.values()),
                 }
                 for t in targets
-                if t not in guessed
+                if t not in guessed_set
             },
         }
         self._find_tags(set(targets))
@@ -341,10 +396,47 @@ class WorkspaceService:
         model = self._starter
         if picked:
             rows = [row for row, _ in picked]
-            model = quality.fit(ws.quality[rows], [low for _, low in picked], self._starter)
+            model = quality.fit(
+                ws.quality[rows],
+                [low for _, low in picked],
+                self._starter,
+                start=self._quality_model,
+            )
         assert model is not None
-        chances = quality.chances(model, ws.quality)
-        self.low = {clip_id: float(chances[row]) for clip_id, row in ws.quality_rows.items()}
+        self._quality_model = model
+        from scipy.special import expit
+
+        global_logits = quality.logits(model, ws.quality)
+        mil_all = None
+        if ws.quality_windows is not None and ws.quality_window_rows:
+            mil_picked = sorted(
+                (w_row, clip_id in self.store.unusable)
+                for clip_id, name in self.store.labels.items()
+                if name in names and (w_row := ws.quality_window_rows.get(clip_id)) is not None
+            )
+            mil_lows = sum(low for _, low in mil_picked)
+            mil_cleans = len(mil_picked) - mil_lows
+            if min(mil_lows, mil_cleans) >= quality.MIN_EACH:
+                self._mil_model = quality.fit_mil(
+                    ws.quality_windows.subset([r for r, _ in mil_picked]),
+                    [low for _, low in mil_picked],
+                    start=self._mil_model,
+                )
+                mil_all = quality.mil_scores(self._mil_model, ws.quality_windows)
+        if mil_all is not None:
+            self.low = {
+                clip_id: float(
+                    expit(
+                        0.5 * global_logits[row] + 0.5 * mil_all[w_row]
+                        if (w_row := ws.quality_window_rows.get(clip_id)) is not None
+                        else global_logits[row]
+                    )
+                )
+                for clip_id, row in ws.quality_rows.items()
+            }
+        else:
+            chances = expit(global_logits)
+            self.low = {clip_id: float(chances[row]) for clip_id, row in ws.quality_rows.items()}
 
     def _find_tags(self, targets: set[str]) -> None:
         """Each target character's name in the subtitles, from the lines their clips touch. It
@@ -467,10 +559,20 @@ class WorkspaceService:
         """Unedited spoken text from the subtitles, ignoring any manual override."""
         from avoc.stages.text_subtitle import match_hits
 
+        key = (clip.id, tag)
+        cached = self._text_cache.get(key)
+        if cached is not None:
+            return cached
         if clip.spoken_hits is None:
             said = self.workspace.spoken.get(clip.episode)
-            return "", str(said.problem) if said and said.problem else say("没有台词", "no text")
-        return match_hits(clip.spoken_hits, *clip.line, tag)
+            result = (
+                "",
+                str(said.problem) if said and said.problem else say("没有台词", "no text"),
+            )
+        else:
+            result = match_hits(clip.spoken_hits, *clip.line, tag)
+        self._text_cache[key] = result
+        return result
 
     def text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
         """`spoken_of`, with the character's name in the subtitles given (see `own_tag`)."""
@@ -689,9 +791,33 @@ class WorkspaceService:
 
     # Changes
 
-    def _snapshot(self) -> dict[str, dict[str, Any]]:
-        """Every value sent to a client, independent of where it keeps the line in a list."""
-        return {clip.id: self.view(clip) for clip in self.workspace.clips}
+    def _clip_key(self, clip: Clip) -> tuple[Any, ...]:
+        """Lightweight fingerprint of every dynamic field in `view(clip)`."""
+        guess = self.guesses.get(clip.row) if clip.row is not None else None
+        role = self.role_of(clip)
+        tag = self.tags.get(role) if role else None
+        edit = self.store.edits.get(clip.id)
+        edit_key = None if edit is None else (edit.get("start"), edit.get("end"), edit.get("text"))
+        low = self.low.get(clip.id, 0.0)
+        return (
+            role,
+            tag,
+            edit_key,
+            clip.overlap,
+            clip.row is not None,
+            self.store.labels.get(clip.id),
+            frozenset(self.store.rejects.get(clip.id, ())),
+            clip.id in self.store.unusable,
+            round(low, 3) if low >= quality.HINT else None,
+            guess.names if guess else (),
+            guess.probabilities if guess else (),
+            guess.familiar if guess else None,
+            self.status(clip),
+        )
+
+    def _snapshot(self) -> dict[str, tuple[Any, ...]]:
+        """Lightweight state snapshot for diffing clips changed by a mutation."""
+        return {clip.id: self._clip_key(clip) for clip in self.workspace.clips}
 
     def change(self, batch_maker: Any) -> dict[str, Any]:
         """Make one change and retrain. Returns the clips it changed directly, the clips whose
@@ -711,11 +837,12 @@ class WorkspaceService:
             self.retrain()
             after = self._snapshot()
             touched = {c["clip"] for c in batch["changes"]}
-            moved = [i for i in after if after[i] != before[i] and i not in touched]
+            moved = [i for i in after if after[i] != before.get(i) and i not in touched]
+            by_id = self.workspace.by_id
             return {
                 "batch": batch["batch"],
                 "undo": batch.get("undo_of") is not None,
-                "updated": [after[i] for i in [*touched, *moved] if i in after],
+                "updated": [self.view(by_id[i]) for i in [*touched, *moved] if i in by_id],
                 "ripple": len(moved),
                 "state": self.summary(),
             }
@@ -723,10 +850,12 @@ class WorkspaceService:
     # Groups view
 
     def groups(self, episode: str | None, include_other: bool = False) -> list[dict[str, Any]]:
-        from sklearn.cluster import AgglomerativeClustering
+        import numpy as np
+        from scipy.cluster.hierarchy import fcluster, linkage
+        from scipy.spatial.distance import squareform
 
-        # Only lines still to do, as in "Only to do" in Scenes: not labeled, not skipped, with a
-        # voiceprint, not a guess the machine is confident about, and without the "maybe low
+        # Only lines still to do, as in "Only to do" in Scenes: not labeled, not skipped, with
+        # a voiceprint, not a guess the machine is confident about, and without the "maybe low
         # quality" hint. When `include_other` is set, unconfirmed lines confidently guessed as
         # "other" are grouped too so a new character introduced in a later episode can still be
         # discovered and named as a group.
@@ -748,21 +877,54 @@ class WorkspaceService:
         pool = [c for c in self.workspace.clips if in_pool(c)]
         if len(pool) < 2:
             return []
-        vectors = self.workspace.grouping[[c.row for c in pool]]
-        found = AgglomerativeClustering(
-            n_clusters=None,
-            metric="cosine",
-            linkage="average",
-            distance_threshold=GROUP_THRESHOLD,
-        ).fit_predict(vectors)
-        members: dict[int, list[Clip]] = {}
-        for clip, group in zip(pool, found, strict=True):
-            members.setdefault(int(group), []).append(clip)
+
+        cache_key = (id(self.workspace), tuple(c.id for c in pool))
+        cached = self._groups_cache
+        if cached is not None and cached[0] == cache_key:
+            grouped_ids = cached[1]
+        elif len(pool) >= 30:
+            row_to_clip = {c.row: c for c in pool if c.row is not None}
+            row_groups = cluster_mutual_knn(
+                self.workspace.features,
+                [c.row for c in pool if c.row is not None],
+                k=12,
+                min_similarity=0.58,
+            )
+            grouped_ids = []
+            for group_rows in row_groups:
+                clips = [row_to_clip[r] for r in group_rows if r in row_to_clip]
+                if len(clips) < 2:
+                    continue
+                clips.sort(key=lambda c: (c.episode, c.start))
+                grouped_ids.append([c.id for c in clips])
+            grouped_ids.sort(key=lambda ids: -len(ids))
+            self._groups_cache = (cache_key, grouped_ids)
+        else:
+            vectors = np.asarray(self.workspace.grouping[[c.row for c in pool]], dtype=np.float32)
+            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+            vectors = vectors / np.maximum(norms, 1e-12)
+            dist = np.clip(1.0 - vectors @ vectors.T, 0.0, 2.0)
+            np.fill_diagonal(dist, 0.0)
+            tree = linkage(squareform(dist, checks=False), method="average")
+            found = fcluster(tree, t=GROUP_THRESHOLD, criterion="distance")
+            members: dict[int, list[Clip]] = {}
+            for clip, group in zip(pool, found, strict=True):
+                members.setdefault(int(group), []).append(clip)
+            grouped_ids = []
+            for clips in members.values():
+                if len(clips) < 2:
+                    continue
+                clips.sort(key=lambda c: (c.episode, c.start))
+                grouped_ids.append([c.id for c in clips])
+            grouped_ids.sort(key=lambda ids: -len(ids))
+            self._groups_cache = (cache_key, grouped_ids)
+
         result: list[dict[str, Any]] = []
-        for clips in members.values():
+        by_id = self.workspace.by_id
+        for ids in grouped_ids:
+            clips = [by_id[cid] for cid in ids if cid in by_id]
             if len(clips) < 2:
                 continue
-            clips.sort(key=lambda c: (c.episode, c.start))
             hints = Counter(
                 self.guesses[c.row].names[0]
                 for c in clips
@@ -778,14 +940,44 @@ class WorkspaceService:
                     "clips": [self.view(c) for c in clips],
                 }
             )
-        result.sort(key=lambda g: -len(g["clips"]))
         return result
+
+    def active_queue(self, limit: int = 20, episode: str | None = None) -> list[dict[str, Any]]:
+        """Unlabeled clips ranked by expected information gain per human label.
+
+        Prioritizes uncertain clips sitting in dense unlabeled regions of the voiceprint graph,
+        with submodular diversity suppression so a batch covers distinct voices and moods.
+        """
+        self.retrain_if_changed()
+        candidates = [
+            c
+            for c in self.workspace.clips
+            if c.row is not None
+            and (episode is None or c.episode == episode)
+            and self.status(c) in ("unlabeled", "review")
+            and self.low.get(c.id, 0.0) < quality.HINT
+        ]
+        if not candidates:
+            return []
+        by_row = {c.row: c for c in candidates if c.row is not None}
+        ranked = active_learning_order(
+            self.guesses,
+            self._affinity_graph(),
+            list(by_row),
+            limit=limit,
+            diversity_penalty=0.5,
+        )
+        return [
+            {**self.view(by_row[row]), "active_score": score}
+            for row, score in ranked
+            if row in by_row
+        ]
 
     def _waiting_maybe(self, role: str) -> list[dict[str, Any]]:
         """Voiceprint-similarity candidates for a target character who has fewer than
         `MIN_GUESS_LABELS` confirmed lines (so the classifier is not guessing them yet). Clean
-        candidates come first, each ordered by cosine similarity to the character's confirmed
-        lines."""
+        candidates come first, each ordered by a blend of centroid similarity and top-2 confirmed
+        clip similarity so multi-mood characters stay discoverable."""
         import numpy as np
 
         if len(self.workspace.features) == 0:
@@ -804,11 +996,19 @@ class WorkspaceService:
         ]
         if not pos:
             return []
-        centroid = self.workspace.features[pos].mean(axis=0)
+        pos_vecs = self.workspace.features[pos]
+        centroid = pos_vecs.mean(axis=0)
         norm = float(np.linalg.norm(centroid))
         if norm > 0:
             centroid = centroid / norm
-        sims = self.workspace.features @ centroid
+        sim_centroid = self.workspace.features @ centroid
+        if len(pos) == 1:
+            sims = sim_centroid
+        else:
+            pair_sims = self.workspace.features @ pos_vecs.T
+            k = min(2, len(pos))
+            top_mean = np.partition(pair_sims, len(pos) - k, axis=1)[:, -k:].mean(axis=1)
+            sims = 0.5 * sim_centroid + 0.5 * top_mean
         candidates: list[tuple[bool, float, Clip]] = []
         for clip in self.workspace.clips:
             if clip.row is None:

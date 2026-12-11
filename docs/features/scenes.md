@@ -36,3 +36,4 @@ Each line of the episode is in exactly one part. The tick boxes at the top choos
 - The ticks are remembered in the browser.
 - A line you label stays in the list, even when its label moves it to a part not ticked, until the list is updated ([when](labeling.md#when-the-machine-guesses-again)) or the ticks or the episode change.
 - **F**, or the "Only to do" button, lists only "To do"; pressing it again goes back to the parts ticked before.
+- **Smart order** (next to "Only to do") puts the unlabeled lines that will teach the machine the most at the top of the list. Click it again to return to episode order.

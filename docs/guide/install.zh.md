@@ -17,7 +17,7 @@
 - `start.bat` 用下载包里的 `workspace` 文件夹启动程序。要打开别的工作区，把它的文件夹拖到 `start.bat` 上，或者运行 `start.bat D:\my-workspace`。文件夹后面的选项会交给 `avoc app`，比如 `--port 8800`。
 - `terminal.bat` 打开一个命令行窗口，文档里的 `uv run avoc …` 命令都可以照原样在里面运行，比如 `uv run avoc doctor`。
 
-Python、依赖库和下载的模型都放在解压出来的文件夹里（[做法](../../scripts/release/env.bat)），所以删掉这个文件夹就全删干净了；只有 Hugging Face 的令牌留在你的用户文件夹里。更新时，把新版本解压覆盖到旧文件夹上：工作区、依赖库和模型都会保留，下次启动只装有变化的部分。
+Python、依赖库和下载的模型都放在解压出来的文件夹里（[做法](../../scripts/release/env.bat)），所以删掉这个文件夹就全删干净了；只有 Hugging Face 的令牌留在你的用户文件夹里。更新时，点击界面顶栏的更新按钮（或在 `terminal.bat` 中运行 `uv run avoc update`）即可一键下载、校验并重启应用，自动清理旧版残留文件并保留工作区与模型，下次启动只同步变更的依赖。在更新窗口里还可以切换正式版或预发布版，以及调整国内镜像加速。手动覆盖解压仍可作为备用方式。
 
 ## 用 git
 

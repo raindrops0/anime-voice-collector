@@ -129,6 +129,38 @@ export type Summary = {
   demo?: boolean;
 };
 
+export type UpdateRelease = {
+  version: string;
+  tag: string;
+  prerelease: boolean;
+  published_at: string;
+  zip_url: string;
+  zip_sha256: string;
+  zip_size: number;
+  release_url: string;
+  notes_zh: string;
+  notes_en: string;
+};
+
+export type UpdateStatus = {
+  current_version: string;
+  install_mode: "portable" | "git" | "other";
+  channel: "stable" | "prerelease";
+  mirror: string;
+  auto_check: boolean;
+  skipped_version: string | null;
+  checked_at: number | null;
+  available: boolean;
+  latest: UpdateRelease | null;
+  phase: "idle" | "checking" | "downloading" | "verifying" | "ready" | "applying" | "error";
+  progress: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  message: string;
+  error: string | null;
+  busy_reason: string | null;
+};
+
 export type WaitingView = {
   lines: number;
   others: number;

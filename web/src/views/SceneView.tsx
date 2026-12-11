@@ -44,6 +44,8 @@ interface SceneViewProps {
   setParts: (parts: Set<Part>) => void;
   onlyWork: boolean;
   toggleOnlyWork: () => void;
+  smartOrder?: boolean;
+  toggleSmartOrder?: () => void;
   /* The episode's lines have not come yet. */
   loading: boolean;
   flashes: Set<string>;
@@ -79,19 +81,37 @@ export function SceneView({
   setParts,
   onlyWork,
   toggleOnlyWork,
+  smartOrder = false,
+  toggleSmartOrder,
   loading,
   flashes,
   episode,
   progress,
 }: SceneViewProps) {
-  /* The lines of the ticked parts, in scenes, in episode order. */
+  /* The lines of the ticked parts, in scenes, in episode order (or in active-learning order when
+     smartOrder is on). */
   const shown = new Set(order);
-  const scenes: { scene: number; clips: Clip[] }[] = [];
-  for (const clip of clips) {
-    if (!shown.has(clip.id)) continue;
-    const last = scenes[scenes.length - 1];
-    if (!last || last.scene !== clip.scene) scenes.push({ scene: clip.scene, clips: [clip] });
-    else last.clips.push(clip);
+  const byId = new Map(clips.map((c) => [c.id, c]));
+  const scenes: { scene: number; clips: Clip[]; label?: string }[] = [];
+  if (smartOrder) {
+    const ordered = order.map((id) => byId.get(id)).filter((c): c is Clip => !!c);
+    if (ordered.length > 0) {
+      scenes.push({
+        scene: -1,
+        clips: ordered,
+        label: tr(
+          "高价值优先队列（按信息增益排序）",
+          "Smart queue (highest information gain first)",
+        ),
+      });
+    }
+  } else {
+    for (const clip of clips) {
+      if (!shown.has(clip.id)) continue;
+      const last = scenes[scenes.length - 1];
+      if (!last || last.scene !== clip.scene) scenes.push({ scene: clip.scene, clips: [clip] });
+      else last.clips.push(clip);
+    }
   }
   const shownClips = scenes.flatMap((s) => s.clips);
   const shownCount = shownClips.length;
@@ -207,6 +227,16 @@ export function SceneView({
             <h2 className="text-base font-semibold">{episode}</h2>
             <EpisodeProgress progress={progress} />
           </div>
+          {toggleSmartOrder && (
+            <Button
+              variant={smartOrder ? "default" : "outline"}
+              size="sm"
+              className="shrink-0"
+              onClick={toggleSmartOrder}
+            >
+              {tr("高价值优先", "Smart order")}
+            </Button>
+          )}
           <Button
             variant={onlyWork ? "secondary" : "outline"}
             size="sm"
@@ -263,9 +293,9 @@ export function SceneView({
           {/* Sticks right under the summary, which sits 0.5rem above the top of the list. */}
           <div className="sticky top-[calc(var(--head)-0.5rem)] z-[2] flex items-center gap-2 bg-background px-1 pt-3.5 pb-1.5 text-xs text-muted-foreground">
             <b className="font-semibold text-foreground/80">
-              {tr(`第 ${s.scene + 1} 场`, `Scene ${s.scene + 1}`)}
+              {s.label ?? tr(`第 ${s.scene + 1} 场`, `Scene ${s.scene + 1}`)}
             </b>
-            <span>{stamp(s.clips[0].start)}</span>
+            {!s.label && <span>{stamp(s.clips[0].start)}</span>}
             <span>· {lines(s.clips.length)}</span>
           </div>
           {s.clips.map((clip) => (

@@ -13,6 +13,7 @@ import {
   type Group,
   type Roles,
   type Summary,
+  type UpdateStatus,
 } from "./api";
 import {
   DONE_PARTS,
@@ -55,6 +56,7 @@ import { withKeys } from "./components/Keys";
 import { Empty } from "./components/Notes";
 import { Stage } from "./components/Stage";
 import { TopBar, type View } from "./components/TopBar";
+import { UpdateDialog } from "./components/UpdateDialog";
 import { currentLanguage, lines, setLanguage, tr, type Language } from "./language";
 import { CONTEXTS, SPEEDS, type Player, type Sound } from "./playback";
 import { currentPurpose, setPurpose, type Purpose } from "./purpose";
@@ -185,6 +187,8 @@ export function App() {
     setPickedState(pickedNow.current);
   }, []);
   const [help, setHelp] = useState(false);
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<UpdateStatus | null>(null);
   const [flash, setFlash] = useState<Flash>();
   const pulse = (key: string) => setFlash((f) => ({ key, n: (f?.n ?? 0) + 1 }));
   const [guide, setGuide] = useState(false);
@@ -235,6 +239,8 @@ export function App() {
   const [copies, setCopies] = useState<Record<string, boolean>>({});
   const refAudio = useRef<HTMLAudioElement>(null);
   const stableOrder = useRef<string[] | null>(null);
+  /* Active-learning priority order for the current episode when "Smart order" is turned on. */
+  const [smartIds, setSmartIds] = useState<string[] | null>(null);
   /* After retraining, the machine's new guesses show on the lines at once, but the lists do not move under your hand:
      lines don't join, leave or change places until you load the change. `placed` is, for each line whose guess
      changed since the list was laid out, the line as it was then, which decides where it sits; `incoming` the lines
@@ -488,6 +494,7 @@ export function App() {
       return result;
     };
     if (view === "scene" && episode) {
+      setSmartIds(null);
       const list = await get<Clip[]>(`/api/clips?episode=${encodeURIComponent(episode)}`);
       setClips(list);
       setPlaced({});
@@ -538,7 +545,7 @@ export function App() {
         found.some((g) => g.clips.some((c) => c.id === f)) ? f : found[0]?.clips[0]?.id,
       );
     }
-  }, [view, episode, role, hasState, groupIncludeOther, setFocus, setPicked]);
+  }, [view, episode, role, hasState, groupIncludeOther, setFocus, setPicked, setPlaced]);
   const reload = () =>
     load().catch((e: Error) => {
       if (e !== STALE) showToast(e.message, true);
@@ -571,6 +578,10 @@ export function App() {
   /* The order "next / previous line" follows in the current view */
   const order = useMemo(() => {
     if (view === "scene") {
+      if (smartIds !== null) {
+        const present = new Set(clips.map((c) => c.id));
+        return smartIds.filter((id) => present.has(id));
+      }
       /* The ticked parts, in episode order. Picked once and kept until the ticks or the episode change or the list
          is updated, so a line just labeled stays where it is until then, even when its label moves it to a part not
          ticked. */
@@ -582,7 +593,7 @@ export function App() {
     if (view === "groups")
       return groups.flatMap((g) => g.clips.filter((c) => !c.label).map((c) => c.id));
     return [];
-  }, [view, clips, laidOut, parts, roleParts, role, groups]);
+  }, [view, clips, laidOut, parts, roleParts, role, groups, smartIds]);
   /* The open character's lines as an updated list holds them: the lines waiting outside joined, and the server's
      newest Maybe missed lines in place of the old ones. A line no longer missed stays only if it belongs some other
      way, such as To do when the machine now gives it to the character. */
@@ -700,11 +711,28 @@ export function App() {
   const onlyWork = parts.size === WORK_PARTS.length && WORK_PARTS.every((p) => parts.has(p));
   /* F: only the lines still to do, and back to the parts ticked before. */
   const toggleOnlyWork = () => {
+    setSmartIds(null);
     if (onlyWork) setParts(partsBefore.current);
     else {
       if (parts.size) partsBefore.current = parts;
       setParts(new Set(WORK_PARTS));
     }
+  };
+  const toggleSmartOrder = () => {
+    if (smartIds !== null) {
+      setSmartIds(null);
+      stableOrder.current = null;
+      return;
+    }
+    if (!episode) return;
+    call<Clip[]>(`/api/active?episode=${encodeURIComponent(episode)}&limit=80`)
+      .then((list) => {
+        const ids = list.map((c) => c.id);
+        setSmartIds(ids);
+        stableOrder.current = null;
+        if (ids.length > 0) setFocus(ids[0]);
+      })
+      .catch((e) => showToast(String(e), true));
   };
 
   const byId = useMemo(() => Object.fromEntries(clips.map((c) => [c.id, c])), [clips]);
@@ -1442,7 +1470,51 @@ export function App() {
   /* Messages show above everything. At the bottom they would cover a dialog's buttons, so while one is open they
      move to the top of the window. Otherwise they sit just above the bottom bar, whose height changes when its
      chips wrap to a second row. */
-  const dialog = !!crop || renaming || help || addOpen;
+  const dialog = !!crop || renaming || help || addOpen || updateOpen;
+
+  const isDemo = Boolean(state?.demo);
+  useEffect(() => {
+    if (!hasState || isDemo) return;
+    let alive = true;
+    const fetchUpdate = () => {
+      call<UpdateStatus>("/api/update")
+        .then((u) => {
+          if (alive) setUpdateStatus(u);
+        })
+        .catch(() => {});
+    };
+    fetchUpdate();
+    const timer = window.setTimeout(fetchUpdate, 3000);
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [hasState, isDemo]);
+
+  const updatePhase = updateStatus?.phase;
+  useEffect(() => {
+    if (
+      !updatePhase ||
+      (updatePhase !== "checking" &&
+        updatePhase !== "downloading" &&
+        updatePhase !== "verifying" &&
+        updatePhase !== "applying")
+    ) {
+      return;
+    }
+    let alive = true;
+    const timer = window.setInterval(() => {
+      call<UpdateStatus>("/api/update")
+        .then((u) => {
+          if (alive) setUpdateStatus(u);
+        })
+        .catch(() => {});
+    }, 1000);
+    return () => {
+      alive = false;
+      window.clearInterval(timer);
+    };
+  }, [updatePhase]);
   const toaster = (
     <Toaster
       theme={theme === "dark" ? "dark" : "light"}
@@ -1529,6 +1601,8 @@ export function App() {
         onLanguage={switchLanguage}
         onGuide={() => setGuide(true)}
         onHelp={() => setHelp(true)}
+        update={updateStatus}
+        onUpdate={state.demo ? undefined : () => setUpdateOpen(true)}
       />
       {state.demo && (
         <div className="border-b bg-muted px-[18px] py-1.5 text-[13px] text-muted-foreground">
@@ -1661,6 +1735,8 @@ export function App() {
               setParts={setParts}
               onlyWork={onlyWork}
               toggleOnlyWork={toggleOnlyWork}
+              smartOrder={smartIds !== null}
+              toggleSmartOrder={toggleSmartOrder}
               loading={listLoading}
               flashes={flashes}
               episode={episode}
@@ -1793,6 +1869,13 @@ export function App() {
         />
       )}
       {addOpen && <AddDialog onClose={() => setAddOpen(false)} {...addProps} />}
+      {updateOpen && updateStatus && (
+        <UpdateDialog
+          status={updateStatus}
+          onChange={setUpdateStatus}
+          onClose={() => setUpdateOpen(false)}
+        />
+      )}
       {toaster}
     </div>
   );

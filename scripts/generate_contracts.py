@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from avoc.contracts import ChangeView, ClipView, JobView, SummaryView
+from avoc.contracts import ChangeView, ClipView, JobView, SummaryView, UpdateStatusView
 
 NAMES = {
     "ClipView": "Clip",
@@ -20,6 +20,8 @@ NAMES = {
     "SummaryView": "Summary",
     "ChangeView": "ChangeResult",
     "JobView": "Job",
+    "UpdateReleaseView": "UpdateRelease",
+    "UpdateStatusView": "UpdateStatus",
 }
 
 
@@ -60,7 +62,7 @@ def ts(schema: dict[str, Any]) -> str:
 
 def render() -> str:
     definitions = {}
-    for model in (ClipView, SummaryView, ChangeView, JobView):
+    for model in (ClipView, SummaryView, ChangeView, JobView, UpdateStatusView):
         schema = model.model_json_schema()
         definitions.update(schema.pop("$defs", {}))
         definitions[model.__name__] = schema
