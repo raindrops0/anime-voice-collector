@@ -21,11 +21,6 @@ Planned improvements:
 - Open the lines belonging to a step directly from the history panel.
 - Provide a panel for finding and switching workspaces.
 
-## Export and dataset checks
-
-- Add export templates for more voice-training tools (such as Fish Speech, CosyVoice, F5-TTS, IndexTTS, and Hugging Face dataset metadata) with optional resampling.
-- Add a pre-export dataset check summarizing total duration, clip length spread, audio clipping, silence balance, and possible speaker outliers.
-
 ## Audio and speaker accuracy
 
 - Add context-aware dialogue attribution across neighboring lines and non-Japanese languages to improve accuracy on shows with many similar voices.

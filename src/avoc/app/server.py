@@ -393,7 +393,9 @@ def create_app(
     @app.post("/api/export-preview")
     def post_export_preview(body: ExportPreviewBody) -> dict[str, Any]:
         with state.lock:
-            return state.preview_export(body.roles, body.include_auto, body.min_purity)
+            return state.preview_export(
+                body.roles, body.include_auto, body.min_purity, form=body.form
+            )
 
     @app.post("/api/export")
     def post_export(body: ExportBody) -> dict[str, Any]:
@@ -404,6 +406,7 @@ def create_app(
                 body.form,
                 clean_path(body.out),
                 min_purity=body.min_purity,
+                sample_rate=body.sample_rate,
             )
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc

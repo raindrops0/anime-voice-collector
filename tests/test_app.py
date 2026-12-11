@@ -1372,3 +1372,85 @@ def test_export_preview_and_purity_budget(tmp_path: Path) -> None:
         },
     ).json()
     assert exported["files"] == 2
+
+
+def test_export_formats_downsampling_and_qa_outliers(tmp_path: Path) -> None:
+    """Export supports fish-speech (.lab), jsonl (metadata.jsonl), polyphase downsampling
+    (never upsampling), and pre-export Dataset QA flags voiceprint centroid outliers."""
+    import json
+
+    import soundfile as sf
+
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    # 5 clips of speaker A + 1 orthogonal mislabeled outlier clip (all 48 kHz with Japanese text).
+    a_vec = np.array([1.0, 0.0, 0.0])
+    bad_vec = np.array([0.0, 1.0, 0.0])
+    vecs = np.array([a_vec] * 5 + [bad_vec], dtype=float)
+    spans = [
+        {"start": 2.0 * i, "end": 2.0 * i + 1.8, "text": f"こんにちは{i}"} for i in range(len(vecs))
+    ]
+    episode(root / "episodes", "ep1", vecs, spans)
+    ep_dir = root / "episodes/ep1"
+    sf.write(ep_dir / "ep1.wav", np.zeros(48_000 * 20), 48_000)
+    srt_lines = []
+    for i, sp in enumerate(spans, start=1):
+        s0, s1 = int(sp["start"]), int(sp["end"])
+        m0, m1 = round((sp["start"] - s0) * 1000), round((sp["end"] - s1) * 1000)
+        srt_lines.append(
+            f"{i}\n00:00:{s0:02d},{m0:03d} --> 00:00:{s1:02d},{m1:03d}\n{sp['text']}\n"
+        )
+    sub_path = ep_dir / "cut.srt"
+    sub_path.write_text("\n".join(srt_lines), encoding="utf-8")
+    meta_path = ep_dir / "episode.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["subtitles"] = "cut.srt"
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+    state = AppState(root, ("redimnet2-b6",), grouping="redimnet2-b6")
+    client = TestClient(create_app(state))
+    clips = state.workspace.clips
+    client.post("/api/label", json={"clips": [c.id for c in clips], "label": "A"})
+
+    # QA must detect the 1 orthogonal outlier among 6 confirmed clips.
+    preview = client.post(
+        "/api/export-preview",
+        json={"roles": ["A"], "include_auto": False, "form": "fish-speech"},
+    ).json()
+    assert preview["qa"]["median_seconds"] == pytest.approx(1.8, abs=0.05)
+    assert len(preview["qa"]["outliers"]) == 1
+    assert preview["qa"]["outliers"][0]["id"] == clips[-1].id
+    assert preview["qa"]["outliers"][0]["similarity"] < 0.45
+
+    # Fish Speech format writes sibling .lab files and downsamples 48 kHz -> 24 kHz.
+    fish_out = tmp_path / "out-fish"
+    fish_res = client.post(
+        "/api/export",
+        json={
+            "roles": ["A"],
+            "form": "fish-speech",
+            "sample_rate": 24000,
+            "out": str(fish_out),
+        },
+    ).json()
+    assert fish_res["files"] == 6
+    wavs = sorted(fish_out.rglob("*.wav"))
+    labs = sorted(fish_out.rglob("*.lab"))
+    assert len(wavs) == 6 and len(labs) == 6
+    assert sf.info(str(wavs[0])).samplerate == 24000
+    assert labs[0].read_text(encoding="utf-8") == "こんにちは0"
+
+    # JSONL format writes metadata.jsonl with relative posix file_name and keeps 48 kHz if None.
+    jsonl_out = tmp_path / "out-jsonl"
+    jsonl_res = client.post(
+        "/api/export",
+        json={"roles": ["A"], "form": "jsonl", "out": str(jsonl_out)},
+    ).json()
+    assert jsonl_res["files"] == 6
+    meta_lines = (jsonl_out / "metadata.jsonl").read_text(encoding="utf-8").strip().splitlines()
+    assert len(meta_lines) == 6
+    first = json.loads(meta_lines[0])
+    assert first["language"] == "ja"
+    assert first["text"] == "こんにちは0"
+    assert (jsonl_out / first["file_name"]).is_file()
+    assert sf.info(str(jsonl_out / first["file_name"])).samplerate == 48000

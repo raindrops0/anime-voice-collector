@@ -1333,10 +1333,17 @@ class WorkspaceService:
         return {name: select_by_purity_budget(items, min_purity) for name, items in raw.items()}
 
     def preview_export(
-        self, roles: list[str], include_auto: bool, min_purity: float | None = None
+        self,
+        roles: list[str],
+        include_auto: bool,
+        min_purity: float | None = None,
+        form: str = "gpt-sovits",
     ) -> dict[str, Any]:
-        """Estimate exported clip counts, duration, and expected false positives under the
-        requested purity budget without touching disk."""
+        """Estimate exported clip counts, duration, expected false positives, and pre-export
+        Dataset QA (voiceprint centroid outliers, duration spread, missing spoken text) without
+        touching disk."""
+        import numpy as np
+
         role_set = set(roles)
         confirmed_by_role: dict[str, list[Clip]] = {name: [] for name in roles}
         for clip in self.workspace.clips:
@@ -1359,6 +1366,10 @@ class WorkspaceService:
         total_auto_sec = 0.0
         total_fp = 0.0
         min_conf: float | None = None
+        all_durations: list[float] = []
+        missing_text = 0
+        outliers: list[dict[str, Any]] = []
+        feats = self.workspace.features
 
         for name in roles:
             conf_clips = confirmed_by_role[name]
@@ -1381,6 +1392,73 @@ class WorkspaceService:
                 "expected_fp": round(fp, 2),
             }
 
+            selected_role: list[tuple[Clip, bool]] = [(c, True) for c in conf_clips] + [
+                (c, False) for c, _ in auto_pairs
+            ]
+            for c, _ in selected_role:
+                all_durations.append(self.clip_duration(c))
+            if form != "folder" and selected_role:
+                from avoc.stages.text_subtitle import own_tag
+
+                tag = own_tag(x for c, _ in selected_role for x in c.spoken_hits or ())
+                for c, _ in selected_role:
+                    _, reason = self.text_of(c, tag)
+                    if reason is not None:
+                        missing_text += 1
+
+            # Voiceprint centroid outlier audit catches accidental human mislabels before training.
+            voiced = [(c, is_conf) for c, is_conf in selected_role if c.row is not None]
+            if len(voiced) >= 5 and len(feats) > 0:
+                rows = [c.row for c, _ in voiced if c.row is not None]
+                vecs = np.asarray(feats[rows], dtype=np.float32)
+                vecs = vecs / np.maximum(np.linalg.norm(vecs, axis=1, keepdims=True), 1e-12)
+                centroid = vecs.mean(axis=0)
+                centroid = centroid / max(float(np.linalg.norm(centroid)), 1e-12)
+                sims = vecs @ centroid
+                med_sim = float(np.median(sims))
+                mad_sim = float(np.median(np.abs(sims - med_sim)))
+                robust_std = max(1.4826 * mad_sim, 0.05)
+                cutoff = min(0.45, med_sim - 2.5 * robust_std)
+                for (c, is_conf), sim in zip(voiced, sims, strict=True):
+                    if float(sim) < cutoff:
+                        edit = self.store.edits.get(c.id)
+                        text = str(edit["text"]) if edit and edit.get("text") else c.text
+                        start, _ = self.clip_bounds(c)
+                        outliers.append(
+                            {
+                                "id": c.id,
+                                "role": name,
+                                "episode": c.episode,
+                                "start": round(start, 2),
+                                "text": text,
+                                "similarity": round(float(sim), 3),
+                                "confirmed": is_conf,
+                            }
+                        )
+
+        outliers.sort(key=lambda item: float(item["similarity"]))
+        if all_durations:
+            dur_arr = np.asarray(all_durations, dtype=np.float64)
+            qa: dict[str, Any] = {
+                "short_under_1_5s": int((dur_arr < 1.5).sum()),
+                "long_over_12s": int((dur_arr > 12.0).sum()),
+                "median_seconds": round(float(np.median(dur_arr)), 2),
+                "min_seconds": round(float(dur_arr.min()), 2),
+                "max_seconds": round(float(dur_arr.max()), 2),
+                "missing_text": missing_text,
+                "outliers": outliers[:10],
+            }
+        else:
+            qa = {
+                "short_under_1_5s": 0,
+                "long_over_12s": 0,
+                "median_seconds": 0.0,
+                "min_seconds": 0.0,
+                "max_seconds": 0.0,
+                "missing_text": 0,
+                "outliers": [],
+            }
+
         return {
             "confirmed": total_confirmed,
             "confirmed_seconds": round(total_confirmed_sec, 1),
@@ -1390,6 +1468,7 @@ class WorkspaceService:
             "expected_purity": round(1.0 - total_fp / total_auto, 4) if total_auto > 0 else 1.0,
             "min_confidence": round(min_conf, 3) if min_conf is not None else None,
             "by_role": by_role,
+            "qa": qa,
         }
 
     def plan_export(
@@ -1399,10 +1478,13 @@ class WorkspaceService:
         form: str,
         out: Path,
         min_purity: float | None = None,
+        sample_rate: int | None = None,
     ) -> dict[str, Any]:
         """Capture exactly which clips and text to export before the slow file writes."""
-        if form not in ("gpt-sovits", "folder"):
+        if form not in ("gpt-sovits", "fish-speech", "jsonl", "folder"):
             raise ValueError(say("不认识的导出格式", "unknown export format"))
+        if sample_rate is not None and sample_rate not in (24_000, 32_000, 44_100):
+            raise ValueError(say("不支持的采样率", "unsupported sample rate"))
         if out.exists() and (not out.is_dir() or any(out.iterdir())):
             raise ValueError(
                 say(
@@ -1485,6 +1567,7 @@ class WorkspaceService:
                 name: role["id"] for name in assigned if (role := self.store.role(name)) is not None
             },
             "form": form,
+            "sample_rate": sample_rate,
             "out": str(out.resolve()),
         }
 
@@ -1495,11 +1578,19 @@ class WorkspaceService:
         form: str,
         out: Path,
         min_purity: float | None = None,
+        sample_rate: int | None = None,
     ) -> dict[str, Any]:
         """The synchronous entry point; callers need not hold the workspace lock."""
         from avoc.exporting import run_export
 
         with self.lock:
-            plan = self.plan_export(roles, include_auto, form, out, min_purity=min_purity)
+            plan = self.plan_export(
+                roles,
+                include_auto,
+                form,
+                out,
+                min_purity=min_purity,
+                sample_rate=sample_rate,
+            )
         result = run_export(plan)
         return {**result, "next": str(free_export_folder(self.workspace.root))}

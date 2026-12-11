@@ -17,6 +17,7 @@ scaled back down. It is better for one clip to be slightly off in loudness than 
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -37,6 +38,21 @@ module."""
 MIN_LOUDNESS_SECONDS = 0.4
 """Clips shorter than this cannot be measured reliably, so their loudness is left alone and they are
 exported unchanged. In seconds."""
+
+EXPORT_SAMPLE_RATES = (24_000, 32_000, 44_100)
+"""Optional downsample rates for downstream voice-training frameworks."""
+
+
+def _downsample(mono: Any, src_rate: int, dst_rate: int | None) -> tuple[Any, int]:
+    """Polyphase anti-aliased downsample when `dst_rate < src_rate`. Never upsamples."""
+    if dst_rate is None or dst_rate >= src_rate:
+        return mono, src_rate
+    import numpy as np
+    from scipy.signal import resample_poly
+
+    g = math.gcd(src_rate, dst_rate)
+    out = resample_poly(mono, dst_rate // g, src_rate // g)
+    return np.asarray(out, dtype=np.float32), dst_rate
 
 
 @dataclass(frozen=True)
@@ -94,6 +110,7 @@ def export(
     out_dir: Path,
     folders: dict[str, str] | None = None,
     cancelled: Any = None,
+    sample_rate: int | None = None,
 ) -> list[Written]:
     """Cut the clips of each assigned group and write them as wav files. `vocals` maps "episode name
     -> that episode's original-sample-rate vocal track".
@@ -159,6 +176,7 @@ def export(
                 rate = info.samplerate
                 mono = data.mean(axis=1)
                 scaled, before, gain = _normalize(mono, rate)
+                scaled, out_rate = _downsample(scaled, rate, sample_rate)
                 base_name = f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}"
                 out = folder / f"{base_name}.wav"
                 if out.exists():
@@ -169,7 +187,7 @@ def export(
                     while out.exists():
                         out = folder / f"{base_name}_{tag}_{n}.wav"
                         n += 1
-                sf.write(str(out), np.clip(scaled, -1.0, 1.0), rate, subtype="PCM_24")
+                sf.write(str(out), np.clip(scaled, -1.0, 1.0), out_rate, subtype="PCM_24")
                 written.append(
                     Written(
                         name=name,

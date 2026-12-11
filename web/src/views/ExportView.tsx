@@ -12,7 +12,7 @@ import { PathInput } from "../components/PathInput";
 import { RoleName } from "../components/RoleName";
 import { Section } from "../components/Section";
 import { Tip } from "../components/Tip";
-import { pct } from "../format";
+import { pct, stamp } from "../format";
 import { languageName, lines, many, SPOKEN, tr } from "../language";
 import { needsText } from "../purpose";
 import type { Toast } from "../toast";
@@ -105,8 +105,9 @@ function SpokenTexts({
     </div>
   );
 }
-type Form = "gpt-sovits" | "folder";
+type Form = "gpt-sovits" | "fish-speech" | "jsonl" | "folder";
 type PurityPreset = "0.995" | "0.99" | "0.97" | "all";
+type SampleRateChoice = "orig" | "44100" | "32000" | "24000";
 
 export function ExportView({
   state,
@@ -128,11 +129,13 @@ export function ExportView({
      still be exported as sound only; voices collected as sound only have no text to export. */
   const soundOnly = !needsText();
   const [form, setForm] = useState<Form>(soundOnly ? "folder" : "gpt-sovits");
+  const [sampleRate, setSampleRate] = useState<SampleRateChoice>("orig");
   const [includeAuto, setIncludeAuto] = useState(false);
   const [purity, setPurity] = useState<PurityPreset>("0.99");
   const [preview, setPreview] = useState<ExportPreview | null>(null);
   const [out, setOut] = useState(state.export_folder);
   const minPurity = includeAuto && purity !== "all" ? Number(purity) : null;
+  const targetRate = sampleRate === "orig" ? null : Number(sampleRate);
   const roleKey = [...picked].sort().join("\0");
   useEffect(() => {
     const roles = roleKey ? roleKey.split("\0") : [];
@@ -145,6 +148,7 @@ export function ExportView({
       roles,
       include_auto: includeAuto,
       min_purity: minPurity,
+      form,
     })
       .then((res) => {
         if (!stale) setPreview(res);
@@ -155,7 +159,7 @@ export function ExportView({
     return () => {
       stale = true;
     };
-  }, [roleKey, includeAuto, minPurity, state.revision]);
+  }, [roleKey, includeAuto, minPurity, form, state.revision]);
   /* The default folder now in the box. After an export it moves on to the next free one, unless the person typed
      or picked their own. */
   const [suggested, setSuggested] = useState(state.export_folder);
@@ -192,6 +196,7 @@ export function ExportView({
           include_auto: includeAuto,
           min_purity: minPurity,
           form,
+          sample_rate: targetRate,
           out,
         },
         state.revision,
@@ -202,7 +207,15 @@ export function ExportView({
   };
   const forms: [Form, string][] = [
     ["folder", tr("仅音频（RVC 等）", "Sound only (RVC and such)")],
-    ["gpt-sovits", tr("带文字（GPT-SoVITS）", "With text (GPT-SoVITS)")],
+    ["gpt-sovits", tr("GPT-SoVITS（train.list）", "GPT-SoVITS (train.list)")],
+    ["fish-speech", tr("Fish Speech（.lab）", "Fish Speech (.lab)")],
+    ["jsonl", tr("通用 JSONL（CosyVoice / F5-TTS）", "JSONL (CosyVoice / F5-TTS / HF)")],
+  ];
+  const sampleRates: [SampleRateChoice, string][] = [
+    ["orig", tr("保持原片采样率", "Keep original")],
+    ["44100", "44.1 kHz"],
+    ["32000", "32 kHz"],
+    ["24000", "24 kHz"],
   ];
   return (
     <div className="mx-auto flex max-w-[860px] flex-col gap-6 pt-3 pb-10">
@@ -323,13 +336,32 @@ export function ExportView({
                     "仅导出音频（不含文本），适用于 RVC 等模型；工作区的「朗读文字」用途保持不变。",
                     'Sound only, no text, for RVC and such. The purpose chosen at the start, "Read text aloud", stays as it is.',
                   )
-                : tr(
-                    "连同每句台词的原声语言文本一起导出。没有文本的台词导不出来，标注时已经标出。",
-                    "Exports each line with its text in the original language. Lines without that text cannot be exported; they are marked while labeling.",
-                  )}
+                : form === "fish-speech"
+                  ? tr(
+                      "在每条 wav 音频旁写入同名 .lab 原声文本文件，可直接用于 Fish Speech / OpenAudio 训练。",
+                      "Writes a sibling .lab text file beside each wav, ready for Fish Speech / OpenAudio training.",
+                    )
+                  : form === "jsonl"
+                    ? tr(
+                        "在导出根目录生成 metadata.jsonl（含相对路径、说话人、语种、文本与时长），适用于 CosyVoice、F5-TTS 与 Hugging Face 数据集。",
+                        "Writes metadata.jsonl with relative paths, speaker, language, text, and duration for CosyVoice, F5-TTS, and Hugging Face datasets.",
+                      )
+                    : tr(
+                        "生成 GPT-SoVITS 的 train.list，连同每句台词的原声语言文本一起导出。没有文本的台词导不出来，标注时已经标出。",
+                        "Writes GPT-SoVITS train.list with each line's text in the original language. Lines without that text cannot be exported; they are marked while labeling.",
+                      )}
             </Note>
           </>
         )}
+      </Section>
+      <Section title={tr("采样率", "Sample rate")}>
+        <Choice value={sampleRate} options={sampleRates} onPick={setSampleRate} />
+        <Note>
+          {tr(
+            "仅向下重采样，绝不伪造高频；原片低于所选采样率时自动保持原采样率。",
+            "Downsamples only and never upsamples; if the source audio is already lower, its original rate is kept.",
+          )}
+        </Note>
       </Section>
       {form !== "folder" && (
         <Section title={tr("台词文字", "Text of each line")}>
@@ -358,6 +390,80 @@ export function ExportView({
               "A relative path starts from the folder you launched avoc in.",
             )}
           </Note>
+        </Section>
+      )}
+      {preview && preview.confirmed + preview.auto > 0 && (
+        <Section title={tr("导出前体检", "Dataset check")}>
+          <div className="flex flex-col gap-2 rounded-xl border bg-card px-3.5 py-2.5 text-[13px]">
+            <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted-foreground tabular-nums">
+              <span>
+                {tr(
+                  `中位时长 ${preview.qa.median_seconds} 秒（${preview.qa.min_seconds}–${preview.qa.max_seconds} 秒）`,
+                  `Median ${preview.qa.median_seconds} s (${preview.qa.min_seconds}–${preview.qa.max_seconds} s)`,
+                )}
+              </span>
+              {preview.qa.short_under_1_5s > 0 && (
+                <span>
+                  {tr(
+                    `短于 1.5 秒：${preview.qa.short_under_1_5s} 句`,
+                    `Under 1.5 s: ${preview.qa.short_under_1_5s}`,
+                  )}
+                </span>
+              )}
+              {preview.qa.long_over_12s > 0 && (
+                <span>
+                  {tr(
+                    `长于 12 秒：${preview.qa.long_over_12s} 句`,
+                    `Over 12 s: ${preview.qa.long_over_12s}`,
+                  )}
+                </span>
+              )}
+              {form !== "folder" && preview.qa.missing_text > 0 && (
+                <span className="text-warning">
+                  {tr(
+                    `缺原声文本（将跳过）：${preview.qa.missing_text} 句`,
+                    `Missing spoken text (skipped): ${preview.qa.missing_text}`,
+                  )}
+                </span>
+              )}
+            </div>
+            {preview.qa.outliers.length === 0 ? (
+              <div className="text-xs text-success">
+                {tr(
+                  "声纹一致性体检通过：未发现明显离群句。",
+                  "Voiceprint check passed: no obvious speaker outliers found.",
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-col gap-1">
+                <div className="text-xs font-medium text-warning">
+                  {tr(
+                    `发现 ${preview.qa.outliers.length} 句疑似声纹离群（可能标错角色或含强杂音，建议导出前复核）：`,
+                    `Found ${preview.qa.outliers.length} voiceprint outlier(s) (possible mislabel or heavy noise; review before training):`,
+                  )}
+                </div>
+                <div className="flex max-h-[140px] flex-col gap-0.5 overflow-y-auto text-xs">
+                  {preview.qa.outliers.map((o) => (
+                    <div
+                      key={o.id}
+                      className="flex items-center gap-2 rounded bg-warning/10 px-2 py-1 tabular-nums"
+                    >
+                      <span className="font-medium">{o.role}</span>
+                      <span className="text-muted-foreground">
+                        {o.episode} {stamp(o.start)}
+                      </span>
+                      <span className="text-warning">
+                        {tr(`相似度 ${o.similarity}`, `sim ${o.similarity}`)}
+                      </span>
+                      <span className="min-w-0 truncate text-muted-foreground">
+                        {o.text || tr("（无文本）", "(no text)")}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </Section>
       )}
       <div className="flex gap-2">

@@ -48,6 +48,7 @@ def run_export(
             stage,
             folders=plan["folders"],
             cancelled=cancelled,
+            sample_rate=plan.get("sample_rate"),
         )
         ids = {(c.episode, c.start, c.end): c.id for clips in assigned.values() for c in clips}
         if plan["form"] == "gpt-sovits":
@@ -61,6 +62,31 @@ def run_export(
                     f"{final}|{plan['folders'][item.name]}|{plan['languages'][item.episode]}|{text}"
                 )
             (stage / "train.list").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        elif plan["form"] == "fish-speech":
+            for item in written:
+                clip_id = item.clip_id or ids[item.episode, item.start, item.end]
+                text = " ".join(plan["texts"][clip_id].split())
+                item.path.with_suffix(".lab").write_text(text, encoding="utf-8")
+        elif plan["form"] == "jsonl":
+            rows = []
+            for item in written:
+                clip_id = item.clip_id or ids[item.episode, item.start, item.end]
+                text = " ".join(plan["texts"][clip_id].split())
+                rel = item.path.relative_to(stage).as_posix()
+                rows.append(
+                    json.dumps(
+                        {
+                            "file_name": rel,
+                            "speaker": plan["folders"][item.name],
+                            "language": plan["languages"][item.episode],
+                            "text": text,
+                            "duration": round(item.duration, 3),
+                            "episode": item.episode,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            (stage / "metadata.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
         if plan["rejected"]:
             with (stage / "rejected.tsv").open("w", encoding="utf-8", newline="") as handle:
                 writer = csv.writer(handle, delimiter="\t")

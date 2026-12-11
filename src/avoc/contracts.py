@@ -93,6 +93,7 @@ class ExportBody(Input):
     include_auto: bool = False
     min_purity: float | None = Field(default=None, ge=0.5, le=1.0)
     form: str = "gpt-sovits"
+    sample_rate: Literal[24000, 32000, 44100] | None = None
     out: str
 
 
@@ -100,6 +101,7 @@ class ExportPreviewBody(Input):
     roles: list[str]
     include_auto: bool = False
     min_purity: float | None = Field(default=None, ge=0.5, le=1.0)
+    form: str = "gpt-sovits"
 
 
 class AddBody(Input):

@@ -208,6 +208,26 @@ export interface Adding {
   queue?: { episode: string; state: "waiting" | "running" | "done" | "failed" | "stopped" }[];
 }
 
+export interface ExportQaOutlier {
+  id: string;
+  role: string;
+  episode: string;
+  start: number;
+  text: string;
+  similarity: number;
+  confirmed: boolean;
+}
+
+export interface ExportQa {
+  short_under_1_5s: number;
+  long_over_12s: number;
+  median_seconds: number;
+  min_seconds: number;
+  max_seconds: number;
+  missing_text: number;
+  outliers: ExportQaOutlier[];
+}
+
 export interface ExportPreview {
   confirmed: number;
   confirmed_seconds: number;
@@ -220,6 +240,7 @@ export interface ExportPreview {
     string,
     { confirmed: number; auto: number; seconds: number; expected_fp: number }
   >;
+  qa: ExportQa;
 }
 
 export interface ExportResult {
