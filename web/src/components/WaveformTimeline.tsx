@@ -251,7 +251,8 @@ export function WaveformTimeline({
   const onTrackClick = (e: PointerEvent<HTMLDivElement>) => {
     if (dragging.current) return;
     const t = timeFromClientX(e.clientX);
-    playerRef.current?.seek(t, true);
+    const winEnd = winStart + winSpan;
+    playerRef.current?.seek(t, true, t > end - 0.01 ? winEnd : undefined);
   };
 
   const nudgeStart = (delta: number) => {

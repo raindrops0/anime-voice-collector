@@ -121,9 +121,11 @@ export function EpisodePlayer({
   const recentSeek = useRef<{ clipId: string; time: number; play: boolean; at: number } | null>(
     null,
   );
-  /* When the user explicitly seeks outside [from, to] on the waveform, allow auditioning past
-     `to` and unmuted before `from` until the next clip change or replay. */
+  /* When the user explicitly seeks outside [from, to] on the waveform, allow auditioning unmuted
+     before `from` or past `to` up to `stopBound` (the displayed waveform edge) until the next
+     clip change or replay. */
   const freeSeek = useRef(false);
+  const stopBound = useRef<number | null>(null);
   const endedAt = useRef<number | null>(null);
   /* The players already sent to the line's start; a player made anew (another sound) is sent again. */
   const moved = useRef(new WeakSet<HTMLMediaElement>());
@@ -213,6 +215,7 @@ export function EpisodePlayer({
   const jump = () => {
     endedAt.current = null;
     freeSeek.current = false;
+    stopBound.current = null;
     pendingSeek.current = null;
     recentSeek.current = null;
     setForceWhole(null);
@@ -295,7 +298,7 @@ export function EpisodePlayer({
         if (a.ended && now.current.ownCut) return now.current.to;
         return audioEpisodeTime(a);
       },
-      seek: (episodeTime: number, play = false) => {
+      seek: (episodeTime: number, play = false, stopAt?: number) => {
         const a = audio.current;
         const v = picture();
         const n = now.current;
@@ -303,6 +306,12 @@ export function EpisodePlayer({
         endedAt.current = null;
         startWhenThere.current = false;
         freeSeek.current = target < n.heardFrom - 1e-3 || target > n.to - EARLY;
+        stopBound.current =
+          stopAt !== undefined
+            ? Math.max(stopAt, target + 0.05)
+            : target > n.to - EARLY
+              ? target + 2.0
+              : null;
         /* Seeking outside the clip's own cut needs the whole-episode vocal track. */
         if (n.ownCut && (target < n.heardFrom - 1e-3 || target > n.heardTo + 1e-3)) {
           pendingSeek.current = { time: target, play };
@@ -368,10 +377,11 @@ export function EpisodePlayer({
     const n = now.current;
     const t = sent(a);
     /* The line's own cut ends by itself, exactly at the line's end. */
-    if (!n.ownCut && !freeSeek.current && t >= n.to - EARLY) {
-      endedAt.current = n.to;
+    const stopLimit = stopBound.current ?? n.to;
+    if (!n.ownCut && t >= stopLimit - EARLY) {
+      endedAt.current = stopLimit;
       a.pause();
-      playLog(`stop, heard now ${a.currentTime.toFixed(3)}, sent`, t, n.to);
+      playLog(`stop, heard now ${a.currentTime.toFixed(3)}, sent`, t, stopLimit);
       n.onEnded();
       return;
     }
@@ -402,7 +412,9 @@ export function EpisodePlayer({
     const n = now.current;
     if (n.ownCut) return;
     const t = sent(a);
-    const moments = n.muteOutside ? [n.heardFrom, n.heardTo, n.to] : [n.to];
+    const stopLimit = stopBound.current ?? n.to;
+    const moments =
+      n.muteOutside && !freeSeek.current ? [n.heardFrom, n.heardTo, stopLimit] : [stopLimit];
     const next = moments.find((m) => m - EARLY > t);
     if (next === undefined) return;
     const wait = ((next - EARLY - t) / a.playbackRate) * 1000;
@@ -459,7 +471,8 @@ export function EpisodePlayer({
     if (!a || !v || startWhenThere.current) return;
     if (a.paused) {
       v.pause();
-      if (!v.seeking && v.currentTime > now.current.to) v.currentTime = now.current.to - FRAME;
+      const stopLimit = stopBound.current ?? now.current.to;
+      if (!v.seeking && v.currentTime > stopLimit) v.currentTime = stopLimit - FRAME;
     } else v.play().catch(() => {});
   };
   const audioLoading = {
