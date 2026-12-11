@@ -74,6 +74,7 @@ class Jobs:
                     )
                     vocals = Path(body["vocals"]) if body.get("vocals") else None
                     skip_sep = bool(body.get("skip_separation"))
+                    move_voc = bool(body.get("move_vocals"))
                     if self.adding.state == "running":
                         self.adding._remember(
                             body["name"],
@@ -86,6 +87,7 @@ class Jobs:
                             job_id=job,
                             vocals=vocals,
                             skip_separation=skip_sep,
+                            move_vocals=move_voc,
                         )
                         self.adding._queue([body["name"]])
                     else:
@@ -101,6 +103,7 @@ class Jobs:
                                 job_id=job,
                                 vocals=vocals,
                                 skip_separation=skip_sep,
+                                move_vocals=move_voc,
                             )
                             self.adding.carry_on(body["name"])
                             return
@@ -115,6 +118,7 @@ class Jobs:
                             job_id=job,
                             vocals=vocals,
                             skip_separation=skip_sep,
+                            move_vocals=move_voc,
                         )
             except ValueError as exc:
                 db = connect(self.path)
@@ -133,6 +137,39 @@ class Jobs:
             creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
         )
 
+    def _reconcile(
+        self,
+        db: Any,
+        job_id: str,
+        kind: str,
+        state: str,
+        result: str | None,
+        error: str | None,
+        pid: int | None,
+    ) -> dict[str, Any]:
+        if state in ("running", "cancelling") and not alive(pid):
+            interrupted_error = "The worker stopped before finishing"
+            changed = db.execute(
+                "UPDATE jobs SET state='interrupted',error=COALESCE(error,?) "
+                "WHERE id=? AND pid IS ? AND state IN ('running','cancelling')",
+                (interrupted_error, job_id, pid),
+            ).rowcount
+            if changed:
+                state = "interrupted"
+                error = error or interrupted_error
+            else:
+                kind, state, result, error, pid = db.execute(
+                    "SELECT kind,state,result,error,pid FROM jobs WHERE id=?",
+                    (job_id,),
+                ).fetchone()
+        return {
+            "id": job_id,
+            "kind": kind,
+            "state": state,
+            "result": json.loads(result) if result else None,
+            "error": error,
+        }
+
     def get(self, job: str) -> dict[str, Any]:
         db = connect(self.path)
         try:
@@ -142,26 +179,7 @@ class Jobs:
             if row is None:
                 raise ValueError("No such job")
             kind, state, result, error, pid = row
-            if state in ("running", "cancelling") and not alive(pid):
-                changed = db.execute(
-                    "UPDATE jobs SET state='interrupted' WHERE id=? AND pid IS ? "
-                    "AND state IN ('running','cancelling')",
-                    (job, pid),
-                ).rowcount
-                if changed:
-                    state = "interrupted"
-                else:
-                    kind, state, result, error, pid = db.execute(
-                        "SELECT kind,state,result,error,pid FROM jobs WHERE id=?",
-                        (job,),
-                    ).fetchone()
-            return {
-                "id": job,
-                "kind": kind,
-                "state": state,
-                "result": json.loads(result) if result else None,
-                "error": error,
-            }
+            return self._reconcile(db, job, kind, state, result, error, pid)
         finally:
             db.close()
 
@@ -214,26 +232,10 @@ class Jobs:
             rows = db.execute(
                 "SELECT id,kind,state,result,error,pid FROM jobs ORDER BY rowid DESC LIMIT 100"
             ).fetchall()
-            out: list[dict[str, Any]] = []
-            for job_id, kind, state, result, error, pid in rows:
-                if state in ("running", "cancelling") and (not pid or not alive(pid)):
-                    error = "The worker stopped before finishing"
-                    state = "interrupted"
-                    db.execute(
-                        "UPDATE jobs SET state='interrupted',error=? WHERE id=? "
-                        "AND state IN ('running','cancelling')",
-                        (error, job_id),
-                    )
-                out.append(
-                    {
-                        "id": job_id,
-                        "kind": kind,
-                        "state": state,
-                        "result": json.loads(result) if result else None,
-                        "error": error,
-                    }
-                )
-            return out
+            return [
+                self._reconcile(db, job_id, kind, state, result, error, pid)
+                for job_id, kind, state, result, error, pid in rows
+            ]
         finally:
             db.close()
 
@@ -304,6 +306,7 @@ def work(path: Path, job: str) -> None:
                 else None,
                 vocals=Path(body["vocals"]) if body.get("vocals") else None,
                 skip_separation=bool(body.get("skip_separation")),
+                move_vocals=bool(body.get("move_vocals")),
             )
             db.execute("BEGIN IMMEDIATE")
             db.execute("UPDATE state SET revision=revision+1 WHERE singleton=1")

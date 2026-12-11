@@ -525,3 +525,188 @@ def test_extract_season_supports_chinese_numerals() -> None:
     clues = sf.parse_video_clues(r"D:\Anime\请问您今天要来点兔子吗\第二季\01.mkv")
     assert clues.season == 2
     assert clues.episode == 1
+
+
+def test_folder_subtitles_discovers_clues_folders_and_tracks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    show_dir = tmp_path / "mushoku" / "s1"
+    show_dir.mkdir(parents=True)
+    (show_dir / "[VCB-Studio] Mushoku Tensei [01][1080p].mkv").write_bytes(b"")
+    (show_dir / "[VCB-Studio] Mushoku Tensei [02][1080p].mkv").write_bytes(b"")
+    (show_dir / "Mushoku Tensei - 01.ja.ass").write_text("", encoding="utf-8")
+    subs_dir = show_dir / "subs_zh"
+    subs_dir.mkdir()
+    (subs_dir / "Mushoku Tensei - 01.chs.ass").write_text("", encoding="utf-8")
+    (subs_dir / "Mushoku Tensei - 02.chs.ass").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(
+        sf,
+        "embedded_subtitle_tracks",
+        lambda _p: [
+            {
+                "number": 0,
+                "codec": "ass",
+                "tag": "jpn",
+                "language": "ja",
+                "title": "JP",
+                "default": True,
+                "extractable": True,
+            }
+        ],
+    )
+    info = sf.folder_subtitles(show_dir)
+    assert info["clues"].primary_query == "Mushoku Tensei"
+    assert info["clues"].season == 1
+    assert info["clues"].episode is None
+    assert info["video_count"] == 2
+    assert len(info["embedded"]) == 1
+    assert len(info["folders"]) == 2
+    assert info["folders"][0]["same_as_videos"] is True
+    assert info["folders"][0]["count"] == 1
+    assert info["folders"][0]["languages"] == ["ja"]
+    assert info["folders"][1]["same_as_videos"] is False
+    assert info["folders"][1]["name"] == "subs_zh"
+    assert info["folders"][1]["count"] == 2
+    assert info["folders"][1]["languages"] == ["zh"]
+
+
+def test_extract_embedded_subtitles_batch_extracts_and_skips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    videos = tmp_path / "season1"
+    videos.mkdir()
+    v1 = videos / "ep01.mkv"
+    v2 = videos / "ep02.mkv"
+    v1.write_bytes(b"")
+    v2.write_bytes(b"")
+
+    def fake_extract(video: Path, track: int, dest_dir: Path) -> Path:
+        if video == v2:
+            raise ValueError("no track")
+        out = dest_dir / f"{video.stem}.track{track + 1}.ass"
+        out.write_text("ok", encoding="utf-8")
+        return out
+
+    monkeypatch.setattr(sf, "extract_embedded_subtitle", fake_extract)
+    res = sf.extract_embedded_subtitles_batch(videos, 0, tmp_path / "subtitles")
+    assert res["extracted"] == 1
+    assert res["skipped"] == 1
+    out_dir = Path(res["folder"])
+    assert out_dir.is_dir()
+    assert (out_dir / "ep01.track1.ass").is_file()
+
+
+def test_download_subtitles_batch_unpacks_zip_and_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("__MACOSX/._01.ass", b"junk")
+        zf.writestr("Show - 01.ja.ass", "ep1")
+        zf.writestr("Show - 02.ja.ass", "ep2")
+    zip_bytes = buf.getvalue()
+
+    payloads = {
+        "https://jimaku.cc/files/pack.zip": zip_bytes,
+        "https://jimaku.cc/files/01.ass": b"line-1",
+        "https://jimaku.cc/files/02.ass": b"line-2",
+    }
+
+    class FakeResp:
+        def __init__(self, data: bytes) -> None:
+            self.data = data
+
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return self.data
+
+    monkeypatch.setattr(
+        sf.urllib.request,
+        "urlopen",
+        lambda req, timeout=20: FakeResp(payloads[req.full_url]),
+    )
+
+    pack_res = sf.download_subtitles_batch(
+        items=[{"url": "https://jimaku.cc/files/pack.zip", "name": "Show-Pack.zip"}],
+        dest_dir=tmp_path / "subs",
+        folder_name="Show-Pack",
+    )
+    assert pack_res["files"] == 2
+    assert pack_res["failed"] == 0
+    pack_dir = Path(pack_res["folder"])
+    assert sorted(p.name for p in pack_dir.iterdir()) == ["Show - 01.ja.ass", "Show - 02.ja.ass"]
+
+    group_res = sf.download_subtitles_batch(
+        items=[
+            {"url": "https://jimaku.cc/files/01.ass", "name": "Show - 01.ass"},
+            {"url": "https://jimaku.cc/files/02.ass", "name": "Show - 02.ass"},
+        ],
+        dest_dir=tmp_path / "subs",
+        folder_name="Show-Pack",
+    )
+    assert group_res["files"] == 2
+    assert group_res["failed"] == 0
+    # Second download with the same folder_name gets a fresh subfolder so files never mix.
+    group_dir = Path(group_res["folder"])
+    assert group_dir != pack_dir
+    assert group_dir.name == "Show-Pack-2"
+    assert sorted(p.name for p in group_dir.iterdir()) == ["Show - 01.ass", "Show - 02.ass"]
+
+
+def test_server_batch_subtitle_routes_and_demo_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert _demo_off("POST", "/api/subtitles/extract-batch")
+    assert _demo_off("POST", "/api/subtitles/download-batch")
+
+    monkeypatch.setattr(sf, "_config_path", lambda: tmp_path / "keys.json")
+    monkeypatch.delenv("JIMAKU_API_KEY", raising=False)
+    monkeypatch.delenv("ASSRT_TOKEN", raising=False)
+    monkeypatch.setattr(sf, "embedded_subtitle_tracks", lambda _p: [])
+
+    video_dir = tmp_path / "Frieren"
+    video_dir.mkdir()
+    (video_dir / "Frieren - 01.mkv").write_bytes(b"")
+    (video_dir / "Frieren - 01.ja.ass").write_text("", encoding="utf-8")
+
+    ws_dir = tmp_path / "ws"
+    ws_dir.mkdir()
+    state = WorkspaceService(ws_dir, models=(), device="cpu", background=False)
+    client = TestClient(create_app(state))
+
+    r_local = client.post("/api/subtitles/local", json={"path": str(video_dir)})
+    assert r_local.status_code == 200
+    body = r_local.json()
+    assert body["clues"]["primary_query"] == "Frieren"
+    assert body["clues"]["episode"] is None
+    assert body["video_count"] == 1
+    assert len(body["folders"]) == 1
+    assert body["folders"][0]["same_as_videos"] is True
+
+    class FakeResp:
+        def __enter__(self) -> FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def read(self, _n: int = -1) -> bytes:
+            return b"sub-body"
+
+    monkeypatch.setattr(sf.urllib.request, "urlopen", lambda req, timeout=20: FakeResp())
+    r_dl = client.post(
+        "/api/subtitles/download-batch",
+        json={
+            "items": [{"url": "https://jimaku.cc/files/01.ass", "name": "Frieren - 01.ass"}],
+            "folder_name": "Frieren",
+        },
+    )
+    assert r_dl.status_code == 200
+    assert r_dl.json()["files"] == 1
+    assert Path(r_dl.json()["folder"]).is_dir()

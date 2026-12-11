@@ -258,7 +258,14 @@ def load_workspace(
     quality_rows: dict[str, int] = {}
     quality_missing: list[str] = []
     for directory in episode_dirs(root):
-        episode, rows = load_episode(directory)
+        try:
+            episode, rows = load_episode(directory)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            skipped[directory.name] = Words(
+                f"剧集文件损坏或缺失，无法加载（{exc}）",
+                f"episode files are missing or corrupted ({exc})",
+            )
+            continue
         try:
             ids, parts = _aligned_vectors(directory, (*models, grouping))
         except (FileNotFoundError, ValueError) as exc:

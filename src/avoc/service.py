@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import math
+import subprocess
+import sys
 import threading
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from avoc import quality
+from avoc import edit_features, quality
 from avoc.adding import Adding
 from avoc.labels import IGNORED, OTHER, LabelStore
 from avoc.language import Words, say
@@ -80,11 +83,17 @@ class WorkspaceService:
         self._weights: Weights | None = None
         """The last training's answer, the starting point of the next one."""
         self.code_stamp = _code_stamp()
-        self.workspace = load_workspace(root, models, grouping)
+        self._base_workspace = load_workspace(root, models, grouping)
+        self.workspace = self._base_workspace
         self.store = LabelStore(self.workspace.labels_dir)
         self.adding = Adding(root, lambda _: self.reload())
         self.adding.drop_records(set(self.workspace.episodes))
         self.lock = threading.RLock()
+        self._reembed_cond = threading.Condition(threading.Lock())
+        self._reembed_pending: dict[str, tuple[float, float]] = {}
+        self._reembed_started = False
+        self._reembed_stop = False
+        self._reembed_proc: subprocess.Popen[str] | None = None
         from avoc.operations import Operations
 
         self.operations = Operations(self)
@@ -107,23 +116,121 @@ class WorkspaceService:
         from avoc.playback import Playback
 
         self.playback = Playback(self)
+        self._apply_edit_overrides()
         self.retrain()
         if background:
             threading.Thread(target=self._quality_setup, daemon=True).start()
 
     def reload(self) -> None:
         """Load the workspace again after an episode was added. Labels are kept as they are."""
-        workspace = load_workspace(self.workspace.root, self.models, self.grouping_model)
+        base = load_workspace(self.workspace.root, self.models, self.grouping_model)
         with self.lock:
-            self.workspace = workspace
+            self._base_workspace = base
+            self._apply_edit_overrides()
             self.retrain()
-        self.adding.drop_records(set(workspace.episodes))
+        self.adding.drop_records(set(base.episodes))
+
+    def _apply_edit_overrides(self, *, requeue: bool = True) -> None:
+        updated, missing = edit_features.apply_overrides(
+            self._base_workspace,
+            self.store.edits,
+            self.workspace.labels_dir,
+            self.models,
+            self.grouping_model,
+        )
+        self.workspace = updated
+        if requeue and missing and self.background and not self.demo:
+            self._queue_reembed(missing)
+
+    def _queue_reembed(self, items: list[tuple[str, float, float]]) -> None:
+        with self._reembed_cond:
+            if self._reembed_stop:
+                return
+            for clip_id, start, end in items:
+                self._reembed_pending[clip_id] = (start, end)
+            if not self._reembed_started:
+                self._reembed_started = True
+                threading.Thread(target=self._reembed_loop, daemon=True).start()
+            self._reembed_cond.notify()
+
+    def _reembed_loop(self) -> None:
+        creationflags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        while True:
+            with self._reembed_cond:
+                while not self._reembed_pending and not self._reembed_stop:
+                    self._reembed_cond.wait()
+                if self._reembed_stop:
+                    return
+                batch = dict(self._reembed_pending)
+                self._reembed_pending.clear()
+            items: list[dict[str, Any]] = []
+            with self.lock:
+                missing_quality = set(self._base_workspace.quality_missing)
+                for clip_id, (start, end) in batch.items():
+                    clip = self._base_workspace.by_id.get(clip_id)
+                    if clip is None:
+                        continue
+                    episode = self._base_workspace.episodes.get(clip.episode)
+                    analysis = episode.get("analysis") if episode else None
+                    if not analysis or not Path(analysis).is_file():
+                        continue
+                    items.append(
+                        {
+                            "id": clip_id,
+                            "analysis": analysis,
+                            "start": start,
+                            "end": end,
+                            "quality": clip.episode not in missing_quality
+                            and self._base_workspace.quality is not None,
+                        }
+                    )
+                payload = {
+                    "labels_dir": str(self._base_workspace.labels_dir),
+                    "items": items,
+                    "models": list(self.models),
+                    "grouping": self.grouping_model,
+                    "device": self.device,
+                }
+            if not items:
+                continue
+            try:
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "avoc.edit_features"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    creationflags=creationflags,
+                )
+            except OSError:
+                continue
+            with self._reembed_cond:
+                if self._reembed_stop:
+                    proc.terminate()
+                    return
+                self._reembed_proc = proc
+            try:
+                proc.communicate(json.dumps(payload))
+            except OSError:
+                continue
+            finally:
+                with self._reembed_cond:
+                    if self._reembed_proc is proc:
+                        self._reembed_proc = None
+            if self._reembed_stop or proc.returncode != 0:
+                continue
+            with self.lock:
+                self._apply_edit_overrides(requeue=False)
+                self.retrain()
 
     # Model
 
     def retrain_if_changed(self) -> None:
         if self.store.refresh():
-            self.workspace = load_workspace(self.workspace.root, self.models, self.grouping_model)
+            self._base_workspace = load_workspace(
+                self.workspace.root, self.models, self.grouping_model
+            )
+            self._apply_edit_overrides()
         if self._trained_revision != self.store.revision:
             self.retrain()
 
@@ -292,12 +399,16 @@ class WorkspaceService:
         if clip is None:
             raise ValueError(say(f"找不到片段：{clip_id}", f"clip not found: {clip_id}"))
         if reset:
+            old_bounds = self.clip_bounds(clip)
             was_trained = self._trained_revision == self.store.revision
             self.store.set_clip_edit(clip_id, None, None, None)
-            if was_trained:
-                self._trained_revision = self.store.revision
             self.playback.invalidate(clip_id)
-            return {"clip": self.view(clip), "state": self.summary()}
+            if self.clip_bounds(clip) != old_bounds:
+                self._apply_edit_overrides()
+                self.retrain()
+            elif was_trained:
+                self._trained_revision = self.store.revision
+            return {"clip": self.view(self.workspace.by_id[clip_id]), "state": self.summary()}
         existing = self.store.edits.get(clip_id) or {"start": None, "end": None, "text": None}
         cur_start, cur_end = self.clip_bounds(clip)
         eff_start = cur_start if start is None else round(float(start), 3)
@@ -344,10 +455,13 @@ class WorkspaceService:
                 save_text = cleaned
         was_trained = self._trained_revision == self.store.revision
         self.store.set_clip_edit(clip_id, save_start, save_end, save_text)
-        if was_trained:
-            self._trained_revision = self.store.revision
         self.playback.invalidate(clip_id)
-        return {"clip": self.view(clip), "state": self.summary()}
+        if self.clip_bounds(clip) != (cur_start, cur_end):
+            self._apply_edit_overrides()
+            self.retrain()
+        elif was_trained:
+            self._trained_revision = self.store.revision
+        return {"clip": self.view(self.workspace.by_id[clip_id]), "state": self.summary()}
 
     def _raw_text_of(self, clip: Clip, tag: str | None) -> tuple[str, str | None]:
         """Unedited spoken text from the subtitles, ignoring any manual override."""
@@ -587,9 +701,13 @@ class WorkspaceService:
             batch = batch_maker()
             if batch is None:
                 return {"batch": None, "updated": [], "ripple": 0, "state": self.summary()}
+            edited = False
             for change in batch["changes"]:
                 if "edit" in change:
                     self.playback.invalidate(change["clip"])
+                    edited = True
+            if edited:
+                self._apply_edit_overrides()
             self.retrain()
             after = self._snapshot()
             touched = {c["clip"] for c in batch["changes"]}
@@ -604,20 +722,30 @@ class WorkspaceService:
 
     # Groups view
 
-    def groups(self, episode: str | None) -> list[dict[str, Any]]:
+    def groups(self, episode: str | None, include_other: bool = False) -> list[dict[str, Any]]:
         from sklearn.cluster import AgglomerativeClustering
 
         # Only lines still to do, as in "Only to do" in Scenes: not labeled, not skipped, with a
         # voiceprint, not a guess the machine is confident about, and without the "maybe low
-        # quality" hint.
-        pool = [
-            c
-            for c in self.workspace.clips
-            if (episode is None or c.episode == episode)
-            and c.row is not None
-            and self.status(c) in ("review", "unlabeled")
-            and self.low.get(c.id, 0.0) < quality.HINT
-        ]
+        # quality" hint. When `include_other` is set, unconfirmed lines confidently guessed as
+        # "other" are grouped too so a new character introduced in a later episode can still be
+        # discovered and named as a group.
+        def in_pool(clip: Clip) -> bool:
+            if (episode is not None and clip.episode != episode) or clip.row is None:
+                return False
+            if self.low.get(clip.id, 0.0) >= quality.HINT:
+                return False
+            st = self.status(clip)
+            if st in ("review", "unlabeled"):
+                return True
+            return (
+                include_other
+                and st == "auto"
+                and clip.row in self.guesses
+                and self.guesses[clip.row].names[0] == OTHER
+            )
+
+        pool = [c for c in self.workspace.clips if in_pool(c)]
         if len(pool) < 2:
             return []
         vectors = self.workspace.grouping[[c.row for c in pool]]
@@ -653,6 +781,60 @@ class WorkspaceService:
         result.sort(key=lambda g: -len(g["clips"]))
         return result
 
+    def _waiting_maybe(self, role: str) -> list[dict[str, Any]]:
+        """Voiceprint-similarity candidates for a target character who has fewer than
+        `MIN_GUESS_LABELS` confirmed lines (so the classifier is not guessing them yet). Clean
+        candidates come first, each ordered by cosine similarity to the character's confirmed
+        lines."""
+        import numpy as np
+
+        if len(self.workspace.features) == 0:
+            return []
+        clean_pos = [
+            c.row
+            for c in self.workspace.clips
+            if c.row is not None
+            and self.store.labels.get(c.id) == role
+            and c.id not in self.store.unusable
+        ]
+        pos = clean_pos or [
+            c.row
+            for c in self.workspace.clips
+            if c.row is not None and self.store.labels.get(c.id) == role
+        ]
+        if not pos:
+            return []
+        centroid = self.workspace.features[pos].mean(axis=0)
+        norm = float(np.linalg.norm(centroid))
+        if norm > 0:
+            centroid = centroid / norm
+        sims = self.workspace.features @ centroid
+        candidates: list[tuple[bool, float, Clip]] = []
+        for clip in self.workspace.clips:
+            if clip.row is None:
+                continue
+            label = self.store.labels.get(clip.id)
+            if label == role or role in self.store.rejects.get(clip.id, ()):
+                continue
+            if (label is None and clip.skipped) or label == IGNORED:
+                continue
+            unchecked = label is None or (
+                label == OTHER and role not in self.store.against.get(clip.id, ())
+            )
+            if not unchecked:
+                continue
+            hinted = self.low.get(clip.id, 0.0) >= quality.HINT
+            candidates.append((hinted, -float(sims[clip.row]), clip))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        return [
+            {
+                **self.view(c),
+                "maybe": True,
+                "maybe_similarity": round(max(0.0, -neg_sim), 3),
+            }
+            for _, neg_sim, c in candidates[:MAYBE_LIMIT]
+        ]
+
     def role_clips(self, role: str, only_maybe: bool = False) -> list[dict[str, Any]]:
         """Characters view: clips confirmed for this character, clips the machine assigned to
         them (skipped ones included), and the "possibly missed" clips (`maybe`).
@@ -660,7 +842,9 @@ class WorkspaceService:
         Possibly missed clips are ones the machine did not assign to them, but whose chance of being
         them is not low. These are clips not labeled yet, and clips labeled "other" while that
         character was not yet a target character. After a new target character is added, the
-        earlier "other" labels are checked again from here.
+        earlier "other" labels are checked again from here. When a target character does not yet
+        have enough confirmed lines for the classifier to guess them, candidates are ranked by
+        voiceprint similarity to their confirmed lines instead.
         "Other" has no possibly-missed list. A clip the machine did not give to "other" was given to
         some target character, and it is checked within that character.
         Confirmed "other" clips are sorted starting from the ones closest to a target character,
@@ -669,6 +853,9 @@ class WorkspaceService:
         With `only_maybe`, only the possibly missed clips: after each change the web app fetches
         them again, so updating the list can add and take out the ones that changed.
         """
+        waiting = role != OTHER and role in self.trained.get("waiting", {})
+        if only_maybe and waiting:
+            return self._waiting_maybe(role)
         mine: list[Clip] = []
         maybe: list[tuple[float, Clip]] = []
         for clip in self.workspace.clips:
@@ -690,10 +877,13 @@ class WorkspaceService:
             )
             if label is None and guess.names[0] == role:
                 mine.append(clip)
-            elif role != OTHER and unchecked and guess.p(role) >= MAYBE_FLOOR:
+            elif not waiting and role != OTHER and unchecked and guess.p(role) >= MAYBE_FLOOR:
                 maybe.append((guess.p(role), clip))
-        maybe.sort(key=lambda pair: -pair[0])
-        missed = [{**self.view(c), "maybe": True} for _, c in maybe[:MAYBE_LIMIT]]
+        if waiting:
+            missed = self._waiting_maybe(role)
+        else:
+            maybe.sort(key=lambda pair: -pair[0])
+            missed = [{**self.view(c), "maybe": True} for _, c in maybe[:MAYBE_LIMIT]]
         if only_maybe:
             return missed
         views = [self.view(c) for c in mine]
@@ -729,6 +919,12 @@ class WorkspaceService:
         self.playback.want_copy(name)
 
     def close(self) -> None:
+        with self._reembed_cond:
+            self._reembed_stop = True
+            proc = self._reembed_proc
+            self._reembed_cond.notify_all()
+        if proc is not None:
+            proc.terminate()
         self.playback.close()
         if self.adding.status()["state"] == "running":
             self.adding.stop()
@@ -794,11 +990,11 @@ class WorkspaceService:
         """Capture exactly which clips and text to export before the slow file writes."""
         if form not in ("gpt-sovits", "folder"):
             raise ValueError(say("不认识的导出格式", "unknown export format"))
-        if out.exists() and any(out.iterdir()):
+        if out.exists() and (not out.is_dir() or any(out.iterdir())):
             raise ValueError(
                 say(
-                    f"{out} 已存在且不是空的，换一个目录",
-                    f"{out} already exists and is not empty. Pick another folder",
+                    f"{out} 已存在且不是空目录，换一个目录",
+                    f"{out} already exists and is not an empty folder. Pick another folder",
                 )
             )
         assigned: dict[str, list[Clip]] = {name: [] for name in roles}

@@ -14,6 +14,7 @@ import {
   lowTip,
   maybeListOf,
   maybeLowTip,
+  needsRecheck,
   optionalTip,
   OTHER,
   pendingOf,
@@ -36,12 +37,28 @@ import { TODO_COUNT } from "../looks";
 
 /* ───────────── Characters view: check the machine's calls per character ───────────── */
 
+/* Confirmed clean length: what direct export includes (low quality is always left out). */
+const cleanSeconds = (info: RoleCounts) =>
+  Math.max(0, Math.round((info.seconds - info.low_seconds) * 10) / 10);
+
 /* The numbers on the right of a character row: lines confirmed, lines the machine gave them, and below,
-   the total length of the confirmed lines. */
-function Counts({ info }: { info: RoleCounts }) {
+   the total length of the confirmed clean lines ready to export (or all confirmed lines for "Not a target"). */
+function Counts({
+  info,
+  waiting,
+  minLabels,
+  other = false,
+}: {
+  info: RoleCounts;
+  waiting?: { lines: number; others: number };
+  minLabels?: number;
+  other?: boolean;
+}) {
+  const needs = waiting && minLabels && waiting.lines < minLabels;
+  const shownSeconds = other ? info.seconds : cleanSeconds(info);
   return (
     <span className="text-right text-[11px] text-muted-foreground tabular-nums">
-      {info.confirmed}
+      {needs ? `${waiting.lines}/${minLabels}` : info.confirmed}
       {info.to_check ? (
         <>
           {" "}
@@ -53,8 +70,17 @@ function Counts({ info }: { info: RoleCounts }) {
       {info.seconds > 0 && (
         <>
           <br />
-          <Tip text={tr("已确认片段累计时长", "Total length of confirmed lines")}>
-            <span>{howLong(info.seconds)}</span>
+          <Tip
+            text={
+              other
+                ? tr("已确认片段累计时长", "Total length of confirmed lines")
+                : tr(
+                    "可直接导出的已确认干净片段时长（不含质量低）",
+                    "Length of confirmed clean lines ready to export (excluding low quality)",
+                  )
+            }
+          >
+            <span>{howLong(shownSeconds)}</span>
           </Tip>
         </>
       )}
@@ -110,6 +136,8 @@ interface RoleViewProps {
   flashes: Set<string>;
   playing: boolean;
   setPlaying: (on: boolean) => void;
+  /* IDs still in the server's newest Maybe missed list since the last update; null before any change. */
+  missedNextIds?: Set<string> | null;
 }
 
 export function RoleView({
@@ -133,9 +161,13 @@ export function RoleView({
   flashes,
   playing,
   setPlaying,
+  missedNextIds,
 }: RoleViewProps) {
   const list = state.roles;
   const other = role === OTHER;
+  const minLabels = state.model.min_labels ?? 0;
+  const waitingMap = state.model.waiting ?? {};
+  const waitingInfo = !other && role ? waitingMap[role] : undefined;
   /* "Not a target" has no entry of its own, so it gets an empty one. */
   const current: Partial<Role> | undefined = other ? {} : role ? roles[role] : undefined;
   const info: RoleCounts | undefined = other ? state.other : list.find((r) => r.name === role);
@@ -353,12 +385,17 @@ export function RoleView({
           <Tip
             key={r.name}
             text={
-              r.target
-                ? ""
-                : tr(
+              !r.target
+                ? tr(
                     "非目标角色：模型不再预测此角色，已有标注仍保留",
                     "Not a target character: the machine no longer guesses them, their labels stay",
                   )
+                : waitingMap[r.name] && waitingMap[r.name].lines < minLabels
+                  ? tr(
+                      `已确认 ${waitingMap[r.name].lines}/${minLabels} 句；确认满 ${minLabels} 句后开始预测，点开可查看按声纹找出的相似台词`,
+                      `${waitingMap[r.name].lines}/${minLabels} confirmed; guessing starts at ${minLabels}. Open to see similar-sounding lines found by voiceprint`,
+                    )
+                  : ""
             }
           >
             <div className={cn(ITEM, r.name === role && ITEM_ON)} onClick={() => setRole(r.name)}>
@@ -368,7 +405,7 @@ export function RoleView({
                 name={r.name}
                 className={cn(!r.target && "text-muted-foreground")}
               />
-              <Counts info={r} />
+              <Counts info={r} waiting={waitingMap[r.name]} minLabels={minLabels} />
             </div>
           </Tip>
         ))}
@@ -377,7 +414,7 @@ export function RoleView({
           <div className={cn(ITEM, other && ITEM_ON)} onClick={() => setRole(OTHER)}>
             <Avatar blank={true} size="md" />
             <span>{labelText[OTHER]}</span>
-            <Counts info={state.other} />
+            <Counts info={state.other} other={true} />
           </div>
         </Tip>
       </div>
@@ -386,8 +423,8 @@ export function RoleView({
           <Empty title={tr("选一个角色", "Pick a character")}>
             <p>
               {tr(
-                "左侧上方为目标角色（即要收集的角色）；其余角色统一标为「不是目标」。灰色数字为已确认条数，橙色为模型归属但未确认的条数，下方显示已确认片段累计时长。",
-                'At the top left are the target characters, the people you want to collect; everyone else is labeled "Not a target". The gray number is lines confirmed, the orange one is lines the machine gave them that no one has confirmed yet, and below is the total length of the confirmed lines.',
+                "左侧上方为目标角色（即要收集的角色）；其余角色统一标为「不是目标」。灰色数字为已确认条数，橙色为模型归属但未确认的条数，下方显示可直接导出的已确认干净片段时长（不含质量低）。",
+                'At the top left are the target characters, the people you want to collect; everyone else is labeled "Not a target". The gray number is lines confirmed, the orange one is lines the machine gave them that no one has confirmed yet, and below is the length of confirmed clean lines ready to export (excluding low quality).',
               )}
             </p>
           </Empty>
@@ -430,16 +467,23 @@ export function RoleView({
                     </h2>
                     {/* How many lines each part holds is in the tick boxes below; here only how long. */}
                     <div className="text-xs text-muted-foreground">
-                      {info && info.seconds > 0
+                      {!info || info.seconds <= 0
+                        ? tr("暂无已确认片段", "No confirmed lines yet")
+                        : other
+                          ? tr(
+                              `已确认片段共 ${howLong(info.seconds)}`,
+                              `${howLong(info.seconds)} of confirmed lines`,
+                            )
+                          : cleanSeconds(info) > 0
+                            ? tr(
+                                `已确认干净片段共 ${howLong(cleanSeconds(info))}`,
+                                `${howLong(cleanSeconds(info))} of confirmed clean lines`,
+                              )
+                            : tr("暂无干净片段", "No clean lines yet")}
+                      {!other && info && info.low_seconds > 0
                         ? tr(
-                            `已确认片段共 ${howLong(info.seconds)}`,
-                            `${howLong(info.seconds)} of confirmed lines`,
-                          )
-                        : tr("暂无已确认片段", "No confirmed lines yet")}
-                      {info && info.low_seconds > 0
-                        ? tr(
-                            `，其中质量低 ${howLong(info.low_seconds)}`,
-                            `, ${howLong(info.low_seconds)} of it low quality`,
+                            `，另有质量低 ${howLong(info.low_seconds)}`,
+                            `, plus ${howLong(info.low_seconds)} low quality`,
                           )
                         : ""}
                       {other || current.target
@@ -505,6 +549,31 @@ export function RoleView({
               </div>
               {/* One slim bar: what the list is, the how-to in its hint, and the buttons that work on these lines. The
                 buttons go under the text when there is not room for both side by side. */}
+              {waitingInfo && pending.length === 0 && (
+                <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-muted/50 py-1.5 pr-1.5 pl-3">
+                  <span className="min-w-0 flex-[1_1_14rem] text-[13px]">
+                    {waitingInfo.lines < minLabels
+                      ? allMaybe.length > 0
+                        ? tr(
+                            `模型尚未开始预测 ${role}（已确认 ${waitingInfo.lines}/${minLabels} 句）。已按声纹相似度找出 ${allMaybe.length} 句最像的台词，标满 ${minLabels} 句后即开始自动预测。`,
+                            `The machine is not guessing ${role} yet (${waitingInfo.lines}/${minLabels} confirmed). Found ${lines(allMaybe.length)} with the closest voiceprint; guessing starts at ${minLabels}.`,
+                          )
+                        : tr(
+                            `模型尚未开始预测 ${role}（已确认 ${waitingInfo.lines}/${minLabels} 句）。先在分组或场景页确认至少 1 句，这里就会按声纹相似度列出该角色的其他台词。`,
+                            `The machine is not guessing ${role} yet (${waitingInfo.lines}/${minLabels} confirmed). Confirm at least 1 line in Groups or Scenes and similar-sounding lines will appear here.`,
+                          )
+                      : tr(
+                          `模型还需要听过别人的声音才能开始预测 ${role}：先将不是目标角色的台词按 Q 标为「不是目标」。`,
+                          `The machine needs at least one "Not a target" label (Q) before it starts guessing ${role}.`,
+                        )}
+                  </span>
+                  {allMaybe.length > 0 && !parts.has("maybe") && (
+                    <Button size="sm" onClick={() => setParts(new Set([...parts, "maybe"]))}>
+                      {tr(`查看最像的 ${allMaybe.length} 句`, `Show ${allMaybe.length} closest`)}
+                    </Button>
+                  )}
+                </div>
+              )}
               {pending.length > 0 && (
                 <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5 rounded-lg border bg-muted/50 py-1.5 pr-1.5 pl-3">
                   <Tip
@@ -565,20 +634,46 @@ export function RoleView({
                         showEpisode
                         follow={false}
                         maybeOf={item.maybeOf}
+                        recheck={
+                          !!item.maybeOf &&
+                          needsRecheck(live[item.clip.id] ?? item.clip, missedNextIds)
+                        }
                         showTarget={item.showTarget}
                       />
                     ) : item.kind === "maybe" ? (
                       <Tip
-                        text={tr(
-                          `百分比表示模型预测该片段属于 ${role} 的概率。新增目标角色时，先前标为「不是目标」的片段也会列在此处。`,
-                          `The percentage is the machine's chance that the line is ${role}. Right after you make someone a target, lines labeled "Not a target" before are listed here too.`,
-                        )}
+                        text={
+                          waitingInfo
+                            ? waitingInfo.lines < minLabels
+                              ? tr(
+                                  `尚未满 ${minLabels} 句，以下按声纹与 ${role} 已确认台词的相似度从高到低排列；标满 ${minLabels} 句后模型会自动开始预测。`,
+                                  `Ranked by voiceprint similarity to ${role}'s confirmed lines; once ${minLabels} lines are confirmed, the machine starts guessing them.`,
+                                )
+                              : tr(
+                                  `以下按声纹与 ${role} 已确认台词的相似度从高到低排列；标注至少 1 句「不是目标」后模型会自动开始预测。`,
+                                  `Ranked by voiceprint similarity to ${role}'s confirmed lines; once at least one "Not a target" line is labeled, the machine starts guessing them.`,
+                                )
+                            : tr(
+                                `百分比表示模型预测该片段属于 ${role} 的概率。新增目标角色时，先前标为「不是目标」的片段也会列在此处。`,
+                                `The percentage is the machine's chance that the line is ${role}. Right after you make someone a target, lines labeled "Not a target" before are listed here too.`,
+                              )
+                        }
                       >
                         <div className={SECTION_TITLE}>
-                          {tr(
-                            `可能漏掉：模型未归属给 ${role}，但有可能属于该角色，按概率从高到低排列`,
-                            `Maybe missed: the machine didn't give these to ${role} but they might be them, most likely first`,
-                          )}
+                          {waitingInfo
+                            ? waitingInfo.lines < minLabels
+                              ? tr(
+                                  `按声纹找出的相似台词：${role} 尚未满 ${minLabels} 句，按与已确认台词的相似度从高到低排列`,
+                                  `Similar voices: ${role} needs ${minLabels} confirmed lines before guessing starts, most similar first`,
+                                )
+                              : tr(
+                                  `按声纹找出的相似台词：待标注「不是目标」后开始预测，按与已确认台词的相似度从高到低排列`,
+                                  `Similar voices: label at least one "Not a target" line to start guessing, most similar first`,
+                                )
+                            : tr(
+                                `可能漏掉：模型未归属给 ${role}，但有可能属于该角色，按概率从高到低排列`,
+                                `Maybe missed: the machine didn't give these to ${role} but they might be them, most likely first`,
+                              )}
                         </div>
                       </Tip>
                     ) : item.kind === "aside" ? (

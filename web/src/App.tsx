@@ -2,6 +2,7 @@ import { useWorkspaceSync } from "./useWorkspaceSync";
 import { MutationQueue } from "./mutationQueue";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ApiError,
   call,
   command,
   media,
@@ -27,6 +28,7 @@ import {
   roleOrder,
   rolePartOf,
   missedChanges,
+  needsRecheck,
   withMissed,
   type LabelText,
   type Part,
@@ -82,7 +84,7 @@ const typing = (el: EventTarget | null) => {
     el.isContentEditable ||
     el.tagName === "SELECT" ||
     el.tagName === "TEXTAREA" ||
-    !!el.closest("[role=menu], [role=dialog]") ||
+    !!el.closest("[role=menu], [role=dialog], [data-slot=popover-content]") ||
     (el instanceof HTMLInputElement && !["checkbox", "radio", "button", "range"].includes(el.type))
   );
 };
@@ -173,6 +175,7 @@ export function App() {
   viewNow.current = view;
   const [groups, setGroups] = useState<KeyedGroup[]>([]);
   const [groupsLoading, setGroupsLoading] = useState(false);
+  const [groupIncludeOther, setGroupIncludeOther] = useState(false);
   /* The ticked lines in Groups, per group. Kept here because the keys label them too. Like focusNow, the newest
      ticks are kept in a ref as well, so a second quick key press doesn't label the same lines again. */
   const [picked, setPickedState] = useState<Picked>({});
@@ -345,6 +348,13 @@ export function App() {
     [],
   );
 
+  const acceptState = useCallback((next: Summary) => {
+    if (next.revision >= (revisionNow.current ?? -1)) {
+      revisionNow.current = next.revision;
+      setState(next);
+    }
+  }, []);
+
   /* Switch the page language. The overview is fetched again because it holds a few messages from the server,
      such as why an episode was not loaded. */
   const switchLanguage = () => pickLanguage(currentLanguage() === "en" ? "zh" : "en");
@@ -352,14 +362,14 @@ export function App() {
     setLanguage(next);
     setLanguageState(next);
     call<Summary>("/api/state")
-      .then(setState)
+      .then(acceptState)
       .catch(() => {});
   };
 
   useEffect(() => {
     call<Summary>("/api/state")
       .then((s) => {
-        setState(s);
+        acceptState(s);
         const ep = saved.get("ep");
         if (s.episodes.length)
           setEpisode(ep && s.episodes.some((e) => e.name === ep) ? ep : s.episodes[0].name);
@@ -370,7 +380,7 @@ export function App() {
         else if (!s.roles.some((r) => r.confirmed > 0)) setView("groups");
       })
       .catch((e: Error) => setError(e.message));
-  }, []);
+  }, [acceptState]);
 
   /* Follow an episode being added. When it ends, the overview is fetched again, since the server has reloaded the
      workspace with the new episode. */
@@ -385,14 +395,24 @@ export function App() {
     addingState === "running" || !!adding?.queue?.some((q) => q.state === "waiting");
   useEffect(() => {
     if (!following) return;
-    const timer = setInterval(
-      () =>
-        call<Adding>("/api/add")
-          .then(setAdding)
-          .catch(() => {}),
-      1500,
-    );
-    return () => clearInterval(timer);
+    let inFlight = false;
+    let active = true;
+    const timer = setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      call<Adding>("/api/add")
+        .then((next) => {
+          if (active) setAdding(next);
+        })
+        .catch(() => {})
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1500);
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   }, [following]);
   /* However it ended (done, failed, or stopped from the dialog), fetch the overview again: a new episode, or one
      left unfinished, shows up only then. */
@@ -408,7 +428,7 @@ export function App() {
     episodeBefore.current = addingEpisode;
     if (before === "running" && addingState === "running" && previous !== addingEpisode) {
       call<Summary>("/api/state")
-        .then(setState)
+        .then(acceptState)
         .catch(() => {});
       const ended = adding?.queue?.find((q) => q.episode === previous)?.state;
       if (ended === "done") showToast(tr(`${previous} 导入完成`, `${previous} is added`));
@@ -424,7 +444,7 @@ export function App() {
     }
     if (before !== "running" || addingState === "running" || !adding) return;
     call<Summary>("/api/state")
-      .then(setState)
+      .then(acceptState)
       .catch(() => {});
     if (addingState === "done")
       showToast(tr(`${adding.episode} 导入完成`, `${adding.episode} is added`));
@@ -500,14 +520,15 @@ export function App() {
       setGroupsLoading(true);
       let found: KeyedGroup[];
       try {
-        found = (await get<Group[]>(`/api/groups?episode=${encodeURIComponent(episode)}`)).map(
-          (g, i) => ({ ...g, key: i }),
-        );
+        const extra = groupIncludeOther ? "&include_other=true" : "";
+        found = (
+          await get<Group[]>(`/api/groups?episode=${encodeURIComponent(episode)}${extra}`)
+        ).map((g, i) => ({ ...g, key: i }));
       } finally {
         if (seq === loadSeq.current) setGroupsLoading(false);
       }
       setGroups(found);
-      setListFor(`groups|${episode}`);
+      setListFor(`groups|${episode}|${groupIncludeOther ? 1 : 0}`);
       setPicked({});
       setClips(found.flatMap((g) => g.clips));
       setPlaced({});
@@ -517,7 +538,7 @@ export function App() {
         found.some((g) => g.clips.some((c) => c.id === f)) ? f : found[0]?.clips[0]?.id,
       );
     }
-  }, [view, episode, role, hasState, setFocus, setPicked]);
+  }, [view, episode, role, hasState, groupIncludeOther, setFocus, setPicked]);
   const reload = () =>
     load().catch((e: Error) => {
       if (e !== STALE) showToast(e.message, true);
@@ -713,7 +734,9 @@ export function App() {
     if (at < 0) return;
     const next = order.slice(at + 1, at + 4).map((id) => byId[id]);
     if (!whole && currentEpisodeInfo?.video) warm(next, "video", context);
-    if (!whole && (!currentEpisodeInfo?.video || sound === "vocals")) warm(next, "audio", context);
+    /* EpisodePlayer still plays each line's own WAV cut for vocals even when the whole-episode video copy
+       is ready, so keep warming the next few audio cuts ahead of time. */
+    if (!currentEpisodeInfo?.video || sound === "vocals") warm(next, "audio", context);
     /* The server makes the episode's whole copy in the background, and until it is ready first cuts the clips
        within a minute of this line, then on to the end of the episode. The answer says when the copy is ready.
        While J/K is held down to flip fast, only the line you stop on is sent. */
@@ -811,7 +834,9 @@ export function App() {
         const next = updated[c.id];
         if (!next) return c;
         if (!byHand.has(c.id)) old[c.id] = c;
-        return c.maybe && next.label !== roleNow.current ? { ...next, maybe: true } : next;
+        return c.maybe && next.label !== roleNow.current
+          ? { ...next, maybe: true, maybe_similarity: c.maybe_similarity }
+          : next;
       });
       /* A line changed by machine keeps the place it had when the list was laid out; one you changed moves. Both
          updates give the same result when run twice, as React may do. */
@@ -887,21 +912,27 @@ export function App() {
   /* Lines with a label change still on its way, and how many changes each has queued. */
   const send = (
     url: string,
-    body: { clips?: string[] } & Record<string, unknown>,
+    body: { clips?: string[]; changes?: { clip: string }[] } & Record<string, unknown>,
     label: string,
     onFail?: () => void,
   ): Promise<ChangeResult | null> => {
-    const ids = body.clips || [];
+    const ids = body.clips ?? body.changes?.map((c) => c.clip) ?? [];
     const requestId = crypto.randomUUID();
     return mutations.enqueue(ids, async () => {
       try {
         const name = url.split("/").pop() ?? "";
-        const result = await command<ChangeResult>(
-          name === "roles" ? "role" : name,
-          body,
-          revisionNow.current,
-          requestId,
-        );
+        const op = name === "roles" ? "role" : name;
+        let result: ChangeResult;
+        try {
+          result = await command<ChangeResult>(op, body, revisionNow.current, requestId);
+        } catch (err) {
+          /* A background episode import bumps the workspace revision while the user is labeling; refresh once and
+             retry non-undo changes so the key press is never lost. */
+          if (!(err instanceof ApiError && err.status === 409 && op !== "undo")) throw err;
+          const fresh = await call<Summary>("/api/state");
+          acceptState(fresh);
+          result = await command<ChangeResult>(op, body, fresh.revision, requestId);
+        }
         /* In Characters, the newest Maybe missed list comes with the answer, so the list waits for one update. */
         const open = roleNow.current;
         const missed =
@@ -937,13 +968,23 @@ export function App() {
         ? tr(`${targets.length} 句已标为 ${what}`, `${lines(targets.length)} labeled ${what}`)
         : tr(`已标为 ${what}`, `Labeled ${what}`);
     send("/api/label", { clips: targets, label: name, unusable: low }, label, () => setFocus(from));
-    if (view === "groups") setFocus(nextUnlabeled(targets));
-    else if (targets.length === 1) advance(from);
+    if (view === "groups") {
+      const next = nextUnlabeled(targets);
+      if (next) setFocus(next);
+    } else if (targets.length === 1) advance(from);
   };
+  const missedNextIds = useMemo(
+    () => (missedNext ? new Set(missedNext.map((c) => c.id)) : null),
+    [missedNext],
+  );
   const accept = () => {
     const clip = now();
     if (!clip) return;
     if (clip.label) {
+      if (needsRecheck(clip, missedNextIds)) {
+        assign(OTHER);
+        return;
+      }
       move(1);
       return;
     }
@@ -967,16 +1008,35 @@ export function App() {
     }
     goBack(await send("/api/undo", {}, tr("已撤销", "Undone")));
   };
+  const orderNow = useRef(order);
+  const groupIdsNow = useRef(groupIds);
+  const reloadNow = useRef(reload);
+  useEffect(() => {
+    orderNow.current = order;
+    groupIdsNow.current = groupIds;
+    reloadNow.current = reload;
+  });
+
   /* Take back chosen steps from the history list. */
-  const revert = async (batches: number[], what: string) =>
-    goBack(await send("/api/revert", { batches }, what));
+  const revert = async (batches: number[], what: string) => {
+    const result = await send("/api/revert", { batches }, what);
+    goBack(result);
+    return result !== null;
+  };
   /* `updated` lists the lines undone first, then the ones whose guess changed along with them. */
   const goBack = (result: ChangeResult | null) => {
+    const list = viewNow.current === "groups" ? groupIdsNow.current : orderNow.current;
     const back = result?.updated
       .slice(0, result.updated.length - result.ripple)
       .map((c) => c.id)
-      .filter((id) => order.includes(id) || groupIds.includes(id));
-    if (back?.length) setFocus(back.sort((a, b) => order.indexOf(a) - order.indexOf(b))[0]);
+      .filter((id) => list.includes(id) || orderNow.current.includes(id));
+    if (back?.length) {
+      const rank = (id: string) => {
+        const i = list.indexOf(id);
+        return i === -1 ? Number.MAX_SAFE_INTEGER : i;
+      };
+      setFocus(back.sort((a, b) => rank(a) - rank(b))[0]);
+    }
   };
 
   const playRef = async (name: string) => {
@@ -1022,6 +1082,8 @@ export function App() {
         roleParts.has(rolePartOf(c, role) as RolePart),
     );
     if (!pending.length) return;
+    const startView = viewNow.current;
+    const startRole = roleNow.current;
     const changes = pending.map((c) => ({ clip: c.id, label: role }));
     const result = await send(
       "/api/changes",
@@ -1033,7 +1095,7 @@ export function App() {
     );
     if (result) {
       setPlaying(false);
-      reload();
+      if (viewNow.current === startView && roleNow.current === startRole) reloadNow.current();
     }
   };
   const renameRole = async (typed: string) => {
@@ -1065,11 +1127,13 @@ export function App() {
           `${role} is no longer a target character; their labels stay`,
         )
       : tr(`${role} 设为目标角色了`, `${role} is now a target character`);
+    const startView = viewNow.current;
+    const startRole = roleNow.current;
     /* Target settings don't change labels, so the server records no batch and the page shows the message itself. */
     const result = await send("/api/roles", { name: role, target: !info.target }, message);
     if (result) {
       showToast(message);
-      reload();
+      if (viewNow.current === startView && roleNow.current === startRole) reloadNow.current();
     }
   };
   /* Cropping an avatar uses the video playing on the stage. `then` runs after cropping or cancelling, for example
@@ -1249,7 +1313,10 @@ export function App() {
       }
       if (typing(e.target) || (e.ctrlKey && e.key !== "z") || e.metaKey || e.altKey) return;
       const onInteractive =
-        e.target instanceof HTMLElement && !!e.target.closest("button, a, [role=button]");
+        e.target instanceof HTMLElement &&
+        !!e.target.closest(
+          "button, a, [role=button], [role=checkbox], [role=slider], input[type=checkbox]",
+        );
       const k = e.key.toLowerCase();
       /* Holding a key down repeats only moving between lines; a held Enter, digit or Z would label or undo a
          whole run of lines. */
@@ -1525,8 +1592,22 @@ export function App() {
               revisionNow.current = nextState.revision;
               setState(nextState);
               setClips((list) =>
-                list.map((c) => (c.id === updatedClip.id ? { ...updatedClip, maybe: c.maybe } : c)),
+                list.map((c) =>
+                  c.id === updatedClip.id
+                    ? { ...updatedClip, maybe: c.maybe, maybe_similarity: c.maybe_similarity }
+                    : c,
+                ),
               );
+              setPlaced((prev) => {
+                if (!(updatedClip.id in prev)) return prev;
+                const next = { ...prev };
+                next[updatedClip.id] = {
+                  ...updatedClip,
+                  maybe: prev[updatedClip.id].maybe,
+                  maybe_similarity: prev[updatedClip.id].maybe_similarity,
+                };
+                return next;
+              });
               setGroups((gs) =>
                 gs.map((g) => {
                   const nextClips = g.clips.map((c) => (c.id === updatedClip.id ? updatedClip : c));
@@ -1550,6 +1631,15 @@ export function App() {
             dock={dock}
             waiting={state.model.waiting ?? {}}
             minLabels={state.model.min_labels ?? 0}
+            recheckRole={
+              view === "roles" &&
+              current &&
+              role &&
+              role !== OTHER &&
+              needsRecheck(current, missedNextIds)
+                ? role
+                : undefined
+            }
           />
         )}
         {showStage && <Divider width={fitStage(stageWidth)} setWidth={setStageWidth} />}
@@ -1599,11 +1689,12 @@ export function App() {
               canCrop={!!current && !!currentEpisodeInfo?.video}
               playing={playing}
               setPlaying={setPlaying}
+              missedNextIds={missedNextIds}
             />
           )}
           {view === "groups" && (
             <GroupsView
-              key={episode}
+              key={`${episode}-${groupIncludeOther ? 1 : 0}`}
               groups={groups}
               loading={groupsLoading}
               roles={roles}
@@ -1615,6 +1706,8 @@ export function App() {
               episode={episode}
               progress={progress}
               work={work}
+              includeOther={groupIncludeOther}
+              onIncludeOther={setGroupIncludeOther}
               onGo={setView}
             />
           )}

@@ -183,7 +183,7 @@ def free_export_folder(root: Path) -> Path:
     workspace, or <today>-2 and so on when that one already holds an export."""
     base = root.resolve() / "exports" / time.strftime("%Y-%m-%d")
     folder, number = base, 1
-    while folder.exists() and any(folder.iterdir()):
+    while folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
         number += 1
         folder = base.with_name(f"{base.name}-{number}")
     return folder

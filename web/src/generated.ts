@@ -34,6 +34,7 @@ export type Clip = {
   familiar: boolean | null;
   status: "confirmed" | "auto" | "review" | "unlabeled" | "skipped" | "ignored" | "likely_low";
   maybe?: boolean;
+  maybe_similarity?: number | null;
   spoken: string;
   spoken_problem: string | null;
   role: string | null;

@@ -106,6 +106,19 @@ class Trained:
     weights: Weights | None = None
 
 
+def _role_threshold(features: Any, rows: list[int]) -> float | None:
+    """Per-character familiarity bar: the `FAMILIAR_QUANTILE` percentile of each confirmed clip's
+    highest similarity to the other confirmed clips of the same character."""
+    import numpy as np
+
+    if len(rows) < MIN_FAMILIAR_LABELS:
+        return None
+    labeled = features[rows]
+    similarity = labeled @ labeled.T
+    np.fill_diagonal(similarity, -np.inf)
+    return float(np.quantile(similarity.max(axis=1), FAMILIAR_QUANTILE))
+
+
 def familiar_threshold(features: Any, rows: list[int], names: list[str]) -> float | None:
     """For each confirmed clip, its highest similarity to the other confirmed clips of the same
     character. Then take a low-end percentile of those values."""
@@ -274,12 +287,18 @@ def train_and_predict(
     chances /= chances.sum(axis=1, keepdims=True)
 
     # Similarity of each row to the most similar confirmed clip of each guessed target. A confirmed
-    # clip is not compared with itself.
+    # clip is not compared with itself. Each target with enough confirmed clips gets its own bar so
+    # an expressive character and a steady one do not skew each other; smaller targets fall back to
+    # the pooled bar.
     nearest = np.full((len(features), len(guessed)), -1.0)
+    per_target: dict[str, float] = {}
     for k, target in enumerate(guessed):
         similarity = features @ features[positives[target]].T
         similarity[positives[target], np.arange(len(positives[target]))] = -np.inf
         nearest[:, k] = np.maximum(similarity.max(axis=1), -1.0)
+        bar = _role_threshold(features, positives[target])
+        if bar is not None:
+            per_target[target] = bar
 
     guesses = {}
     for row in range(len(features)):
@@ -293,7 +312,8 @@ def train_and_predict(
         scored += [(t, 0.0) for t in targets if t not in guessed]
         scored.sort(key=lambda pair: -pair[1])
         close = float(nearest[row, best])
-        familiar = None if threshold is None else (scored[0][0] == OTHER or close >= threshold)
+        bar = per_target.get(guessed[best], threshold)
+        familiar = None if bar is None else (scored[0][0] == OTHER or close >= bar)
         guesses[row] = Guess(
             names=tuple(name for name, _ in scored),
             probabilities=tuple(round(p, 4) for _, p in scored),

@@ -58,8 +58,8 @@ export function History({ roles, labelText, version, onRevert }: HistoryProps) {
   const run = async (batches: number[], what: string) => {
     setWorking(true);
     try {
-      await onRevert(batches, what);
-      setTicked(new Set());
+      const ok = await onRevert(batches, what);
+      if (ok !== false) setTicked(new Set());
     } finally {
       setWorking(false);
     }

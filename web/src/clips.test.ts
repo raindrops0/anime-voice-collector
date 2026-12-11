@@ -5,6 +5,7 @@ import {
   IGNORED,
   maybeListOf,
   missedChanges,
+  needsRecheck,
   OTHER,
   otherName,
   partOf,
@@ -83,6 +84,19 @@ test("the newest maybe missed list replaces the old one, in its own order", () =
     ["kept", true],
   ]);
   expect(merged.find((c) => c.id === "kept")?.text).toBe("newer");
+});
+
+test("needsRecheck flags old other labels in maybe missed until the server drops them", () => {
+  const oldOther = clip("old", { maybe: true, label: OTHER });
+  const unlabeled = clip("unlabeled", { maybe: true });
+  const target = clip("target", { maybe: true, label: "B" });
+  const normalOther = clip("normal", { label: OTHER });
+  expect(needsRecheck(oldOther, null)).toBe(true);
+  expect(needsRecheck(oldOther, new Set(["old"]))).toBe(true);
+  expect(needsRecheck(oldOther, new Set(["other-id"]))).toBe(false);
+  expect(needsRecheck(unlabeled, null)).toBe(false);
+  expect(needsRecheck(target, null)).toBe(false);
+  expect(needsRecheck(normalOther, null)).toBe(false);
 });
 
 test("other typed as a name in either language means the other label", () => {

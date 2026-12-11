@@ -108,6 +108,8 @@ class AddBody(Input):
     """The episode's name, such as usagi-s1-ep01. Empty takes the next free `epNN`."""
     vocals: str = ""
     """Optional existing vocal track at its original sample rate; skips voice separation."""
+    move_vocals: bool = False
+    """Move the given vocal track into the episode's `separated/` folder after cutting succeeds."""
     skip_separation: bool = False
     """Use the video's audio track directly as vocals without running voice separation."""
     resume: str | None = None
@@ -119,6 +121,7 @@ class QueuedEpisode(Input):
     video: str
     subtitles: str
     display_subtitles: str = ""
+    vocals: str = ""
 
 
 class QueueBody(Input):
@@ -130,14 +133,16 @@ class QueueBody(Input):
     styles: list[str] | None = None
     spoken: str | None = None
     skip_separation: bool = False
+    move_vocals: bool = False
     resume: list[str] = []
     """Carry on with these unfinished episodes instead, using the files recorded for each."""
 
 
 class PairsBody(Input):
     videos: str
-    subtitles: str
+    subtitles: str = ""
     display_subtitles: str = ""
+    vocals: str = ""
 
 
 class ForgetBody(Input):
@@ -154,6 +159,11 @@ class SubtitleLocalBody(Input):
 
 class SubtitleExtractBody(Input):
     video: str
+    track: int = Field(ge=0)
+
+
+class SubtitleExtractBatchBody(Input):
+    folder: str
     track: int = Field(ge=0)
 
 
@@ -175,6 +185,17 @@ class SubtitleDownloadBody(Input):
     url: str
     name: str
     episode: int | None = None
+    work: dict[str, Any] | None = None
+
+
+class SubtitleBatchItem(Input):
+    url: str
+    name: str
+
+
+class SubtitleDownloadBatchBody(Input):
+    items: list[SubtitleBatchItem] = Field(min_length=1)
+    folder_name: str = ""
     work: dict[str, Any] | None = None
 
 
@@ -254,6 +275,7 @@ class ClipView(BaseModel):
     familiar: bool | None
     status: Status
     maybe: bool = False
+    maybe_similarity: float | None = None
     spoken: str
     spoken_problem: str | None
     role: str | None

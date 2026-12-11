@@ -18,6 +18,8 @@ interface RowProps {
   flash: boolean;
   /* In "Maybe missed": the character it may belong to. */
   maybeOf?: string;
+  /* An old "Not a target" line listed under Maybe missed that has not been rechecked against `maybeOf` yet. */
+  recheck?: boolean;
   /* Show the target character the machine finds closest, for lines of "other". */
   showTarget?: boolean;
   /* Show which episode the line is from, in lists that cover all episodes. */
@@ -41,6 +43,7 @@ export function Row({
   onSelect,
   flash,
   maybeOf,
+  recheck,
   showTarget,
   showEpisode,
   follow = true,
@@ -92,12 +95,25 @@ export function Row({
             )}
           </span>
           {/* In "Maybe missed" the chance for the current owner is left out: with two people it is just 100% minus
-              the chance shown on the maybe pill. */}
-          {!(
-            clip.maybe &&
-            clip.familiar !== false &&
-            (clip.status === "auto" || clip.status === "review")
-          ) && <Pill clip={clip} />}
+              the chance shown on the maybe pill. An old "Not a target" line waiting to be rechecked against `maybeOf`
+              shows "Recheck" instead of green "Confirmed" so it does not look already done. */}
+          {recheck && maybeOf ? (
+            <Tag
+              look="recheck"
+              tip={tr(
+                `在添加 ${maybeOf} 之前标为「不是目标」，尚未对比过 ${maybeOf}。若仍不是目标，再按 Q 或 Enter 确认即可移出列表`,
+                `Labeled "Not a target" before ${maybeOf} was a target, so it has not been checked against ${maybeOf} yet. Press Q or Enter to confirm it is still not a target`,
+              )}
+            >
+              {tr("待复查", "Recheck")}
+            </Tag>
+          ) : (
+            !(
+              clip.maybe &&
+              clip.familiar !== false &&
+              (clip.status === "auto" || clip.status === "review")
+            ) && <Pill clip={clip} />
+          )}
           {/* No chance here: it is among the known characters only, so it can be high for someone new. */}
           {stranger && best && <Closest roles={roles} name={best.name} />}
           {clip.unusable && !(clip.label && labelText[clip.label]) && (
@@ -123,12 +139,21 @@ export function Row({
           {clip.maybe && (
             <Tag
               look="maybe"
-              tip={tr(
-                `模型预测该片段属于 ${maybeOf} 的概率（未直接归属，但有可能属于该角色）`,
-                `The machine's chance that this line is ${maybeOf}. It didn't give it to them, but it might be`,
-              )}
+              tip={
+                clip.maybe_similarity != null
+                  ? tr(
+                      `按声纹与 ${maybeOf} 已确认台词的相似度排序（模型开始预测后改用预测概率）`,
+                      `Voiceprint similarity to ${maybeOf}'s confirmed lines (switches to model probability once guessing starts)`,
+                    )
+                  : tr(
+                      `模型预测该片段属于 ${maybeOf} 的概率（未直接归属，但有可能属于该角色）`,
+                      `The machine's chance that this line is ${maybeOf}. It didn't give it to them, but it might be`,
+                    )
+              }
             >
-              {tr("可能漏掉", "Maybe missed")} {pct(chanceOf(clip, maybeOf))}
+              {clip.maybe_similarity != null
+                ? `${tr("声音相似", "Similar voice")} ${pct(clip.maybe_similarity)}`
+                : `${tr("可能漏掉", "Maybe missed")} ${pct(chanceOf(clip, maybeOf))}`}
             </Tag>
           )}
           {showTarget && best && (

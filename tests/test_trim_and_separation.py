@@ -254,7 +254,71 @@ def test_skip_separation_and_vocals_conflict(tmp_path: Path, monkeypatch: Any) -
     with pytest.raises(RuntimeError, match="stop after capture"):
         job2.start(video, subs, offset=0.0, name="ep02", vocals=vocals)
     assert "--vocals" in launched[-1]
+    assert "--move-vocals" not in launched[-1]
     assert str(vocals) in launched[-1]
+
+    job3 = Adding(tmp_path / "ws3", lambda _: None)
+    with pytest.raises(RuntimeError, match="stop after capture"):
+        job3.start(video, subs, offset=0.0, name="ep03", vocals=vocals, move_vocals=True)
+    assert "--vocals" in launched[-1]
+    assert "--move-vocals" in launched[-1]
+
+
+def test_prepare_move_vocals_moves_only_on_success(tmp_path: Path, monkeypatch: Any) -> None:
+    import json
+
+    import soundfile as sf
+
+    monkeypatch.setattr(pipeline, "video_seconds", lambda _: 4.0)
+
+    sr = 44_100
+    samples = np.zeros(sr * 4, dtype=np.float32)
+    samples[sr : sr * 3] = 0.2 * np.sin(2 * np.pi * 440 * np.arange(sr * 2) / sr)
+    audio = tmp_path / "source.wav"
+    vocals = tmp_path / "ep01.vocals.wav"
+    video = tmp_path / "ep01.mp4"
+    sf.write(audio, samples, sr)
+    sf.write(vocals, samples, sr)
+    video.write_bytes(b"v")
+
+    # Failing prepare (subtitles outside audio) must leave the source vocal file untouched.
+    bad_subs = tmp_path / "bad.srt"
+    bad_subs.write_text("1\n00:01:00,000 --> 00:01:02,000\nHi\n", encoding="utf-8")
+    with pytest.raises(ValueError):
+        pipeline.prepare(
+            video,
+            bad_subs,
+            tmp_path / "failed_out",
+            "ep01",
+            vocals=vocals,
+            offset=0.0,
+            audio=audio,
+            move_vocals=True,
+        )
+    assert vocals.is_file()
+
+    # Succeeding prepare moves the vocal file into out/separated/ and records the new path.
+    good_subs = tmp_path / "good.srt"
+    good_subs.write_text("1\n00:00:01,000 --> 00:00:03,000\nHi\n", encoding="utf-8")
+    out = tmp_path / "ok_out"
+    pipeline.prepare(
+        video,
+        good_subs,
+        out,
+        "ep01",
+        vocals=vocals,
+        offset=0.0,
+        audio=audio,
+        move_vocals=True,
+    )
+    from avoc.project import read_episode
+
+    moved = out / "separated" / vocals.name
+    assert not vocals.exists()
+    assert moved.is_file()
+    meta = json.loads((out / "episode.json").read_text(encoding="utf-8"))
+    assert meta["vocals"] == f"separated/{vocals.name}"
+    assert read_episode(out)["vocals"] == str(moved.resolve())
 
 
 def test_versioned_media_cut_allows_private_caching(tmp_path: Path) -> None:
@@ -328,3 +392,58 @@ def test_download_separation_model_allows_gzip_and_catches_truncation(
         download_separation_model(lambda _: None, models_dir=tmp_path, model="truncated.ckpt")
     assert not (tmp_path / "truncated.ckpt").exists()
     assert not (tmp_path / "truncated.ckpt.part").exists()
+
+
+def test_carry_on_after_cut_with_skip_separation_does_not_pass_vocals(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from avoc.adding import Adding
+    from avoc.project import save_episode, write_json
+
+    ep_dir = tmp_path / "episodes" / "ep01"
+    ep_dir.mkdir(parents=True)
+    video = tmp_path / "ep01.mkv"
+    subs = tmp_path / "ep01.srt"
+    vocals = ep_dir / "source.flac"
+    video.write_bytes(b"v")
+    subs.write_text("1\n00:00:01,000 --> 00:00:02,000\nHi\n", encoding="utf-8")
+    vocals.write_bytes(b"a")
+    save_episode(
+        ep_dir,
+        {
+            "schema": "episode.v1",
+            "name": "ep01",
+            "video": str(video),
+            "subtitles": str(subs),
+            "vocals": str(vocals),
+            "subtitle_offset": 0.0,
+        },
+    )
+    write_json(ep_dir / "segments.json", [{"id": "c1", "start": 0.0, "end": 1.5, "text": "a"}])
+    adding = Adding(tmp_path, lambda _: None)
+    adding._remember(
+        "ep01",
+        video,
+        subs,
+        None,
+        None,
+        None,
+        None,
+        vocals=None,
+        skip_separation=True,
+        move_vocals=False,
+    )
+
+    seen: dict[str, Any] = {}
+
+    def fake_launch(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return {"state": "running", "episode": "ep01"}
+
+    monkeypatch.setattr(adding, "_launch", fake_launch)
+    result = adding.carry_on("ep01")
+    assert result["episode"] == "ep01"
+    # _launch receives vocals=None and skip_separation=True (positions 7 and 8).
+    assert seen["args"][7] is None
+    assert seen["args"][8] is True

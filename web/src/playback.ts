@@ -80,3 +80,13 @@ export function playLog(what: string, at: number, aim?: number) {
     aim === undefined ? "" : ` (aimed ${aim.toFixed(3)}, off by ${(at - aim).toFixed(3)})`;
   console.log(`[playback] ${what} at ${at.toFixed(3)}${off}`);
 }
+
+/* Drop a detached video or audio element's open connection right away. Without clearing `src` and
+   calling `load()`, Chrome can keep range-request connections open for removed elements after
+   switching episodes, until all six per-host connections are taken and later requests stall. */
+export function releaseMedia(el: HTMLMediaElement | null) {
+  if (!el) return;
+  el.pause();
+  el.removeAttribute("src");
+  el.load();
+}

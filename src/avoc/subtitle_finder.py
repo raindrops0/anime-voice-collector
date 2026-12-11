@@ -32,12 +32,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from typing import Any
 
-from avoc.batch import SUBTITLE_SUFFIXES, episode_number
+from avoc.batch import SUBTITLE_SUFFIXES, VIDEO_SUFFIXES, episode_number
 from avoc.language import say
 
 USER_AGENT = "anime-voice-collector/0.2 (+https://github.com/raindrops0/anime-voice-collector)"
 HTTP_TIMEOUT = 12
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
+MAX_BATCH_EXTRACT_BYTES = 50 * 1024 * 1024
 
 TEXT_SUBTITLE_CODECS = {
     "ass": ".ass",
@@ -474,11 +475,107 @@ def extract_embedded_subtitle(video: Path, track: int, dest_dir: Path) -> Path:
         check=False,
     )
     if proc.returncode != 0 or not out.is_file():
+        out.unlink(missing_ok=True)
         detail = proc.stderr.strip()[:300]
         raise ValueError(
             say(f"提取内封字幕失败：{detail}", f"could not extract embedded subtitles: {detail}")
         )
     return out
+
+
+def _describe_subtitle_folder(dir_path: Path, *, same_as_videos: bool) -> dict[str, Any] | None:
+    try:
+        subs = [
+            entry
+            for entry in sorted(dir_path.iterdir())
+            if entry.is_file() and entry.suffix.lower() in SUBTITLE_SUFFIXES
+        ]
+    except OSError:
+        return None
+    if not subs:
+        return None
+    languages: list[str] = []
+    for sub in subs:
+        lang = _guess_language_from_name(sub.name)
+        if lang and lang not in languages:
+            languages.append(lang)
+    return {
+        "path": str(dir_path),
+        "name": dir_path.name or str(dir_path),
+        "count": len(subs),
+        "languages": languages,
+        "same_as_videos": same_as_videos,
+    }
+
+
+def folder_subtitles(folder: Path) -> dict[str, Any]:
+    """Inspect a folder of videos for title clues, local subtitle folders, and embedded tracks."""
+    if not folder.is_dir():
+        clues = parse_video_clues(str(folder))
+        clues.episode = None
+        return {"clues": clues, "folders": [], "embedded": [], "video_count": 0}
+    try:
+        entries = sorted(folder.iterdir())
+    except OSError:
+        entries = []
+    videos = [p for p in entries if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES]
+    clues = parse_video_clues(str(videos[0]) if videos else str(folder))
+    clues.episode = None
+
+    local_folders: list[dict[str, Any]] = []
+    if same := _describe_subtitle_folder(folder, same_as_videos=True):
+        local_folders.append(same)
+    for entry in entries:
+        if not entry.is_dir() or entry.name.startswith("."):
+            continue
+        if found := _describe_subtitle_folder(entry, same_as_videos=False):
+            local_folders.append(found)
+
+    embedded = embedded_subtitle_tracks(videos[0]) if videos else []
+    return {
+        "clues": clues,
+        "folders": local_folders,
+        "embedded": embedded,
+        "video_count": len(videos),
+    }
+
+
+def extract_embedded_subtitles_batch(
+    video_folder: Path, track: int, dest_dir: Path
+) -> dict[str, Any]:
+    """Extract one embedded text subtitle track from every video in `video_folder`."""
+    folder = video_folder.parent if video_folder.is_file() else video_folder
+    if not folder.is_dir():
+        raise ValueError(
+            say(f"找不到视频文件夹：{folder}", f"cannot find the video folder: {folder}")
+        )
+    videos = sorted(
+        p for p in folder.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_SUFFIXES
+    )
+    if not videos:
+        raise ValueError(
+            say(f"文件夹中没有视频文件：{folder}", f"no video files found in: {folder}")
+        )
+    safe_folder = _safe_filename(folder.name, "videos")
+    target_dir = _unique_dest_dir(dest_dir, f"{safe_folder}-track{track + 1}")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    extracted = 0
+    skipped = 0
+    first_error: ValueError | None = None
+    for video in videos:
+        try:
+            extract_embedded_subtitle(video, track, target_dir)
+            extracted += 1
+        except ValueError as exc:
+            skipped += 1
+            if first_error is None:
+                first_error = exc
+    if extracted == 0:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        if first_error is not None:
+            raise first_error
+        raise ValueError(say("未能提取任何内封字幕", "could not extract any embedded subtitles"))
+    return {"folder": str(target_dir), "extracted": extracted, "skipped": skipped}
 
 
 # ── Filename and folder clue extraction ─────────────────────────────────────────────────
@@ -1258,8 +1355,9 @@ def _search_kitsunekko(
         if matched:
             raw_files = matched
 
+    limit = 40 if episode is not None else 80
     items: list[OnlineSubtitle] = []
-    for idx, (fname, href) in enumerate(raw_files[:40]):
+    for idx, (fname, href) in enumerate(raw_files[:limit]):
         suffix = Path(fname).suffix.lstrip(".").lower()
         clean_href = urllib.parse.unquote(html.unescape(href)).lstrip("/")
         encoded_path = urllib.parse.quote(clean_href, safe="/")
@@ -1630,15 +1728,73 @@ def _unique_dest_path(dest_dir: Path, filename: str, data: bytes) -> Path:
     return dest_dir / f"{stem}-{int(time.time())}{suffix}"
 
 
-def download_subtitle(
-    *,
-    url: str,
-    name: str,
-    dest_dir: Path,
-    episode: int | None = None,
-) -> Path:
-    """Download a subtitle file from a supported provider into `dest_dir`. If the downloaded
-    file is a `.zip` or `.gz` archive, unpack the matching episode's subtitle file."""
+def _extract_all_from_zip(raw: bytes) -> list[tuple[str, bytes]]:
+    import io
+
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            candidates = [
+                info
+                for info in archive.infolist()
+                if not info.is_dir()
+                and not _is_ignored_zip_member(info.filename)
+                and Path(info.filename).suffix.lower() in SUBTITLE_SUFFIXES
+            ]
+            if not candidates:
+                raise ValueError(
+                    say(
+                        "压缩包里没有 ASS 或 SRT 字幕文件",
+                        "The downloaded archive contains no ASS or SRT subtitle files",
+                    )
+                )
+            extracted: list[tuple[str, bytes]] = []
+            total = 0
+            for info in candidates:
+                if info.file_size > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        say("字幕文件过大，已取消解压", "The extracted subtitle file is too large")
+                    )
+                with archive.open(info) as member:
+                    data = member.read(MAX_DOWNLOAD_BYTES + 1)
+                if len(data) > MAX_DOWNLOAD_BYTES:
+                    raise ValueError(
+                        say("字幕文件过大，已取消解压", "The extracted subtitle file is too large")
+                    )
+                total += len(data)
+                if total > MAX_BATCH_EXTRACT_BYTES:
+                    raise ValueError(
+                        say(
+                            "压缩包解压后体积过大，已取消",
+                            "The extracted subtitles are too large in total",
+                        )
+                    )
+                extracted.append((_safe_filename(info.filename), data))
+            return extracted
+    except (zipfile.BadZipFile, zlib.error, EOFError, OSError) as exc:
+        raise ValueError(
+            say("下载的压缩包已损坏，无法解压", "The downloaded archive is corrupted")
+        ) from exc
+
+
+def _unique_dest_dir(dest_dir: Path, folder_name: str) -> Path:
+    """Return a clean subfolder inside `dest_dir`, adding a numeric suffix when a non-empty folder
+    already exists so separate batch downloads never mix files."""
+    candidate = dest_dir / folder_name
+    if not candidate.exists():
+        return candidate
+    try:
+        if candidate.is_dir() and not any(candidate.iterdir()):
+            return candidate
+    except OSError:
+        pass
+    for idx in range(2, 1000):
+        alt = dest_dir / f"{folder_name}-{idx}"
+        if not alt.exists():
+            return alt
+    return dest_dir / f"{folder_name}-{int(time.time())}"
+
+
+def _download_raw_bytes(url: str) -> bytes:
     if not _is_allowed_download_url(url):
         raise ValueError(
             say(
@@ -1667,6 +1823,19 @@ def download_subtitle(
         ) from exc
     if len(raw) > MAX_DOWNLOAD_BYTES:
         raise ValueError(say("字幕文件过大，已取消下载", "The subtitle file is too large"))
+    return raw
+
+
+def download_subtitle(
+    *,
+    url: str,
+    name: str,
+    dest_dir: Path,
+    episode: int | None = None,
+) -> Path:
+    """Download a subtitle file from a supported provider into `dest_dir`. If the downloaded
+    file is a `.zip` or `.gz` archive, unpack the matching episode's subtitle file."""
+    raw = _download_raw_bytes(url)
 
     filename = _safe_filename(name)
     suffix = Path(filename).suffix.lower()
@@ -1686,3 +1855,75 @@ def download_subtitle(
     if not out.exists():
         out.write_bytes(data)
     return out
+
+
+def download_subtitles_batch(
+    *,
+    items: list[dict[str, str]],
+    dest_dir: Path,
+    folder_name: str = "",
+) -> dict[str, Any]:
+    """Download one or more online subtitle files (or unpack all subtitles from zip archives)
+    into a dedicated subfolder under `dest_dir` for batch import."""
+    if not items:
+        raise ValueError(say("没有可下载的字幕", "No subtitles to download"))
+    raw_folder = folder_name.strip() or (
+        Path(items[0]["name"]).stem if len(items) == 1 else "batch"
+    )
+    safe_folder = _safe_filename(raw_folder, "batch")
+    target_dir = _unique_dest_dir(dest_dir, safe_folder)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    def _fetch(item: dict[str, str]) -> tuple[str, bytes | None, ValueError | None]:
+        try:
+            return item["name"], _download_raw_bytes(item["url"]), None
+        except ValueError as exc:
+            return item["name"], None, exc
+
+    fetched: list[tuple[str, bytes | None, ValueError | None]] = []
+    if len(items) == 1:
+        fetched.append(_fetch(items[0]))
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(items))) as pool:
+            futures = [_submit_in_context(pool, _fetch, item) for item in items]
+            fetched = [fut.result() for fut in futures]
+
+    saved = 0
+    failed = 0
+    first_error: ValueError | None = None
+    for name, raw, err in fetched:
+        if err is not None or raw is None:
+            failed += 1
+            if first_error is None and err is not None:
+                first_error = err
+            continue
+        filename = _safe_filename(name)
+        suffix = Path(filename).suffix.lower()
+        try:
+            if suffix == ".zip" or raw[:4] == b"PK\x03\x04":
+                files = _extract_all_from_zip(raw)
+            elif suffix == ".gz" or raw[:2] == b"\x1f\x8b":
+                data = _decompress_gzip(raw)
+                inner = _safe_filename(Path(filename).stem, "subtitle.srt")
+                files = [(inner, data)]
+            else:
+                files = [(filename, raw)]
+        except ValueError as exc:
+            failed += 1
+            if first_error is None:
+                first_error = exc
+            continue
+        for fname, data in files:
+            if Path(fname).suffix.lower() not in SUBTITLE_SUFFIXES:
+                fname = f"{Path(fname).stem}.srt"
+            out = _unique_dest_path(target_dir, fname, data)
+            if not out.exists():
+                out.write_bytes(data)
+            saved += 1
+
+    if saved == 0:
+        shutil.rmtree(target_dir, ignore_errors=True)
+        if first_error is not None:
+            raise first_error
+        raise ValueError(say("未能下载任何字幕文件", "Could not download any subtitle files"))
+    return {"folder": str(target_dir), "files": saved, "failed": failed}

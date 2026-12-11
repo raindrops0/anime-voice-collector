@@ -47,6 +47,9 @@ interface GroupsViewProps {
   progress: Progress;
   /* Lines still to do in this episode, as counted on the Scenes tab. */
   work: number;
+  /* Also group unconfirmed lines confidently guessed as "Not a target", so new characters in later episodes appear. */
+  includeOther: boolean;
+  onIncludeOther: (on: boolean) => void;
   onGo: (view: View) => void;
 }
 
@@ -73,6 +76,8 @@ export function GroupsView({
   episode,
   progress,
   work,
+  includeOther,
+  onIncludeOther,
   onGo,
 }: GroupsViewProps) {
   /* The last line ticked in each group, so Shift+click can tick the lines between. */
@@ -228,15 +233,38 @@ export function GroupsView({
         <h2 className="text-base font-semibold">{episode}</h2>
         <EpisodeProgress progress={progress} />
         <Tip
-          text={tr(
-            "仅对待处理片段进行聚类，与「场景」视图中的「仅看待处理」一致。高置信度片段可在「角色」视图集中核对",
-            'Only lines still to do are grouped, the same lines as "Only to do" in Scenes. Lines the machine is confident about are checked in Characters',
-          )}
+          text={
+            includeOther
+              ? tr(
+                  "当前包含模型判为高置信度「不是目标」的未确认台词，便于在中后期剧集里按声纹发现新角色",
+                  'Including unconfirmed lines the machine is confident are "Not a target", so new characters in later episodes show up here',
+                )
+              : tr(
+                  "仅对待处理片段进行聚类，与「场景」视图中的「仅看待处理」一致。高置信度片段可在「角色」视图集中核对",
+                  'Only lines still to do are grouped, the same lines as "Only to do" in Scenes. Lines the machine is confident about are checked in Characters',
+                )
+          }
         >
           <span className="text-xs text-muted-foreground">
             {tr(`还剩 ${left} 组`, `${many(left, "group")} left`)}
           </span>
         </Tip>
+        {(progress.auto > 0 || includeOther) && (
+          <Tip
+            text={tr(
+              "已有目标角色后，新出场的角色常会被判为高置信度「不是目标」；勾选即可在这里按声纹聚类发现新角色",
+              'Once you have target characters, a newly introduced character is often called "Not a target"; tick this to group those lines and discover new characters',
+            )}
+          >
+            <label className="ml-auto flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground select-none hover:text-foreground">
+              <Checkbox
+                checked={includeOther}
+                onCheckedChange={(checked) => onIncludeOther(!!checked)}
+              />
+              {tr("包含未确认的「不是目标」", 'Include unconfirmed "Not a target"')}
+            </label>
+          </Tip>
+        )}
         {/* The tab is only called "Groups", so the view says who made them. */}
         {groups.length > 0 && (
           <p className="m-0 basis-full text-xs text-muted-foreground">
@@ -297,17 +325,26 @@ export function GroupsView({
             <li>{tr("够用了就去「导出」", "When you have enough, go to Export")}</li>
           </ol>
           {/* A button for the first step, so the person need not find the tab. */}
-          <Button
-            className="mt-4"
-            onClick={() => onGo(work > 0 ? "scene" : progress.auto > 0 ? "roles" : "export")}
-          >
-            {work > 0
-              ? tr("去「场景」", "Go to Scenes")
-              : progress.auto > 0
-                ? tr("去「角色」", "Go to Characters")
-                : tr("去「导出」", "Go to Export")}
-            <Kbd className="ml-1">{work > 0 ? "S" : progress.auto > 0 ? "O" : "E"}</Kbd>
-          </Button>
+          <div className="mt-4 flex flex-wrap justify-center gap-2">
+            <Button
+              onClick={() => onGo(work > 0 ? "scene" : progress.auto > 0 ? "roles" : "export")}
+            >
+              {work > 0
+                ? tr("去「场景」", "Go to Scenes")
+                : progress.auto > 0
+                  ? tr("去「角色」", "Go to Characters")
+                  : tr("去「导出」", "Go to Export")}
+              <Kbd className="ml-1">{work > 0 ? "S" : progress.auto > 0 ? "O" : "E"}</Kbd>
+            </Button>
+            {!includeOther && progress.auto > 0 && (
+              <Button variant="outline" onClick={() => onIncludeOther(true)}>
+                {tr(
+                  "包含「不是目标」以发现新角色",
+                  'Include "Not a target" to discover new characters',
+                )}
+              </Button>
+            )}
+          </div>
         </Empty>
       )}
       <div ref={setList} className="relative mt-3" style={{ height }}>

@@ -14,6 +14,7 @@ after a restart, and can be carried on with the same files.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
@@ -217,6 +218,7 @@ class Adding:
         job_id: str | None = None,
         vocals: Path | None = None,
         skip_separation: bool = False,
+        move_vocals: bool = False,
     ) -> dict[str, Any]:
         """Check what can be checked at once, then start `avoc add` in the background. Raises
         ValueError with a reason the person can act on. `styles` are the subtitle styles that hold
@@ -254,6 +256,7 @@ class Adding:
             job_id=job_id,
             vocals=vocals,
             skip_separation=skip_separation,
+            move_vocals=move_vocals,
         )
         return self._launch(
             name,
@@ -265,6 +268,7 @@ class Adding:
             display_subtitles,
             vocals,
             skip_separation,
+            move_vocals,
         )
 
     def _check(
@@ -351,6 +355,7 @@ class Adding:
         job_id: str | None = None,
         vocals: Path | None = None,
         skip_separation: bool = False,
+        move_vocals: bool = False,
     ) -> None:
         def path(p: Path | None) -> str | None:
             return str(p.resolve()) if p is not None else None
@@ -362,6 +367,7 @@ class Adding:
                 "display_subtitles": path(display_subtitles),
                 "vocals": path(vocals),
                 "skip_separation": skip_separation,
+                "move_vocals": move_vocals,
                 "offset": offset,
                 "styles": styles,
                 "spoken": spoken,
@@ -391,6 +397,7 @@ class Adding:
         display_subtitles: Path | None,
         vocals: Path | None = None,
         skip_separation: bool = False,
+        move_vocals: bool = False,
     ) -> dict[str, Any]:
         command = [*self.program, "add", str(self.workspace), str(video),
                    "--subs", str(subtitles), "--name", name]  # fmt: skip
@@ -398,6 +405,8 @@ class Adding:
             command += ["--display-subs", str(display_subtitles)]
         if vocals is not None:
             command += ["--vocals", str(vocals)]
+            if move_vocals:
+                command += ["--move-vocals"]
         if skip_separation:
             command += ["--skip-separation"]
         if offset is not None:
@@ -498,56 +507,75 @@ class Adding:
         unfinished episode shows up in the list of episodes not loaded, with a button to carry
         on."""
         assert process.stdout is not None and process.stderr is not None
-        errors = threading.Thread(target=self._collect, args=(process.stderr, "errors"))
-        errors.start()
-        self._collect(process.stdout, "lines")
-        errors.join()
-        code = process.wait()
-        if process.stdin is not None:
-            process.stdin.close()
-        folder = self._folder(name)
-        with self.lock:
-            stopped = self.state == "stopped"
-        if stopped and folder.is_dir() and not self._cut(name):
-            # Stopped before the clips were cut: delete the half-built folder, so the next try is
-            # not refused.
-            _remove(folder)
-        if self._cut(name):
-            try:
-                self.on_done(name)
-            except Exception as exc:  # The episode is on disk; only loading it failed.
-                with self.lock:
-                    self.errors.append(str(exc))
-                code = code or 1
-        if code == 0 and not stopped:
-            self.drop_records({name})
-        with self.lock:
-            if self.state == "running":
-                self.state = "done" if code == 0 else "failed"
-            final_state = self.state
-            final_errors = "\n".join(self.errors) if code else None
-            self.finished = time.time()
-            if name in self.queue:
-                self.queue[name] = final_state
-        (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
-        db = connect(self.workspace / "labels" / "workspace.sqlite3")
+        code = 1
+        stopped = False
         try:
+            errors = threading.Thread(target=self._collect, args=(process.stderr, "errors"))
+            errors.start()
+            self._collect(process.stdout, "lines")
+            errors.join()
+            code = process.wait()
+            if process.stdin is not None:
+                with contextlib.suppress(Exception):
+                    process.stdin.close()
+            folder = self._folder(name)
+            with self.lock:
+                stopped = self.state == "stopped"
+            if stopped and folder.is_dir() and not self._cut(name):
+                # Stopped before the clips were cut: delete the half-built folder, so the next try
+                # is not refused.
+                _remove(folder)
             if code == 0 and not stopped:
-                db.execute("UPDATE state SET revision=revision+1 WHERE singleton=1")
-            db.execute(
-                "UPDATE jobs SET state=?,result=?,error=? WHERE id=?",
-                (
-                    final_state,
-                    json.dumps({"episode": name}),
-                    final_errors,
-                    job_id,
-                ),
-            )
+                # Bump the DB revision before reloading so `on_done` -> `reload()` sees the new
+                # revision right away instead of forcing a second reload on the next request.
+                with contextlib.suppress(Exception):
+                    (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
+                    db = connect(self.workspace / "labels" / "workspace.sqlite3")
+                    try:
+                        db.execute("UPDATE state SET revision=revision+1 WHERE singleton=1")
+                    finally:
+                        db.close()
+            if self._cut(name):
+                try:
+                    self.on_done(name)
+                except Exception as exc:  # The episode is on disk; only loading it failed.
+                    with self.lock:
+                        self.errors.append(str(exc))
+                    code = code or 1
+            if code == 0 and not stopped:
+                with contextlib.suppress(Exception):
+                    self.drop_records({name})
+        except Exception as exc:
+            with self.lock:
+                self.errors.append(str(exc))
+            code = code or 1
         finally:
-            db.close()
-        self.ended.set()
-        # A failed episode does not hold up the rest; it stays listed to be carried on.
-        self._next()
+            with self.lock:
+                if self.state == "running":
+                    self.state = "done" if code == 0 else "failed"
+                final_state = self.state
+                final_errors = "\n".join(self.errors) if code else None
+                self.finished = time.time()
+                if name in self.queue:
+                    self.queue[name] = final_state
+            with contextlib.suppress(Exception):
+                (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
+                db = connect(self.workspace / "labels" / "workspace.sqlite3")
+                try:
+                    db.execute(
+                        "UPDATE jobs SET state=?,result=?,error=? WHERE id=?",
+                        (
+                            final_state,
+                            json.dumps({"episode": name}),
+                            final_errors,
+                            job_id,
+                        ),
+                    )
+                finally:
+                    db.close()
+            self.ended.set()
+            # A failed episode does not hold up the rest; it stays listed to be carried on.
+            self._next()
 
     @serial
     def enqueue(
@@ -557,6 +585,7 @@ class Adding:
         styles: list[str] | None = None,
         spoken: str | None = None,
         skip_separation: bool = False,
+        move_vocals: bool = False,
     ) -> dict[str, Any]:
         """Add several episodes one after another. Each of `episodes` has `name`, `video`,
         `subtitles` and maybe `display_subtitles`; the other choices are the same for all. All are
@@ -586,6 +615,7 @@ class Adding:
                     e["name"],
                     styles,
                     e.get("display_subtitles"),
+                    vocals=e.get("vocals"),
                     skip_separation=skip_separation,
                 )
             except ValueError as exc:
@@ -606,7 +636,9 @@ class Adding:
                 styles,
                 spoken,
                 e.get("display_subtitles"),
+                vocals=e.get("vocals"),
                 skip_separation=skip_separation,
+                move_vocals=move_vocals,
             )
         return self._queue(names)
 
@@ -668,13 +700,15 @@ class Adding:
                     return
                 name = self.waiting.pop(0)
             record = self._records().get(name, {})
-            db = connect(self.workspace / "labels" / "workspace.sqlite3")
-            try:
-                saved = db.execute(
-                    "SELECT state FROM jobs WHERE id=?", (record.get("job"),)
-                ).fetchone()
-            finally:
-                db.close()
+            job_id = record.get("job")
+            saved = None
+            with contextlib.suppress(Exception):
+                (self.workspace / "labels").mkdir(parents=True, exist_ok=True)
+                db = connect(self.workspace / "labels" / "workspace.sqlite3")
+                try:
+                    saved = db.execute("SELECT state FROM jobs WHERE id=?", (job_id,)).fetchone()
+                finally:
+                    db.close()
             if saved and saved[0] == "stopped":
                 with self.lock:
                     self.queue[name] = "stopped"
@@ -682,12 +716,22 @@ class Adding:
             try:
                 self.carry_on(name)
                 return
-            except ValueError as exc:
+            except (ValueError, OSError) as exc:
                 with self.lock:
                     self.queue[name] = "failed"
                     self.episode, self.state, self.lines = name, "failed", []
                     self.errors = [str(exc)]
                     self.started = self.finished = time.time()
+                if job_id:
+                    with contextlib.suppress(Exception):
+                        db = connect(self.workspace / "labels" / "workspace.sqlite3")
+                        try:
+                            db.execute(
+                                "UPDATE jobs SET state='failed', error=? WHERE id=?",
+                                (str(exc), job_id),
+                            )
+                        finally:
+                            db.close()
 
     def _collect(self, stream: Any, into: str) -> None:
         for line in stream:
@@ -738,7 +782,6 @@ class Adding:
                 check=False,
             )
         else:
-            import contextlib
             import signal
 
             with contextlib.suppress(ProcessLookupError):
@@ -769,6 +812,12 @@ class Adding:
         def path(key: str) -> Path | None:
             return Path(record[key]) if record.get(key) else None
 
+        skip_sep = bool(record.get("skip_separation"))
+        vocals = (
+            None
+            if skip_sep
+            else (Path(meta["vocals"]) if meta and meta.get("vocals") else path("vocals"))
+        )
         return self.start(
             Path(record["video"]),
             Path(record["subtitles"]),
@@ -778,8 +827,9 @@ class Adding:
             record.get("styles"),
             record.get("spoken"),
             path("display_subtitles"),
-            vocals=path("vocals"),
-            skip_separation=bool(record.get("skip_separation")),
+            vocals=vocals,
+            skip_separation=skip_sep,
+            move_vocals=bool(record.get("move_vocals")),
         )
 
     def forget(self, name: str) -> None:

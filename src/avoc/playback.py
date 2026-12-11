@@ -83,6 +83,7 @@ class Playback:
             return target
         with self.lock:
             lock = self._cutting.setdefault(name, threading.Lock())
+            clip_start, clip_end = self.owner.clip_bounds(clip)
         with lock:
             if fresh:
                 target.unlink(missing_ok=True)
@@ -100,8 +101,6 @@ class Playback:
                     )
                 )
             target.parent.mkdir(parents=True, exist_ok=True)
-            with self.lock:
-                clip_start, clip_end = self.owner.clip_bounds(clip)
             start = max(0.0, clip_start - context)
             if kind == "audio":
                 vocals_path = Path(episode["vocals"])
@@ -248,6 +247,7 @@ class Playback:
         ]
         with self._prefetch_ready:
             self._prefetch = jobs
+            self._prefetchers = [t for t in self._prefetchers if t.is_alive()]
             while len(self._prefetchers) < PREFETCH_WORKERS:
                 worker = threading.Thread(target=self._prefetch_loop, daemon=True)
                 worker.start()
@@ -313,15 +313,31 @@ class Playback:
                     return
                 kind, clip_id = self._prefetch.pop(0)
             # If a clip cannot be cut, report the error only when the person clicks that line.
-            with contextlib.suppress(KeyError, FileNotFoundError, ValueError):
+            with contextlib.suppress(
+                KeyError, FileNotFoundError, ValueError, OSError, RuntimeError
+            ):
                 self.media(kind, clip_id)
 
 
 def _cut_audio(vocals: Path, start: float, end: float, target: Path) -> None:
+    import numpy as np
     import soundfile as sf
 
     rate = sf.info(str(vocals)).samplerate
-    wave, _ = sf.read(str(vocals), start=int(start * rate), stop=int(end * rate), always_2d=True)
+    wave, _ = sf.read(
+        str(vocals),
+        start=int(start * rate),
+        stop=int(end * rate),
+        dtype="float32",
+        always_2d=True,
+    )
+    # Tiny 3 ms edge fade on preview cuts only (export cuts directly from vocals.flac) to avoid
+    # DC-step clicks at sample 0 when starting playback.
+    fade = min(int(0.003 * rate), len(wave) // 4)
+    if fade > 1:
+        ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
+        wave[:fade] = wave[:fade] * ramp
+        wave[-fade:] = wave[-fade:] * ramp[::-1]
     # The process number keeps two apps open on the same project from writing into one file.
     temporary = target.with_suffix(f".{os.getpid()}.part.wav")
     try:

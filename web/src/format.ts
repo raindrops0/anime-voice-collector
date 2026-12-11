@@ -29,3 +29,11 @@ export const nextEpisodeName = (names: string[]) => {
 /* Minutes and seconds, such as 3:07. */
 export const minutes = (s: number) =>
   `${Math.floor(s / 60)}:${String(Math.floor(s) % 60).padStart(2, "0")}`;
+
+/* Keep the start and a short tail of a long filename so trailing episode/language tags stay visible. */
+export function middleTruncate(text: string, maxLen = 68, tailLen = 26): string {
+  if (text.length <= maxLen) return text;
+  const tail = Math.max(8, Math.min(tailLen, maxLen - 12));
+  const head = Math.max(8, maxLen - tail - 3);
+  return `${text.slice(0, head).trimEnd()}...${text.slice(-tail).trimStart()}`;
+}

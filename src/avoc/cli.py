@@ -52,7 +52,7 @@ def style_list(text: str | None) -> list[str] | None:
 
 @app.command()
 def doctor() -> None:
-    """Check the runtime environment: GPU, FFmpeg, model files, and the Hugging Face token."""
+    """Check the runtime environment: GPU, FFmpeg, and model files."""
     from avoc.doctor import checks
 
     problems = 0
@@ -107,6 +107,16 @@ def add(
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,
+    move_vocals: Annotated[
+        bool,
+        typer.Option(
+            "--move-vocals",
+            help=(
+                "Move the given vocal file into the episode's separated/ folder "
+                "after cutting succeeds"
+            ),
+        ),
+    ] = False,
     skip_separation: Annotated[
         bool,
         typer.Option(
@@ -117,8 +127,7 @@ def add(
     offset: Annotated[
         float | None,
         typer.Option(
-            help="Seconds to add to the subtitles; if omitted, it is measured automatically, which "
-            "needs a Hugging Face token"
+            help="Seconds to add to the subtitles; if omitted, it is measured automatically"
         ),
     ] = None,
     device: Annotated[str, typer.Option(help=DEVICE_HELP)] = "auto",
@@ -155,6 +164,7 @@ def add(
             display_subtitles=display_subs,
             vocals=vocals,
             skip_separation=skip_separation,
+            move_vocals=move_vocals,
         )
     except ValueError as exc:
         typer.echo(say(f"出错：{exc}", f"Error: {exc}"), err=True)
@@ -183,6 +193,16 @@ def prepare(
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,
+    move_vocals: Annotated[
+        bool,
+        typer.Option(
+            "--move-vocals",
+            help=(
+                "Move the given vocal file into the episode's separated/ folder "
+                "after cutting succeeds"
+            ),
+        ),
+    ] = False,
     skip_separation: Annotated[
         bool,
         typer.Option(
@@ -213,6 +233,61 @@ def prepare(
             style_list(styles),
             spoken,
             skip_separation=skip_separation,
+            move_vocals=move_vocals,
+        )
+    )
+
+
+@app.command()
+def separate(
+    source: Annotated[
+        Path, typer.Argument(help="A video/audio file, or a folder of videos to separate in batch")
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            "-o",
+            help=(
+                "Folder to save <stem>.vocals.flac files; "
+                "defaults to a vocals/ folder beside the input"
+            ),
+        ),
+    ] = None,
+    spoken: Annotated[str | None, typer.Option(help=SPOKEN_HELP)] = None,
+    device: Annotated[str, typer.Option(help=DEVICE_HELP)] = "auto",
+    precision: Annotated[
+        str | None,
+        typer.Option(help="fp16, bf16 or fp32; defaults to fp16 on CUDA and fp32 on CPU"),
+    ] = None,
+    overwrite: Annotated[
+        bool,
+        typer.Option(
+            "--overwrite", help="Re-separate files that already exist in the output folder"
+        ),
+    ] = False,
+) -> None:
+    """Run voice separation alone on one file or a whole folder. Existing outputs are skipped
+    so an interrupted run can resume; use the output folder with batch import later."""
+    try:
+        result = pipeline.separate_media(
+            source,
+            out,
+            spoken=spoken,
+            device=device,
+            precision=precision,
+            overwrite=overwrite,
+            report=typer.echo,
+        )
+    except ValueError as exc:
+        typer.echo(say(f"出错：{exc}", f"Error: {exc}"), err=True)
+        raise typer.Exit(1) from exc
+    done_n = len(result["separated"])
+    skip_n = len(result["skipped"])
+    typer.echo(
+        say(
+            f"完成：新分离 {done_n} 个，跳过 {skip_n} 个，输出目录：{result['out']}",
+            f"Done: separated {done_n}, skipped {skip_n}, output folder: {result['out']}",
         )
     )
 
@@ -525,6 +600,7 @@ def workspace_command(
     from avoc.labels import ConflictError
     from avoc.service import WorkspaceService
 
+    state: WorkspaceService | None = None
     try:
         fields = json.loads(input_file.read_text(encoding="utf-8")) if input_file else {}
         if not isinstance(fields, dict):
@@ -536,7 +612,7 @@ def workspace_command(
             result = getattr(state.jobs, operation)(fields["id"])
         else:
             if (
-                operation in {"label", "changes", "role", "undo", "revert", "accept"}
+                operation in {"label", "changes", "role", "undo", "revert", "accept", "edit_clip"}
                 and not confirmed
             ):
                 raise ValueError("A person must check this change and pass --confirmed")
@@ -547,7 +623,7 @@ def workspace_command(
                 expected_revision=expected_revision,
             )
         typer.echo(json.dumps(result, ensure_ascii=False))
-    except (ValueError, KeyError) as exc:
+    except (ValueError, KeyError, OSError, TypeError) as exc:
         typer.echo(
             json.dumps(
                 {
@@ -561,3 +637,6 @@ def workspace_command(
             err=True,
         )
         raise typer.Exit(1) from exc
+    finally:
+        if state is not None:
+            state.close()

@@ -7,6 +7,7 @@ Every `avoc` command is listed here. `uv run avoc --help` lists the commands, an
 | [`doctor`](#doctor) | Check the machine |
 | [`app`](#app) | Open the labeling app |
 | [`add`](#add) | Add one episode |
+| [`separate`](#separate) | Run voice separation alone on a file or folder |
 | [`styles`](#styles) | Show the styles in a subtitle file |
 | [`prepare`, `embed`, `quality`](#one-step-at-a-time) | The steps of `add`, one at a time |
 | [`set-video`, `set-subtitles`, `set-display-subtitles`, `set-spoken-language`](#filling-in-older-episodes) | Fill in or correct an episode |
@@ -54,12 +55,29 @@ Adds one episode: extracts the audio track, separates the voices, cuts one clip 
 | `--spoken` | The language the voices speak: `ja`, `zh`, `en` or `ko`. The voices are taken from the audio track tagged with it, and exported text must be in it. Left out, a Japanese track is used if the video has one, else the default track; the language comes from the track's tag, and with no tag Japanese is assumed. `add` prints which track it used and lists the others |
 | `--audio` | A lossless audio track on the same timeline as the video. Refused if its length differs from the video by more than 0.5 seconds |
 | `--vocals` | Reuse an existing vocal track at its original sample rate instead of running voice separation. Cannot be combined with `--skip-separation` |
+| `--move-vocals` | With `--vocals`, move the vocal file into the episode's `separated/` folder after cutting succeeds |
 | `--skip-separation` | Use the video's audio track directly as vocals without running voice separation. Cannot be combined with `--vocals` |
 | `--device` | `auto` (default) uses the NVIDIA GPU if there is one, and otherwise the CPU. On the CPU, voice separation switches to full precision |
 
 Give `--offset` only when you know it: subtitles from another release can differ between episodes or change timing partway through one. Automatic timing reports the offsets it found.
 
 When the main subtitles are not in the spoken language, `add` still finishes but warns that the episode can only be exported as sound. If the run stops halfway, fix the problem and run the same command again: clips already cut and voiceprints already computed are not computed again. If the clip-cutting step itself fails, the half-built folder is deleted.
+
+## separate
+
+```powershell
+uv run avoc separate "D:\anime\season1" --out "D:\anime\season1\vocals"
+```
+
+Runs voice separation alone on one video or audio file, or on every video in a folder, writing `<name>.vocals.flac` into the output folder (by default a `vocals/` folder beside the input). Existing outputs are skipped so an interrupted run can continue. You can later pass the output folder to batch import or `--vocals`.
+
+| Option | Meaning |
+| --- | --- |
+| `--out`, `-o` | Folder to save `<name>.vocals.flac` files. Left out, uses a `vocals/` folder beside the input |
+| `--spoken` | Language tag of the audio track to extract from videos, as for `add` |
+| `--device` | `auto` (default) uses the NVIDIA GPU if there is one, else the CPU |
+| `--precision` | `fp16`, `bf16` or `fp32`. Left out, uses `fp16` on GPU and `fp32` on CPU |
+| `--overwrite` | Re-separate files that already exist in the output folder |
 
 ## styles
 

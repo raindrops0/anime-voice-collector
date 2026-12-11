@@ -48,3 +48,82 @@ def test_files_are_paired_by_number(tmp_path: Path) -> None:
     assert found["no_number"] == [str(subs / "fonts.ass")]
     with pytest.raises(ValueError, match="cannot find the subtitle folder"):
         pair(str(videos), str(tmp_path / "nowhere"))
+
+
+def test_pair_supports_video_only_and_vocals_folder(tmp_path: Path) -> None:
+    videos, subs, vocals = tmp_path / "v", tmp_path / "s", tmp_path / "voc"
+    videos.mkdir()
+    subs.mkdir()
+    vocals.mkdir()
+    (videos / "Show S01E01.mkv").write_text("x", encoding="utf-8")
+    (videos / "Show S01E02.mkv").write_text("x", encoding="utf-8")
+    (subs / "Show - 01.ass").write_text("x", encoding="utf-8")
+    (vocals / "Show S01E01.vocals.flac").write_text("x", encoding="utf-8")
+
+    video_only = pair(str(videos))
+    assert [
+        (e["number"], len(e["videos"]), len(e["subtitles"])) for e in video_only["episodes"]
+    ] == [
+        (1, 1, 0),
+        (2, 1, 0),
+    ]
+
+    with_vocals = pair(str(videos), str(subs), vocals=str(vocals))
+    assert [(e["number"], len(e["vocals"])) for e in with_vocals["episodes"]] == [
+        (1, 1),
+        (2, 0),
+    ]
+
+
+def test_separate_media_batch_skips_existing_and_supports_overwrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from avoc import audio, pipeline
+
+    videos = tmp_path / "s1"
+    videos.mkdir()
+    (videos / "Show S01E01.mkv").write_bytes(b"v1")
+    (videos / "Show S01E02.mkv").write_bytes(b"v2")
+    out_dir = tmp_path / "vocals"
+
+    calls: list[str] = []
+    monkeypatch.setattr(pipeline, "resolve_device", lambda _d: "cpu")
+    monkeypatch.setattr(audio, "download_separation_model", lambda *_a, **_kw: None)
+    monkeypatch.setattr(
+        audio,
+        "audio_tracks",
+        lambda _p: [SimpleNamespace(number=0, tag="jpn", title="", default=True)],
+    )
+    monkeypatch.setattr(audio, "extract_audio", lambda _src, dst, _track: dst.write_bytes(b"raw"))
+    monkeypatch.setattr(
+        audio, "audio_info", lambda _p: SimpleNamespace(sample_rate=48000, duration=10.0)
+    )
+
+    def fake_sep(
+        _src: Path, sep_out: Path, _models: Path, _sr: int, precision: str = "fp32"
+    ) -> Path:
+        calls.append(precision)
+        sep_out.mkdir(parents=True, exist_ok=True)
+        out = sep_out / "source_(Vocals).flac"
+        out.write_bytes(b"vocals")
+        return out
+
+    monkeypatch.setattr(audio, "separate_vocals", fake_sep)
+
+    first = pipeline.separate_media(videos, out_dir, report=lambda _msg: None)
+    assert len(first["separated"]) == 2
+    assert first["skipped"] == []
+    assert (out_dir / "Show S01E01.vocals.flac").is_file()
+    assert (out_dir / "Show S01E02.vocals.flac").is_file()
+    assert calls == ["fp32", "fp32"]
+
+    second = pipeline.separate_media(videos, out_dir, report=lambda _msg: None)
+    assert second["separated"] == []
+    assert len(second["skipped"]) == 2
+    assert len(calls) == 2
+
+    third = pipeline.separate_media(videos, out_dir, overwrite=True, report=lambda _msg: None)
+    assert len(third["separated"]) == 2
+    assert len(calls) == 4

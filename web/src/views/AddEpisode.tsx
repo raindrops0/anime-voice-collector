@@ -9,7 +9,7 @@ import {
   type SubtitleStyles as Styles,
 } from "../api";
 import { cn } from "cn";
-import { CheckIcon, CopyIcon, SearchIcon } from "lucide-react";
+import { CheckIcon, ChevronDownIcon, ChevronRightIcon, CopyIcon, SearchIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -17,6 +17,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Spinner } from "@/components/ui/spinner";
+import { BatchImport } from "../components/BatchImport";
 import { Note } from "../components/Notes";
 import { Section } from "../components/Section";
 import { Choice } from "../components/Choice";
@@ -27,12 +28,11 @@ import { Tip } from "../components/Tip";
 import { minutes, nextEpisodeName } from "../format";
 import {
   batchRows,
-  fileName,
+  isExistingStatus,
   namePrefix,
-  repeats,
+  type ExistingEpisodes,
   type Kind,
   type Pairs,
-  type Row,
 } from "../batch";
 import {
   currentLanguage,
@@ -232,46 +232,106 @@ function FfmpegSteps({ canInstall, onDone }: { canInstall: boolean; onDone: () =
   );
 }
 
-/* The command that adds an episode in a terminal, with a button that copies it. The parts in <> are to be
-   filled in, and look it. */
-function AddCommand({ workspace }: { workspace: string }) {
-  const [copied, setCopied] = useState(false);
-  const command = `uv run avoc add "${workspace}" <video> --subs <subtitles>`;
+/* Quote a CLI argument when it holds spaces, quotes, or shell metacharacters. */
+function quoteArg(value: string): string {
+  const cleaned = value.trim().replace(/^["']|["']$/g, "");
+  return /[\s"'&()[\];$|<>]/.test(cleaned) ? `"${cleaned.replace(/"/g, '\\"')}"` : cleaned;
+}
+
+/* The command that mirrors the current form options, collapsed by default. */
+function AddCommand({
+  commands,
+  separateCommand,
+}: {
+  commands: string[];
+  separateCommand?: string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState<"add" | "sep" | null>(null);
+  const text = commands.join("\n");
   const box = useRef<HTMLPreElement>(null);
-  /* Browsers allow the clipboard only on a secure page, which a server opened from another machine over plain
-     http is not; there the command is selected instead, ready for Ctrl+C. */
-  const copy = async () => {
+  const sepBox = useRef<HTMLPreElement>(null);
+  const copy = async (
+    which: "add" | "sep",
+    value: string,
+    ref: React.RefObject<HTMLPreElement | null>,
+  ) => {
     try {
-      await navigator.clipboard.writeText(command);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      await navigator.clipboard.writeText(value);
+      setCopied(which);
+      setTimeout(() => setCopied(null), 1500);
     } catch {
-      if (box.current) getSelection()?.selectAllChildren(box.current);
+      if (ref.current) getSelection()?.selectAllChildren(ref.current);
     }
   };
-  const label = copied ? tr("已复制", "Copied") : tr("复制", "Copy");
   return (
-    <div className="relative mt-1">
-      <pre
-        ref={box}
-        className="rounded-lg bg-muted py-2 pr-10 pl-2.5 font-mono text-xs break-all whitespace-pre-wrap text-foreground"
+    <div className="flex flex-col gap-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-fit cursor-pointer items-center gap-1 text-xs text-muted-foreground hover:text-foreground"
       >
-        uv run avoc add "{workspace}" <span className="text-muted-foreground">{"<video>"}</span>
-        {" --subs "}
-        <span className="text-muted-foreground">{"<subtitles>"}</span>
-      </pre>
-      <Tip text={label}>
-        <Button
-          type="button"
-          variant="ghost"
-          size="icon-sm"
-          className="absolute top-1 right-1"
-          aria-label={label}
-          onClick={copy}
-        >
-          {copied ? <CheckIcon /> : <CopyIcon />}
-        </Button>
-      </Tip>
+        {open ? (
+          <ChevronDownIcon className="size-3.5" />
+        ) : (
+          <ChevronRightIcon className="size-3.5" />
+        )}
+        {tr("查看对应命令行（同步当前界面选项）", "Show equivalent CLI command (synced with form)")}
+      </button>
+      {open && (
+        <div className="flex flex-col gap-2">
+          <div className="relative">
+            <pre
+              ref={box}
+              className="m-0 max-h-[160px] overflow-auto rounded-lg bg-muted py-2 pr-10 pl-2.5 font-mono text-xs break-all whitespace-pre-wrap text-foreground"
+            >
+              {text}
+            </pre>
+            <Tip text={copied === "add" ? tr("已复制", "Copied") : tr("复制", "Copy")}>
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="absolute top-1 right-1"
+                aria-label={copied === "add" ? tr("已复制", "Copied") : tr("复制", "Copy")}
+                onClick={() => copy("add", text, box)}
+              >
+                {copied === "add" ? <CheckIcon /> : <CopyIcon />}
+              </Button>
+            </Tip>
+          </div>
+          {separateCommand && (
+            <div className="flex flex-col gap-1">
+              <Note>
+                {tr(
+                  "如需提前单独批量分离人声（后续可在上方选择「使用单独的人声文件夹」）：",
+                  'To run batch voice separation alone first (then pick "Use a separate vocals folder" above):',
+                )}
+              </Note>
+              <div className="relative">
+                <pre
+                  ref={sepBox}
+                  className="m-0 rounded-lg bg-muted py-2 pr-10 pl-2.5 font-mono text-xs break-all whitespace-pre-wrap text-foreground"
+                >
+                  {separateCommand}
+                </pre>
+                <Tip text={copied === "sep" ? tr("已复制", "Copied") : tr("复制", "Copy")}>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="icon-sm"
+                    className="absolute top-1 right-1"
+                    aria-label={copied === "sep" ? tr("已复制", "Copied") : tr("复制", "Copy")}
+                    onClick={() => copy("sep", separateCommand, sepBox)}
+                  >
+                    {copied === "sep" ? <CheckIcon /> : <CopyIcon />}
+                  </Button>
+                </Tip>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -464,86 +524,6 @@ function TrackNote({ tracks, spoken }: { tracks: AudioTracks; spoken: string }) 
   );
 }
 
-/* The episodes found in the folders, one line each: ticked ones are added in this order. One that cannot be added
-   says why and cannot be ticked. */
-function BatchRows({
-  rows,
-  unticked,
-  setUnticked,
-}: {
-  rows: Row[];
-  unticked: Set<number>;
-  setUnticked: (next: Set<number>) => void;
-}) {
-  const toggle = (number: number) => {
-    const next = new Set(unticked);
-    if (next.has(number)) next.delete(number);
-    else next.add(number);
-    setUnticked(next);
-  };
-  return (
-    <div className="mt-1.5 flex flex-col gap-0.5">
-      {rows.map((r) => (
-        <label
-          key={r.number}
-          className={cn(
-            "-mx-1.5 flex items-start gap-2 rounded-md px-1.5 py-0.5 text-[13px]",
-            r.problem ? "text-muted-foreground" : "cursor-pointer hover:bg-muted/60",
-          )}
-        >
-          <Checkbox
-            className="mt-0.5"
-            disabled={!!r.problem}
-            checked={!r.problem && !unticked.has(r.number)}
-            onCheckedChange={() => toggle(r.number)}
-          />
-          <span className="min-w-0">
-            <b className={cn(!r.problem && "text-foreground")}>{r.name}</b>
-            {r.problem && <span className="text-xs text-warning"> · {r.problem}</span>}
-            {r.video && (
-              <span className="block max-w-[560px] truncate text-xs text-muted-foreground">
-                {fileName(r.video)}
-                {r.subtitles && ` ／ ${fileName(r.subtitles)}`}
-                {r.display && ` ／ ${fileName(r.display)}`}
-              </span>
-            )}
-          </span>
-        </label>
-      ))}
-    </div>
-  );
-}
-
-/* When some episode has two files of a kind, such as two encodes, a box to keep only the files whose name holds
-   some text. */
-function NarrowBox({
-  value,
-  onChange,
-  what,
-}: {
-  value: string;
-  onChange: (value: string) => void;
-  what: string;
-}) {
-  return (
-    <div className="mt-1.5 flex items-center gap-2 text-[13px]">
-      <span className="text-muted-foreground">
-        {tr(
-          `部分剧集匹配到多个${what}，仅保留文件名包含`,
-          `Some episodes have more than one ${what}; use only names with`,
-        )}
-      </span>
-      <Input
-        className="h-7 max-w-[140px]"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={tr("例如 x265", "such as x265")}
-      />
-      <span className="text-muted-foreground">{tr("的文件", "")}</span>
-    </div>
-  );
-}
-
 /* Where each episode of a queue stands. */
 function QueueList({ queue }: { queue: NonNullable<Adding["queue"]> }) {
   const marks = {
@@ -607,17 +587,15 @@ export function AddEpisode({
   allChecks = false,
 }: AddEpisodeProps) {
   const text = needsText();
-  const last = [...state.episodes].reverse().find((e) => e.offset != null);
   const [video, setVideo] = useState("");
   const [subtitles, setSubtitles] = useState("");
   const [displaySubtitles, setDisplaySubtitles] = useState("");
   /* How to get the vocals: separate with the built-in model, use the video's audio as-is, or give a vocal file. */
   const [separation, setSeparation] = useState<"separate" | "skip" | "file">("separate");
   const [vocals, setVocals] = useState("");
-  /* An episode whose subtitle timing jumped has no one offset to carry over, so the next is measured too. */
-  const [offset, setOffset] = useState(
-    last && (last.offset_parts ?? 1) === 1 ? String(last.offset) : "",
-  );
+  const [moveVocals, setMoveVocals] = useState(true);
+  /* Always starts empty so each episode's timing is measured on its own instead of carrying over an older offset. */
+  const [offset, setOffset] = useState("");
   /* Empty lets the server take the next free epNN. The rule is the server's validate_name. */
   const [name, setName] = useState("");
   const badName = !!name.trim() && !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name.trim());
@@ -627,16 +605,40 @@ export function AddEpisode({
      the GPU check, so the first time can take a few seconds. */
   const [checks, setChecks] = useState<Check[] | null>(null);
   const [checking, setChecking] = useState(false);
+  const checkSeq = useRef(0);
   const check = () => {
+    const seq = ++checkSeq.current;
     setChecking(true);
     call<Check[]>("/api/doctor")
-      .then(setChecks)
-      .catch(() => setChecks([]))
-      .finally(() => setChecking(false));
+      .then((list) => {
+        if (seq === checkSeq.current) setChecks(list);
+      })
+      .catch((e: Error) => {
+        if (seq === checkSeq.current) {
+          setChecks([
+            {
+              topic: "doctor",
+              ok: false,
+              required: false,
+              can_install: false,
+              text: tr(`运行环境检查失败：${e.message}`, `Environment check failed: ${e.message}`),
+              fix: "",
+            },
+          ]);
+        }
+      })
+      .finally(() => {
+        if (seq === checkSeq.current) setChecking(false);
+      });
   };
   /* The server writes the checks in the page language, so they are fetched again when it changes. */
   const language = currentLanguage();
-  useEffect(check, [language]);
+  useEffect(() => {
+    check();
+    return () => {
+      checkSeq.current += 1;
+    };
+  }, [language]);
   /* Several episodes at once: a video folder and a subtitle folder, paired by episode number on the server. The
      first ticked episode stands for all of them in the audio track and subtitle style checks below. */
   const [several, setSeveral] = useState(false);
@@ -644,28 +646,65 @@ export function AddEpisode({
     videos: "",
     subtitles: "",
     display_subtitles: "",
+    vocals: "",
   });
   const [filters, setFilters] = useState<Record<Kind, string>>({
     videos: "",
     subtitles: "",
     display_subtitles: "",
+    vocals: "",
   });
   const [prefix, setPrefix] = useState(() => namePrefix(state.episodes.map((e) => e.name)));
   const [unticked, setUnticked] = useState(new Set<number>());
   const [pairs, setPairs] = useState<{ for: string; found: Pairs | { error: string } } | null>(
     null,
   );
-  const pairsKey = JSON.stringify([folders.videos, folders.subtitles, folders.display_subtitles]);
+  const batchVocalsFolder = separation === "file" ? folders.vocals : "";
+  const pairsKey = JSON.stringify([
+    folders.videos,
+    folders.subtitles,
+    folders.display_subtitles,
+    batchVocalsFolder,
+  ]);
+  const prevFolders = useRef({
+    videos: folders.videos,
+    subtitles: folders.subtitles,
+    display_subtitles: folders.display_subtitles,
+    vocals: batchVocalsFolder,
+  });
   useEffect(() => {
-    setUnticked(new Set());
-    setFilters({ videos: "", subtitles: "", display_subtitles: "" });
-  }, [pairsKey]);
+    const prev = prevFolders.current;
+    const next = {
+      videos: folders.videos,
+      subtitles: folders.subtitles,
+      display_subtitles: folders.display_subtitles,
+      vocals: batchVocalsFolder,
+    };
+    prevFolders.current = next;
+    if (prev.videos !== next.videos) setUnticked(new Set());
+    setFilters((f) => {
+      let changed = false;
+      const updated = { ...f };
+      for (const k of ["videos", "subtitles", "display_subtitles", "vocals"] as const) {
+        if (prev[k] !== next[k] && updated[k] !== "") {
+          updated[k] = "";
+          changed = true;
+        }
+      }
+      return changed ? updated : f;
+    });
+  }, [folders.videos, folders.subtitles, folders.display_subtitles, batchVocalsFolder]);
   useEffect(() => {
-    if (!several || !folders.videos.trim() || !folders.subtitles.trim()) return;
+    if (!several || !folders.videos.trim()) return;
     let current = true;
     const timer = setTimeout(
       () =>
-        call<Pairs>("/api/add/pairs", folders)
+        call<Pairs>("/api/add/pairs", {
+          videos: folders.videos,
+          subtitles: folders.subtitles,
+          display_subtitles: folders.display_subtitles,
+          vocals: batchVocalsFolder,
+        })
           .then((found) => current && setPairs({ for: pairsKey, found }))
           .catch((e: Error) => current && setPairs({ for: pairsKey, found: { error: e.message } })),
       300,
@@ -678,9 +717,24 @@ export function AddEpisode({
   }, [several, pairsKey]);
   const paired = pairs?.for === pairsKey ? pairs.found : null;
   const foundPairs = paired && "episodes" in paired ? paired : null;
-  const taken = new Set(state.episodes.map((e) => e.name));
-  const rows = foundPairs ? batchRows(foundPairs, prefix, filters, taken) : [];
+  const existing: ExistingEpisodes = {
+    imported: new Set(state.episodes.map((e) => e.name)),
+    unfinished: new Set(Object.keys(state.skipped || {})),
+    queued: new Set([
+      ...(adding?.state === "running" && adding.episode ? [adding.episode] : []),
+      ...(adding?.queue ?? [])
+        .filter((q) => q.state === "running" || q.state === "waiting")
+        .map((q) => q.episode),
+    ]),
+  };
+  const rows = foundPairs
+    ? batchRows(foundPairs, prefix, filters, existing, {
+        hasSubtitlesFolder: !!folders.subtitles.trim(),
+        requireVocals: separation === "file",
+      })
+    : [];
   const ticked = rows.filter((r) => !r.problem && !unticked.has(r.number));
+  const neededEpisodes = rows.filter((r) => !isExistingStatus(r.status)).map((r) => r.number);
   const first = ticked[0];
   const videoPath = several ? (first?.video ?? "") : video;
   const subtitlePath = several ? (first?.subtitles ?? "") : subtitles;
@@ -740,15 +794,16 @@ export function AddEpisode({
     for: string;
     found: LocalSubtitlesResult;
   } | null>(null);
+  const localTarget = several ? folders.videos : video;
   useEffect(() => {
-    const path = video.trim();
-    if (several || !path) return;
+    const path = localTarget.trim();
+    if (!path) return;
     let current = true;
     const timer = setTimeout(
       () =>
         call<LocalSubtitlesResult>("/api/subtitles/local", { path })
           .then((f) => {
-            if (current) setLocalAnswer({ for: video, found: f });
+            if (current) setLocalAnswer({ for: localTarget, found: f });
           })
           .catch(() => {}),
       300,
@@ -757,9 +812,9 @@ export function AddEpisode({
       current = false;
       clearTimeout(timer);
     };
-  }, [several, video]);
+  }, [localTarget]);
   const localSubs =
-    !several && video.trim() && localAnswer?.for === video ? localAnswer.found : null;
+    localTarget.trim() && localAnswer?.for === localTarget ? localAnswer.found : null;
   const progress = useRef<HTMLDivElement>(null);
   const run = async (body: object, url = "/api/add") => {
     setBusy(true);
@@ -806,11 +861,13 @@ export function AddEpisode({
             video: r.video,
             subtitles: r.subtitles,
             display_subtitles: r.display ?? "",
+            vocals: separation === "file" ? (r.vocals ?? "") : "",
           })),
           offset: seconds,
           styles: same ? null : styles,
           spoken: spoken || null,
           skip_separation: separation === "skip",
+          move_vocals: separation === "file" && moveVocals,
         },
         "/api/add/queue",
       );
@@ -822,6 +879,7 @@ export function AddEpisode({
       display_subtitles: displaySubtitles,
       vocals: separation === "file" ? vocals : "",
       skip_separation: separation === "skip",
+      move_vocals: separation === "file" && moveVocals,
       offset: seconds,
       styles,
       spoken: spoken || null,
@@ -1124,14 +1182,7 @@ export function AddEpisode({
               ["one", tr("单集导入", "One")],
               ["many", tr("批量导入", "Several, one after another")],
             ]}
-            onPick={(v) => {
-              const many = v === "many";
-              setSeveral(many);
-              if (many && separation === "file") setSeparation("separate");
-              /* Episodes from one source can differ by a second (S2 of one test anime: -1.30 and -0.67), so a
-                 queue measures each by default. */
-              if (many) setOffset("");
-            }}
+            onPick={(v) => setSeveral(v === "many")}
           />
         </Section>
         {!several && (
@@ -1147,96 +1198,23 @@ export function AddEpisode({
           </Section>
         )}
         {several && (
-          <>
-            <Section title={tr("文件夹", "Folders")}>
-              <PathInput
-                kind="folder"
-                value={folders.videos}
-                onChange={(v) => setFolders({ ...folders, videos: v })}
-                placeholder={tr("视频所在文件夹", "Folder with the videos")}
-                toast={toast}
-              />
-              {foundPairs && repeats(foundPairs, "videos") && (
-                <NarrowBox
-                  what={tr("视频", "video")}
-                  value={filters.videos}
-                  onChange={(v) => setFilters({ ...filters, videos: v })}
-                />
-              )}
-              <PathInput
-                kind="folder"
-                value={folders.subtitles}
-                onChange={(v) => setFolders({ ...folders, subtitles: v })}
-                placeholder={tr("主字幕所在文件夹", "Folder with the main subtitles")}
-                toast={toast}
-              />
-              {foundPairs && repeats(foundPairs, "subtitles") && (
-                <NarrowBox
-                  what={tr("字幕", "subtitle file")}
-                  value={filters.subtitles}
-                  onChange={(v) => setFilters({ ...filters, subtitles: v })}
-                />
-              )}
-              <PathInput
-                kind="folder"
-                value={folders.display_subtitles}
-                onChange={(v) => setFolders({ ...folders, display_subtitles: v })}
-                placeholder={tr(
-                  "辅助字幕所在文件夹（可选）",
-                  "Folder with the secondary subtitles (optional)",
-                )}
-                toast={toast}
-              />
-              {foundPairs && repeats(foundPairs, "display_subtitles") && (
-                <NarrowBox
-                  what={tr("辅助字幕", "secondary subtitle file")}
-                  value={filters.display_subtitles}
-                  onChange={(v) => setFilters({ ...filters, display_subtitles: v })}
-                />
-              )}
-              <Note>
-                {tr(
-                  "按文件名中的集数自动配对（如 S02E03、[03]、- 03），视频与字幕可位于同一文件夹。",
-                  "Files are paired by the episode number in their names, such as S02E03, [03] or - 03. The videos and subtitles may share a folder.",
-                )}
-              </Note>
-            </Section>
-            <Section title={tr("待导入剧集", "Episodes to add")}>
-              <div className="flex items-center gap-2 text-[13px]">
-                <span className="text-muted-foreground">{tr("集名前缀：", "Names:")}</span>
-                <Input
-                  className="h-7 max-w-[160px]"
-                  value={prefix}
-                  onChange={(e) => setPrefix(e.target.value)}
-                />
-                <span className="text-muted-foreground">
-                  {tr("后接集数，例如 ", "then the number, such as ")}
-                  {`${prefix.trim()}01`}
-                </span>
-              </div>
-              {paired && "error" in paired && <Note warn>{paired.error}</Note>}
-              {foundPairs && rows.length === 0 && (
-                <Note warn>
-                  {tr(
-                    "未在文件夹中找到含集数的视频或字幕文件",
-                    "No videos or subtitles with an episode number were found",
-                  )}
-                </Note>
-              )}
-              <BatchRows rows={rows} unticked={unticked} setUnticked={setUnticked} />
-              {foundPairs && foundPairs.no_number.length > 0 && (
-                <Note>
-                  {tr(
-                    `已忽略 ${foundPairs.no_number.length} 个未包含集数的文件：`,
-                    `${many(foundPairs.no_number.length, "file")} with no episode number left out: `,
-                  )}
-                  {foundPairs.no_number.slice(0, 3).map(fileName).join(" ／ ")}
-                  {foundPairs.no_number.length > 3 && " …"}
-                </Note>
-              )}
-              {first && trackNote}
-            </Section>
-          </>
+          <BatchImport
+            folders={folders}
+            setFolders={setFolders}
+            filters={filters}
+            setFilters={setFilters}
+            prefix={prefix}
+            setPrefix={setPrefix}
+            paired={paired}
+            foundPairs={foundPairs}
+            rows={rows}
+            existing={existing}
+            unticked={unticked}
+            setUnticked={setUnticked}
+            onOpenFinder={(role) => setFinderRole(role)}
+            trackNote={first ? trackNote : null}
+            toast={toast}
+          />
         )}
         <Section title={tr("说话语言", "Language the characters speak")}>
           {/* Each language once. The one the audio track gives (Japanese when it has no tag) is marked, and
@@ -1265,12 +1243,13 @@ export function AddEpisode({
         </Section>
         <Section title={tr("人声分离", "Voice separation")}>
           <Choice<"separate" | "skip" | "file">
-            value={several && separation === "file" ? "separate" : separation}
+            value={separation}
             options={
               several
                 ? [
                     ["separate", tr("内置分离", "Built-in separation")],
                     ["skip", tr("已是纯人声（跳过）", "Already vocals (skip)")],
+                    ["file", tr("使用单独的人声文件夹", "Use a separate vocals folder")],
                   ]
                 : [
                     ["separate", tr("内置分离", "Built-in separation")],
@@ -1292,17 +1271,45 @@ export function AddEpisode({
               toast={toast}
             />
           )}
+          {several && separation === "file" && (
+            <PathInput
+              kind="folder"
+              value={folders.vocals}
+              onChange={(v) => setFolders({ ...folders, vocals: v })}
+              placeholder={tr(
+                "人声音频所在文件夹（按集数自动配对，如 avoc separate 的输出目录）",
+                "Folder with vocal audio files (paired by episode number, e.g. from avoc separate)",
+              )}
+              toast={toast}
+            />
+          )}
+          {separation === "file" && (
+            <label className="mt-1 flex w-fit cursor-pointer items-center gap-2 text-[13px] text-foreground select-none">
+              <Checkbox checked={moveVocals} onCheckedChange={(v) => setMoveVocals(v === true)} />
+              <span>
+                {tr(
+                  "切分成功后将人声文件移动到每集的 separated 目录",
+                  "Move the vocal file into each episode's separated folder after cutting succeeds",
+                )}
+              </span>
+            </label>
+          )}
           <Note>
             {separation === "skip"
               ? tr(
                   "直接使用视频音轨作为人声，跳过内置分离。适用于已通过外部工具分离人声的视频，可节省时间并避免二次处理损伤音质。",
                   "Uses the video's audio track directly as vocals without running separation. Use this when the video's audio was already separated in another tool, to save time and avoid separating twice.",
                 )
-              : separation === "file" && !several
-                ? tr(
-                    "跳过内置分离，直接使用该人声文件切分片段并导出。其采样率与时长需与视频音轨一致。",
-                    "Skips built-in separation and cuts clips from this vocal file instead. Its sample rate and duration must match the video's audio track.",
-                  )
+              : separation === "file"
+                ? several
+                  ? tr(
+                      "跳过内置分离，按集数配对使用该文件夹中的人声音频（可用 `avoc separate <视频文件夹>` 提前批量生成）。每集的采样率与时长需与对应视频音轨一致。",
+                      "Skips built-in separation and pairs vocal files from this folder by episode number (can be pre-generated with `avoc separate <video-folder>`). Sample rate and duration must match each video.",
+                    )
+                  : tr(
+                      "跳过内置分离，直接使用该人声文件切分片段并导出。其采样率与时长需与视频音轨一致。",
+                      "Skips built-in separation and cuts clips from this vocal file instead. Its sample rate and duration must match the video's audio track.",
+                    )
                 : tr(
                     "使用内置模型从视频音轨分离人声；若视频音轨已是纯人声，可选择「已是纯人声（跳过）」以加快处理。",
                     'Separates vocals from the video\'s audio with the built-in model. If the video already has separated vocals, choose "Already vocals (skip)".',
@@ -1434,18 +1441,13 @@ export function AddEpisode({
           <Note>
             {several
               ? tr(
-                  "字幕与音频的时间差（秒）。留空则逐集自动检测；手动填写则应用于本次所有剧集。",
-                  "How many seconds to add to the subtitle times so they line up with the sound. Left empty, each episode is measured on its own: episodes from the same source and subtitle group can differ by half a second or more. Filled in, every episode uses this value.",
+                  "字幕与音频的时间差（秒）。默认留空逐集自动检测；手动填写则应用于本次所有剧集。",
+                  "How many seconds to add to the subtitle times so they line up with the sound. Left empty, each episode is measured on its own. Filled in, every episode uses this value.",
                 )
-              : last
-                ? tr(
-                    "字幕与音频的时间差（秒），已默认沿用上一集的数值。若更换了片源或字幕组，请清空以重新检测。",
-                    "How many seconds to add to the subtitle times so they line up with the sound. It is the same for every episode from the same source and subtitle group, so the last episode's value is filled in. For another source or subtitle group, empty it to measure again.",
-                  )
-                : tr(
-                    "字幕与音频的时间差（秒）。留空将自动检测，并供后续同片源剧集沿用。",
-                    "How many seconds to add to the subtitle times so they line up with the sound. Later episodes from the same source and subtitle group get the measured value filled in.",
-                  )}
+              : tr(
+                  "字幕与音频的时间差（秒）。默认留空自动检测；仅在已知准确数值时手动填写。",
+                  "How many seconds to add to the subtitle times so they line up with the sound. Left empty, it is measured automatically; fill it in only when you already know the exact offset.",
+                )}
           </Note>
         </Section>
         {!several && (
@@ -1511,20 +1513,89 @@ export function AddEpisode({
               : tr("开始导入", "Start")}
           </Button>
         </div>
-        <Note>
-          {tr("也可通过命令行导入：", "You can also add one in a terminal:")}
-          <AddCommand workspace={state.workspace} />
-        </Note>
+        <AddCommand
+          commands={(() => {
+            const build = (
+              vid: string,
+              sub: string,
+              disp: string,
+              voc: string,
+              epName: string,
+              customStyles: string[] | null,
+            ) => {
+              const parts = [
+                "uv run avoc add",
+                quoteArg(state.workspace),
+                vid.trim() ? quoteArg(vid) : "<video>",
+                "--subs",
+                sub.trim() ? quoteArg(sub) : "<subtitles>",
+              ];
+              if (disp.trim()) parts.push("--display-subs", quoteArg(disp));
+              if (separation === "skip") parts.push("--skip-separation");
+              else if (separation === "file" && voc.trim()) {
+                parts.push("--vocals", quoteArg(voc));
+                if (moveVocals) parts.push("--move-vocals");
+              }
+              if (spoken) parts.push("--spoken", spoken);
+              if (offset.trim()) parts.push("--offset", offset.trim());
+              if (customStyles && customStyles.length > 0) {
+                parts.push("--styles", quoteArg(customStyles.join(",")));
+              }
+              if (epName.trim()) parts.push("--name", epName.trim());
+              return parts.join(" ");
+            };
+            const currentStyles = found?.styles
+              ? found.styles.map((s) => s.name).filter((n) => chosen.has(n))
+              : null;
+            const starting = read?.picked
+              ? startingStyles(read.picked, read.style_languages ?? {}, heard, text)
+              : [];
+            const stylesChanged =
+              currentStyles !== null &&
+              (currentStyles.length !== starting.length || !starting.every((s) => chosen.has(s)));
+            const styleArg = stylesChanged ? currentStyles : null;
+            if (several) {
+              if (ticked.length === 0) {
+                return [build("", "", "", "", `${prefix.trim() || "ep"}01`, styleArg)];
+              }
+              return ticked.map((r) =>
+                build(
+                  r.video ?? "",
+                  r.subtitles ?? "",
+                  r.display ?? "",
+                  r.vocals ?? "",
+                  r.name,
+                  styleArg,
+                ),
+              );
+            }
+            return [build(video, subtitles, displaySubtitles, vocals, name, styleArg)];
+          })()}
+          separateCommand={
+            several
+              ? `uv run avoc separate ${folders.videos.trim() ? quoteArg(folders.videos) : "<videos-folder>"}${spoken ? ` --spoken ${spoken}` : ""}`
+              : undefined
+          }
+        />
       </form>
       <SubtitleFinderDialog
         open={finderRole !== null}
         onClose={() => setFinderRole(null)}
         role={finderRole ?? "main"}
-        video={video}
+        video={localTarget}
+        batch={several}
+        neededEpisodes={several ? neededEpisodes : undefined}
         initialLocal={localSubs}
-        onPicked={(path) => {
-          if (finderRole === "display") setDisplaySubtitles(path);
-          else setSubtitles(path);
+        onPicked={(path, pickedRole) => {
+          if (several) {
+            if (pickedRole === "display")
+              setFolders((prev) => ({ ...prev, display_subtitles: path }));
+            else setFolders((prev) => ({ ...prev, subtitles: path }));
+          } else if (pickedRole === "display") {
+            setDisplaySubtitles(path);
+          } else {
+            setSubtitles(path);
+          }
         }}
         onKeysChanged={(nextKeys) => {
           setLocalAnswer((prev) =>
@@ -1540,7 +1611,7 @@ export function AddEpisode({
 export function AddDialog({ onClose, ...props }: AddEpisodeProps & { onClose: () => void }) {
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="max-h-[80vh] overflow-y-auto sm:max-w-[680px]">
+      <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-[860px]">
         <DialogHeader>
           <DialogTitle>{tr("导入剧集", "Add an episode")}</DialogTitle>
         </DialogHeader>

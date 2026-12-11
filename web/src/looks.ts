@@ -4,6 +4,7 @@
    look of the pill on their lines. */
 export const LOOKS = {
   confirmed: "bg-success/10 text-success",
+  recheck: "bg-warning/15 text-warning",
   auto: "border-dashed border-muted-foreground/50 bg-muted text-muted-foreground",
   review: "border-dashed border-warning/70 bg-warning/15 text-warning",
   unlabeled: "bg-muted text-muted-foreground",

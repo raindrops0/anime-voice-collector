@@ -1221,3 +1221,98 @@ def test_a_connection_the_browser_closed_is_not_printed() -> None:
         assert [c["message"] for c in shown] == ["other"]
     finally:
         loop.close()
+
+
+def test_waiting_role_lists_similar_voiceprint_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Before a target character reaches MIN_GUESS_LABELS, Characters -> maybe ranks unchecked
+    clips by voiceprint similarity to their confirmed lines so the user can find the rest."""
+    from avoc.service import WorkspaceService
+
+    monkeypatch.setattr("avoc.service.MIN_GUESS_LABELS", 10)
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    # 12 clips of A (enough for classifier), 4 clips of B (waiting), 2 clips of C (other).
+    a = np.array([1.0, 0.0, 0.0])
+    b = np.array([0.0, 1.0, 0.0])
+    c = np.array([0.0, 0.5, np.sqrt(0.75)])
+    vecs = np.array([a] * 12 + [b] * 4 + [c] * 2, dtype=float)
+    spans = [{"start": 2.0 * i, "end": 2.0 * i + 1.5} for i in range(len(vecs))]
+    episode(root / "episodes", "ep1", vecs, spans)
+    ws = WorkspaceService(root, ("redimnet2-b6",), grouping="redimnet2-b6", background=False)
+    try:
+        clips = ws.workspace.clips
+        # Confirm 11 of A and 2 of C (as OTHER), then add B with only 2 confirmed clips (< 10).
+        ws.operations.execute("label", {"clips": [x.id for x in clips[:11]], "label": "A"})
+        ws.operations.execute("label", {"clips": [x.id for x in clips[16:18]], "label": OTHER})
+        ws.operations.execute("label", {"clips": [clips[12].id, clips[13].id], "label": "B"})
+        assert "B" in ws.summary()["model"]["waiting"]
+        # Both full role_clips and only_maybe return B's remaining clips at the top with similarity.
+        missed = ws.role_clips("B", only_maybe=True)
+        assert [m["id"] for m in missed[:2]] == [clips[14].id, clips[15].id]
+        assert all(m["maybe"] and m["maybe_similarity"] == pytest.approx(1.0) for m in missed[:2])
+        full = ws.role_clips("B")
+        confirmed_ids = [x["id"] for x in full if x["label"] == "B"]
+        maybe_ids = [x["id"] for x in full if x.get("maybe")]
+        assert confirmed_ids == [clips[12].id, clips[13].id]
+        assert maybe_ids[:2] == [clips[14].id, clips[15].id]
+    finally:
+        ws.close()
+
+
+def test_familiar_threshold_uses_per_character_bar_when_enough_labels() -> None:
+    """A steady character's tight similarity bar is not dragged down by an expressive one."""
+    rng = np.random.default_rng(7)
+    # 20 tight clips of A (~0.99 self-similarity), 20 looser clips of B (~0.80 self-similarity),
+    # 10 clips of OTHER, plus one test clip near A at ~0.85 similarity (stranger to A, yet above
+    # B's looser bar).
+    base_a = np.array([1.0, 0.0, 0.0, 0.0])
+    base_b = np.array([0.0, 1.0, 0.0, 0.0])
+    base_o = np.array([0.0, 0.0, 1.0, 0.0])
+    a_vecs = base_a + rng.normal(0, 0.01, (20, 4))
+    b_vecs = base_b + rng.normal(0, 0.35, (20, 4))
+    o_vecs = base_o + rng.normal(0, 0.05, (10, 4))
+    stranger_near_a = np.array([[0.94, 0.0, 0.0, np.sqrt(1.0 - 0.94**2)]])
+    features = np.vstack([a_vecs, b_vecs, o_vecs, stranger_near_a])
+    features /= np.linalg.norm(features, axis=1, keepdims=True)
+    answers = _answers(A=list(range(20)), B=list(range(20, 40)), other=list(range(40, 50)))
+    trained = train_and_predict(features, ["A", "B"], answers, {}, min_labels=10)
+    probe = trained.guesses[50]
+    assert probe.names[0] == "A"
+    assert trained.threshold is not None and probe.similarity > trained.threshold
+    # Per-character bar catches the stranger even though it is above the pooled bar.
+    assert probe.familiar is False
+
+
+def test_groups_include_other_clusters_confident_other_clips(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With include_other=True, unconfirmed lines confidently guessed as OTHER are grouped so new
+    characters in later episodes can be discovered."""
+    from avoc.service import WorkspaceService
+
+    monkeypatch.setattr("avoc.service.MIN_GUESS_LABELS", 10)
+    root = tmp_path / "ws"
+    (root / "episodes").mkdir(parents=True)
+    a = np.array([1.0, 0.0, 0.0])
+    b = np.array([0.0, 1.0, 0.0])
+    c = np.array([0.0, 0.5, np.sqrt(0.75)])
+    # 20 clips of A (enough for familiar_threshold + classifier), 25 of B (confirmed OTHER so
+    # OTHER's bias is strong), 3 unlabeled clips of a new character C.
+    vecs = np.array([a] * 20 + [b] * 25 + [c] * 3, dtype=float)
+    spans = [{"start": 2.0 * i, "end": 2.0 * i + 1.5} for i in range(len(vecs))]
+    episode(root / "episodes", "ep1", vecs, spans)
+    ws = WorkspaceService(root, ("redimnet2-b6",), grouping="redimnet2-b6", background=False)
+    try:
+        clips = ws.workspace.clips
+        ws.operations.execute("label", {"clips": [x.id for x in clips[:20]], "label": "A"})
+        ws.operations.execute("label", {"clips": [x.id for x in clips[20:45]], "label": OTHER})
+        # C's unlabeled clips are confidently guessed as OTHER -> excluded from default groups.
+        assert all(ws.status(x) == "auto" for x in clips[45:])
+        assert ws.groups("ep1") == []
+        found = ws.groups("ep1", include_other=True)
+        assert len(found) == 1
+        assert [x["id"] for x in found[0]["clips"]] == [x.id for x in clips[45:]]
+    finally:
+        ws.close()

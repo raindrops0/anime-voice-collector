@@ -27,6 +27,9 @@ def run_export(
     plan: dict[str, Any], job: str | None = None, cancelled: Any = None
 ) -> dict[str, Any]:
     out = Path(plan["out"])
+    resolved_out = out.resolve()
+    if resolved_out == resolved_out.parent:
+        raise ValueError("Cannot export directly into a drive or filesystem root; pick a subfolder")
     receipt = out / "export.json"
     if job and receipt.is_file():
         saved = json.loads(receipt.read_text(encoding="utf-8"))
@@ -35,7 +38,7 @@ def run_export(
     if out.exists() and (not out.is_dir() or any(out.iterdir())):
         raise ValueError("The export folder is not empty; choose another folder")
     stage = out.parent / f".{out.name}.{job or uuid4().hex}.partial"
-    if stage.resolve().parent != out.resolve().parent:
+    if stage.resolve().parent != resolved_out.parent:
         raise ValueError("The temporary export must stay beside the chosen folder")
     assigned = {name: [ExportClip(**c) for c in clips] for name, clips in plan["assigned"].items()}
     try:
@@ -96,10 +99,33 @@ def run_export(
             encoding="utf-8",
         )
         # The chosen directory becomes visible only after all of its files are ready.
-        if out.exists():
-            out.rmdir()
-        stage.rename(out)
+        _publish_stage(stage, out)
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
     return {**result, "next": str(free_export_folder(Path(plan["workspace"])))}
+
+
+def _publish_stage(stage: Path, out: Path) -> None:
+    """Move `stage` into `out`, retrying briefly on Windows file-handle locks and falling back
+    to moving items inside an existing empty `out` folder if `out` itself cannot be removed."""
+    import time
+
+    if not out.exists():
+        for attempt in range(5):
+            try:
+                stage.rename(out)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.15)
+    try:
+        out.rmdir()
+        stage.rename(out)
+        return
+    except PermissionError:
+        out.mkdir(parents=True, exist_ok=True)
+        for entry in sorted(stage.iterdir(), key=lambda p: p.name == "export.json"):
+            shutil.move(str(entry), str(out / entry.name))
+        shutil.rmtree(stage, ignore_errors=True)
