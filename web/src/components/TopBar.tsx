@@ -1,13 +1,5 @@
 import { cn } from "cn";
-import {
-  ArrowUpCircleIcon,
-  ChevronDownIcon,
-  DownloadIcon,
-  FolderOpenIcon,
-  MoonIcon,
-  PlusIcon,
-  SunIcon,
-} from "lucide-react";
+import { ChevronDownIcon, DownloadIcon, MoonIcon, PlusIcon, SunIcon } from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -19,9 +11,7 @@ import {
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
-import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
-import type { UpdateStatus } from "../api";
 import { lines, many, tr } from "../language";
 import { TODO_COUNT } from "../looks";
 import { withKeys } from "./Keys";
@@ -60,9 +50,8 @@ interface TopBarProps {
   setEpisode: (name: string) => void;
   /* Left out in the online demo, which cannot add episodes. */
   onAdd?: () => void;
-  /* Open the workspace switcher panel (omitted in online demo). */
-  onWorkspaces?: () => void;
-  workspaceName?: string;
+  /* Workspace switcher popover button (omitted in online demo). */
+  workspaces?: ReactNode;
   /* How many episodes were left unfinished, shown beside "Add an episode". */
   unfinished: number;
   view: View;
@@ -82,9 +71,10 @@ interface TopBarProps {
   onTheme: () => void;
   onLanguage: () => void;
   onGuide: () => void;
-  onHelp: () => void;
-  update?: UpdateStatus | null;
-  onUpdate?: () => void;
+  /* Keyboard shortcuts popover button. */
+  help: ReactNode;
+  /* Updates popover button (omitted in online demo). */
+  updates?: ReactNode;
 }
 
 /* A box of view tabs, in the look of shadcn's tabs. They stay plain buttons: each one only switches the view. */
@@ -164,24 +154,7 @@ export function TopBar(p: TopBarProps) {
         </svg>
         <span className="max-[860px]:hidden">avoc</span>
       </div>
-      {p.onWorkspaces && (
-        <Tip
-          text={tr(
-            `切换工作区（当前：${p.workspaceName ?? ""}）`,
-            `Switch workspace (current: ${p.workspaceName ?? ""})`,
-          )}
-        >
-          <Button
-            variant="ghost"
-            size="sm"
-            className="h-7 max-w-36 flex-none gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
-            onClick={p.onWorkspaces}
-          >
-            <FolderOpenIcon className="size-3.5 shrink-0" />
-            <span className="truncate max-[1020px]:hidden">{p.workspaceName}</span>
-          </Button>
-        </Tip>
-      )}
+      {p.workspaces}
       <TabBox>
         <DropdownMenu>
           <Tip
@@ -282,49 +255,7 @@ export function TopBar(p: TopBarProps) {
         </Button>
       </Tip>
       <LanguageButton onSwitch={p.onLanguage} />
-      {p.onUpdate &&
-        (() => {
-          const hasNew = Boolean(
-            p.update &&
-            p.update.available &&
-            p.update.latest &&
-            p.update.latest.version !== p.update.skipped_version,
-          );
-          const tipText = hasNew
-            ? tr(
-                `发现新版本 v${p.update?.latest?.version}，点击查看或更新`,
-                `New version v${p.update?.latest?.version} available. Click to view or update`,
-              )
-            : tr(
-                `版本与更新（当前 v${p.update?.current_version ?? ""}）`,
-                `Updates (current v${p.update?.current_version ?? ""})`,
-              );
-          return (
-            <Tip text={tipText}>
-              {hasNew ? (
-                <Button
-                  variant="outline"
-                  size="sm"
-                  className="flex-none border-primary/40 bg-primary/10 text-primary hover:bg-primary/15"
-                  onClick={p.onUpdate}
-                >
-                  <ArrowUpCircleIcon />
-                  <span>v{p.update?.latest?.version}</span>
-                </Button>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  className="flex-none"
-                  onClick={p.onUpdate}
-                  aria-label={tipText}
-                >
-                  <ArrowUpCircleIcon />
-                </Button>
-              )}
-            </Tip>
-          );
-        })()}
+      {p.updates}
       <Tip text={themeText}>
         <Button
           variant="ghost"
@@ -352,17 +283,7 @@ export function TopBar(p: TopBarProps) {
           {tr("指南", "Guide")}
         </Button>
       </Tip>
-      <Tip text={tr("全部快捷键", "All shortcuts")}>
-        <Button
-          variant="ghost"
-          size="sm"
-          className="flex-none"
-          onClick={p.onHelp}
-          aria-label={tr("全部快捷键", "All shortcuts")}
-        >
-          <Kbd>?</Kbd>
-        </Button>
-      </Tip>
+      {p.help}
     </header>
   );
 }

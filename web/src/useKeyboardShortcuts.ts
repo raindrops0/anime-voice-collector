@@ -57,6 +57,9 @@ export function useKeyboardShortcuts(h: ShortcutHandlers) {
         if (e.key === "Escape") {
           h.setHelp(false);
           h.setAddOpen(false);
+        } else if (h.help && e.key === "?") {
+          e.preventDefault();
+          h.setHelp(false);
         }
         return;
       }

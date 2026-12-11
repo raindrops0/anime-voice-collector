@@ -1344,7 +1344,7 @@ export function App() {
 
   useKeyboardShortcuts({
     enabled: !!state?.episodes.length,
-    blocked: !!crop || renaming || workspacesOpen,
+    blocked: !!crop || renaming || workspacesOpen || updateOpen,
     help,
     addOpen,
     guide,
@@ -1382,10 +1382,11 @@ export function App() {
     watch.observe(bar);
     return () => watch.disconnect();
   }, []);
-  /* Messages show above everything. At the bottom they would cover a dialog's buttons, so while one is open they
-     move to the top of the window. Otherwise they sit just above the bottom bar, whose height changes when its
-     chips wrap to a second row. */
-  const dialog = !!crop || renaming || help || addOpen || updateOpen || workspacesOpen;
+  /* Messages show above everything. At the bottom they would cover a modal dialog's buttons, so while one is open
+     they move to the top of the window. Top-bar popovers hang from the top, so they stay out of the bottom toast's
+     way. Otherwise toasts sit just above the bottom bar, whose height changes when its chips wrap to a second row. */
+  const dialog = !!crop || renaming || addOpen;
+  const anyOverlay = dialog || help || updateOpen || workspacesOpen;
 
   const isDemo = Boolean(state?.demo);
   const { updateStatus, setUpdateStatus } = useUpdateStatus(hasState, isDemo);
@@ -1461,8 +1462,19 @@ export function App() {
         episode={episode}
         setEpisode={setEpisode}
         onAdd={state.demo ? undefined : () => setAddOpen(true)}
-        onWorkspaces={state.demo ? undefined : () => setWorkspacesOpen(true)}
-        workspaceName={state.workspace.split(/[/\\]/).filter(Boolean).pop() ?? state.workspace}
+        workspaces={
+          state.demo ? undefined : (
+            <WorkspaceSwitcher
+              open={workspacesOpen}
+              onOpenChange={setWorkspacesOpen}
+              workspaceName={
+                state.workspace.split(/[/\\]/).filter(Boolean).pop() ?? state.workspace
+              }
+              onSwitched={handleWorkspaceSwitched}
+              toast={showToast}
+            />
+          )
+        }
         unfinished={Object.keys(state.skipped || {}).length}
         view={view}
         setView={setView}
@@ -1476,9 +1488,26 @@ export function App() {
         onTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
         onLanguage={switchLanguage}
         onGuide={() => setGuide(true)}
-        onHelp={() => setHelp(true)}
-        update={updateStatus}
-        onUpdate={state.demo ? undefined : () => setUpdateOpen(true)}
+        help={
+          <Help
+            open={help}
+            onOpenChange={setHelp}
+            onGuide={() => {
+              setHelp(false);
+              setGuide(true);
+            }}
+          />
+        }
+        updates={
+          state.demo ? undefined : (
+            <UpdateDialog
+              open={updateOpen}
+              onOpenChange={setUpdateOpen}
+              status={updateStatus}
+              onChange={setUpdateStatus}
+            />
+          )
+        }
       />
       {state.demo && (
         <div className="border-b bg-muted px-[18px] py-1.5 text-[13px] text-muted-foreground">
@@ -1725,15 +1754,6 @@ export function App() {
           onClose={() => setRenaming(false)}
         />
       )}
-      {help && (
-        <Help
-          onClose={() => setHelp(false)}
-          onGuide={() => {
-            setHelp(false);
-            setGuide(true);
-          }}
-        />
-      )}
       {guide && (
         <Guide
           progress={{
@@ -1741,7 +1761,7 @@ export function App() {
             targets: state.roles.filter((r) => r.target).length,
           }}
           demo={!!state.demo}
-          hidden={dialog}
+          hidden={anyOverlay}
           setView={setView}
           onLanguage={pickLanguage}
           onClose={(finished) => {
@@ -1751,21 +1771,6 @@ export function App() {
         />
       )}
       {addOpen && <AddDialog onClose={() => setAddOpen(false)} {...addProps} />}
-      {updateOpen && updateStatus && (
-        <UpdateDialog
-          status={updateStatus}
-          onChange={setUpdateStatus}
-          onClose={() => setUpdateOpen(false)}
-        />
-      )}
-      {!state.demo && (
-        <WorkspaceSwitcher
-          open={workspacesOpen}
-          onClose={() => setWorkspacesOpen(false)}
-          onSwitched={handleWorkspaceSwitched}
-          toast={showToast}
-        />
-      )}
       {toaster}
     </div>
   );
