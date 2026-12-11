@@ -480,13 +480,17 @@ def test_select_by_purity_budget_monotonic_prefix_and_floor() -> None:
         ("c4", 0.900),
         ("c5", 0.550),  # below AUTO_CONFIDENCE floor (0.6)
     ]
-    # Strict 0.995: mean([0.999, 0.995]) = 0.997 >= 0.995; adding 0.980 gives 0.9913 < 0.995.
+    # Strict 0.995: only clips with p >= 0.995 pass (easy clips never subsidize lower-p tail clips).
     strict = select_by_purity_budget(scored, 0.995)
     assert [x[0] for x in strict] == ["c1", "c2"]
 
-    # Balanced 0.99: mean([0.999, 0.995, 0.980]) = 0.9913 >= 0.99; adding 0.900 gives 0.9685 < 0.99.
+    # Balanced 0.99: clips with p >= 0.99 pass; 0.980 is excluded.
     balanced = select_by_purity_budget(scored, 0.99)
-    assert [x[0] for x in balanced] == ["c1", "c2", "c3"]
+    assert [x[0] for x in balanced] == ["c1", "c2"]
+
+    # High recall 0.97: includes 0.980, excludes 0.900.
+    recall = select_by_purity_budget(scored, 0.97)
+    assert [x[0] for x in recall] == ["c1", "c2", "c3"]
 
     # Loose 0.90 still respects the 0.6 floor, excluding c5 (0.55).
     loose = select_by_purity_budget(scored, 0.90)

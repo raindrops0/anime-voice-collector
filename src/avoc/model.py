@@ -59,23 +59,16 @@ def select_by_purity_budget(
     *,
     min_confidence: float = AUTO_CONFIDENCE,
 ) -> list[tuple[Any, float]]:
-    """Select the largest prefix of `(item, calibrated_p)` pairs whose expected purity
-    `mean(p_i) >= min_purity` while enforcing `p_i >= min_confidence`.
+    """Select `(item, calibrated_p)` pairs meeting both the per-clip confidence floor
+    `p_i >= max(min_confidence, min_purity)` and the set purity guarantee `mean(p_i) >= min_purity`.
 
-    Because `p_i` is sorted descending, the running mean is monotonically non-increasing, so a
-    single linear scan finds the exact largest valid set.
+    Enforcing `p_i >= min_purity` per clip prevents hundreds of 0.9999 easy clips from subsidizing
+    low-confidence (0.65–0.90) tail clips into a strict purity preset.
     """
-    eligible = [(item, float(p)) for item, p in scored if float(p) >= min_confidence]
+    floor = max(float(min_confidence), float(min_purity))
+    eligible = [(item, float(p)) for item, p in scored if float(p) >= floor - 1e-12]
     eligible.sort(key=lambda pair: -pair[1])
-    running = 0.0
-    best_k = 0
-    for idx, (_, p) in enumerate(eligible, start=1):
-        running += p
-        if running / idx >= min_purity - 1e-12:
-            best_k = idx
-        else:
-            break
-    return eligible[:best_k]
+    return eligible
 
 
 FAMILIAR_QUANTILE = 0.05
