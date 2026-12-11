@@ -60,6 +60,7 @@ import { Empty } from "./components/Notes";
 import { Stage } from "./components/Stage";
 import { TopBar, type View } from "./components/TopBar";
 import { UpdateDialog } from "./components/UpdateDialog";
+import { WorkspaceSwitcher } from "./components/WorkspaceSwitcher";
 import { currentLanguage, lines, setLanguage, tr, type Language } from "./language";
 import { CONTEXTS, SPEEDS, type Player, type Sound } from "./playback";
 import { currentPurpose, setPurpose, type Purpose } from "./purpose";
@@ -178,6 +179,7 @@ export function App() {
   }, []);
   const [help, setHelp] = useState(false);
   const [updateOpen, setUpdateOpen] = useState(false);
+  const [workspacesOpen, setWorkspacesOpen] = useState(false);
   const [flash, setFlash] = useState<Flash>();
   const pulse = (key: string) => setFlash((f) => ({ key, n: (f?.n ?? 0) + 1 }));
   const [guide, setGuide] = useState(false);
@@ -1319,9 +1321,30 @@ export function App() {
     setGuide(false);
   };
 
+  const handleWorkspaceSwitched = (next: Summary) => {
+    revisionNow.current = next.revision;
+    setState(next);
+    setClips([]);
+    setGroups([]);
+    setPicked({});
+    setPlaced({});
+    setIncoming([]);
+    setMissedNext(null);
+    setSmartIds(null);
+    setCopies({});
+    setRole(null);
+    setFocus(undefined);
+    setListFor(null);
+    const firstEp = next.episodes[0]?.name ?? null;
+    setEpisode(firstEp);
+    setView(firstEp && !next.roles.some((r) => r.confirmed > 0) ? "groups" : "scene");
+    const wsName = next.workspace.split(/[/\\]/).filter(Boolean).pop() ?? next.workspace;
+    showToast(tr(`已切换到工作区「${wsName}」`, `Switched to workspace "${wsName}"`));
+  };
+
   useKeyboardShortcuts({
     enabled: !!state?.episodes.length,
-    blocked: !!crop || renaming,
+    blocked: !!crop || renaming || workspacesOpen,
     help,
     addOpen,
     guide,
@@ -1362,7 +1385,7 @@ export function App() {
   /* Messages show above everything. At the bottom they would cover a dialog's buttons, so while one is open they
      move to the top of the window. Otherwise they sit just above the bottom bar, whose height changes when its
      chips wrap to a second row. */
-  const dialog = !!crop || renaming || help || addOpen || updateOpen;
+  const dialog = !!crop || renaming || help || addOpen || updateOpen || workspacesOpen;
 
   const isDemo = Boolean(state?.demo);
   const { updateStatus, setUpdateStatus } = useUpdateStatus(hasState, isDemo);
@@ -1438,6 +1461,8 @@ export function App() {
         episode={episode}
         setEpisode={setEpisode}
         onAdd={state.demo ? undefined : () => setAddOpen(true)}
+        onWorkspaces={state.demo ? undefined : () => setWorkspacesOpen(true)}
+        workspaceName={state.workspace.split(/[/\\]/).filter(Boolean).pop() ?? state.workspace}
         unfinished={Object.keys(state.skipped || {}).length}
         view={view}
         setView={setView}
@@ -1731,6 +1756,14 @@ export function App() {
           status={updateStatus}
           onChange={setUpdateStatus}
           onClose={() => setUpdateOpen(false)}
+        />
+      )}
+      {!state.demo && (
+        <WorkspaceSwitcher
+          open={workspacesOpen}
+          onClose={() => setWorkspacesOpen(false)}
+          onSwitched={handleWorkspaceSwitched}
+          toast={showToast}
         />
       )}
       {toaster}

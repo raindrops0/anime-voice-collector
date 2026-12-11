@@ -3,6 +3,7 @@ import {
   ArrowUpCircleIcon,
   ChevronDownIcon,
   DownloadIcon,
+  FolderOpenIcon,
   MoonIcon,
   PlusIcon,
   SunIcon,
@@ -59,6 +60,9 @@ interface TopBarProps {
   setEpisode: (name: string) => void;
   /* Left out in the online demo, which cannot add episodes. */
   onAdd?: () => void;
+  /* Open the workspace switcher panel (omitted in online demo). */
+  onWorkspaces?: () => void;
+  workspaceName?: string;
   /* How many episodes were left unfinished, shown beside "Add an episode". */
   unfinished: number;
   view: View;
@@ -160,6 +164,24 @@ export function TopBar(p: TopBarProps) {
         </svg>
         <span className="max-[860px]:hidden">avoc</span>
       </div>
+      {p.onWorkspaces && (
+        <Tip
+          text={tr(
+            `切换工作区（当前：${p.workspaceName ?? ""}）`,
+            `Switch workspace (current: ${p.workspaceName ?? ""})`,
+          )}
+        >
+          <Button
+            variant="ghost"
+            size="sm"
+            className="h-7 max-w-36 flex-none gap-1 px-2 text-xs text-muted-foreground hover:text-foreground"
+            onClick={p.onWorkspaces}
+          >
+            <FolderOpenIcon className="size-3.5 shrink-0" />
+            <span className="truncate max-[1020px]:hidden">{p.workspaceName}</span>
+          </Button>
+        </Tip>
+      )}
       <TabBox>
         <DropdownMenu>
           <Tip

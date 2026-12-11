@@ -401,7 +401,8 @@ def test_download_separation_model_allows_gzip_and_catches_truncation(
     with pytest.raises(RuntimeError, match="Incomplete download"):
         download_separation_model(lambda _: None, models_dir=tmp_path, model="truncated.ckpt")
     assert not (tmp_path / "truncated.ckpt").exists()
-    assert not (tmp_path / "truncated.ckpt.part").exists()
+    # Partial bytes are preserved in .part so the next attempt resumes via HTTP Range.
+    assert (tmp_path / "truncated.ckpt.part").read_bytes() == b"short"
 
 
 def test_carry_on_after_cut_with_skip_separation_does_not_pass_vocals(

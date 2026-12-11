@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import json
 import math
@@ -138,10 +139,96 @@ class WorkspaceService:
         from avoc.playback import Playback
 
         self.playback = Playback(self)
+        from avoc.workspaces import remember_workspace
+
+        with contextlib.suppress(OSError):
+            remember_workspace(root)
         self._apply_edit_overrides()
         self.retrain()
         if background:
             threading.Thread(target=self._quality_setup, daemon=True).start()
+
+    def switch_workspace(self, new_root: Path) -> dict[str, Any]:
+        """Switch the running server in-place to another workspace folder. Refuses if an episode
+        import or background job is currently active so work is never silently interrupted."""
+        from avoc.jobs import Jobs
+        from avoc.playback import Playback
+        from avoc.workspace import detect_workspace_models
+        from avoc.workspaces import remember_workspace
+
+        if self.demo:
+            raise ValueError(say("试用版不支持切换工作区", "The demo cannot switch workspaces"))
+        if self.adding.status()["state"] == "running":
+            raise ValueError(
+                say(
+                    "正在导入剧集，请等待完成或先停止后再切换工作区",
+                    "An episode is being added; wait for it to finish or stop it before switching",
+                )
+            )
+        for job in self.jobs.all():
+            if job.get("state") in ("queued", "running", "cancelling"):
+                raise ValueError(
+                    say(
+                        "有后台任务正在运行，请等待完成后再切换工作区",
+                        "A background job is running; wait for it to finish before switching",
+                    )
+                )
+        resolved = new_root.expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError(
+                say(
+                    f"工作区文件夹不存在：{resolved}",
+                    f"Workspace folder does not exist: {resolved}",
+                )
+            )
+        if resolved == self.workspace.root.resolve():
+            remember_workspace(resolved)
+            return self.summary()
+
+        models = detect_workspace_models(resolved)
+        base = load_workspace(resolved, models, self.grouping_model)
+        with self.lock:
+            with self._reembed_cond:
+                self._reembed_pending.clear()
+                proc = self._reembed_proc
+            if proc is not None:
+                proc.terminate()
+            self.playback.close()
+            self.models = models
+            self._base_workspace = base
+            self.workspace = base
+            self.store = LabelStore(self.workspace.labels_dir)
+
+            def _on_episode_added(name: str) -> None:
+                self.reload()
+                if self.background and name in self.workspace.episodes:
+                    self.playback.want_copy(name)
+
+            self.adding = Adding(resolved, _on_episode_added)
+            self.adding.drop_records(set(self.workspace.episodes))
+            self.jobs = Jobs(self.store.path, self.adding if self.background else None)
+            self.playback = Playback(self)
+            self._weights = None
+            self._trained_revision = -1
+            self.guesses = {}
+            self.trained = {}
+            self.tags = {}
+            self.low = {}
+            self._quality_model = None
+            self._mil_model = None
+            self._temp_cache = None
+            self._whitened_cache = None
+            self._subspace_cache = None
+            self._quality_key = None
+            self._text_cache.clear()
+            self._groups_cache = None
+            self._graph_cache = None
+            self.quality_info = {}
+            self._apply_edit_overrides()
+            self.retrain()
+        with contextlib.suppress(OSError):
+            remember_workspace(resolved)
+        return self.summary()
 
     def reload(self) -> None:
         """Load the workspace again after an episode was added. Labels are kept as they are."""

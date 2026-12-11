@@ -19,6 +19,17 @@ export type {
   UpdateStatus,
 } from "./generated";
 
+export interface WorkspaceInfo {
+  path: string;
+  name: string;
+  missing: boolean;
+  active: boolean;
+  last_opened: string | null;
+  episodes: number;
+  clips: number;
+  targets: { name: string; confirmed: number }[];
+}
+
 export interface AudioTracks {
   tracks: {
     number: number;

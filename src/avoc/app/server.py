@@ -98,6 +98,7 @@ DEMO_OFF = (
     "/api/subtitles",
     "/api/export",
     "/api/update",
+    "/api/workspaces",
 )
 """What the online demo turns off: everything that reads or writes files on the server's disk
 outside the workspace, or starts long work on it. Commands that add or export are refused in
@@ -105,7 +106,9 @@ outside the workspace, or starts long work on it. Commands that add or export ar
 
 
 def _demo_off(method: str, path: str) -> bool:
-    if path == "/api/doctor" or path == "/api/update" or path.startswith("/api/update/"):
+    if path in ("/api/doctor", "/api/update", "/api/workspaces") or path.startswith(
+        ("/api/update/", "/api/workspaces/")
+    ):
         return True
     return method == "POST" and any(path == p or path.startswith(p + "/") for p in DEMO_OFF)
 
@@ -300,6 +303,31 @@ def create_app(
         with state.lock:
             summary = state.summary()
             return {"state": summary, "clips": [state.view(c) for c in state.workspace.clips]}
+
+    @app.get("/api/workspaces")
+    def get_workspaces() -> list[dict[str, Any]]:
+        from avoc.workspaces import list_workspaces
+
+        with state.lock:
+            return list_workspaces(state.workspace.root)
+
+    @app.post("/api/workspaces/switch", response_model=SummaryView)
+    def post_switch_workspace(body: dict[str, Any]) -> dict[str, Any]:
+        raw = str(body.get("path") or "").strip()
+        if not raw:
+            raise ValueError(say("请提供工作区路径", "Please provide a workspace path"))
+        return state.switch_workspace(Path(raw))
+
+    @app.post("/api/workspaces/forget")
+    def post_forget_workspace(body: dict[str, Any]) -> list[dict[str, Any]]:
+        from avoc.workspaces import forget_workspace, list_workspaces
+
+        raw = str(body.get("path") or "").strip()
+        if not raw:
+            raise ValueError(say("请提供工作区路径", "Please provide a workspace path"))
+        forget_workspace(raw)
+        with state.lock:
+            return list_workspaces(state.workspace.root)
 
     @app.get("/api/state", response_model=SummaryView)
     def read_state() -> dict[str, Any]:

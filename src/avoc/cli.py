@@ -91,6 +91,30 @@ def doctor() -> None:
     )
 
 
+@app.command(name="verify-models")
+def verify_models(
+    models_dir: Annotated[
+        Path | None, typer.Option(help="Model cache folder; defaults to avoc's model directory")
+    ] = None,
+) -> None:
+    """Verify SHA-256 integrity of downloaded model files in the local cache."""
+    from avoc.audio import MODELS_DIR
+    from avoc.model_downloads import verify_model_cache
+
+    result = verify_model_cache(models_dir or MODELS_DIR)
+    typer.echo(f"Model cache: {result['directory']}")
+    typer.echo(f"  Verified:  {len(result['ok'])}")
+    if result["missing"]:
+        typer.echo(f"  Missing:   {', '.join(result['missing'])}", err=True)
+    if result["corrupt"]:
+        names = ", ".join(f"{c['file']} ({c['reason']})" for c in result["corrupt"])
+        typer.echo(f"  Corrupt:   {names}", err=True)
+    if result["untracked"]:
+        typer.echo(f"  Untracked: {', '.join(result['untracked'])}")
+    if not result["valid"]:
+        raise typer.Exit(1)
+
+
 @app.command()
 def update(
     check_only: Annotated[
