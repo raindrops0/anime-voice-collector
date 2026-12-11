@@ -120,6 +120,7 @@ def prepare(
     spoken: str | None = None,
     skip_separation: bool = False,
     move_vocals: bool = False,
+    move_audio: bool = False,
 ) -> dict[str, Any]:
     """Each subtitle line is a clip. When the subtitles are in the spoken language alone, an entry
     where two people speak becomes one clip per person (see `turn_lines` in
@@ -220,6 +221,7 @@ def prepare(
             )
         )
     out.mkdir(parents=True)
+    source_audio = audio
     if audio is None:
         audio = out / "source.flac"
         extract_audio(video, audio, track or 0)
@@ -300,7 +302,18 @@ def prepare(
     )
     if not rows:
         raise ValueError(say("字幕全都落在音轨外面", "All subtitles fall outside the audio track"))
-    unlink_after: Path | None = None
+    unlink_after: list[Path] = []
+    if move_audio and source_audio is not None:
+        dest_audio = out / f"source{source_audio.suffix or '.flac'}"
+        if source_audio.resolve() != dest_audio.resolve():
+            try:
+                os.link(source_audio, dest_audio)
+            except OSError:
+                shutil.copy2(source_audio, dest_audio)
+            unlink_after.append(source_audio)
+        if vocals == source_audio:
+            vocals = dest_audio
+        audio = dest_audio
     if move_vocals and source_vocals is not None:
         # Place a copy/hardlink into the episode folder and only unlink the user's source vocal
         # file after `segments.json` and `episode.json` are saved, so a late error or interrupt
@@ -314,12 +327,12 @@ def prepare(
                     os.link(source_vocals, dest)
                 except OSError:
                     shutil.copy2(source_vocals, dest)
-                unlink_after = source_vocals
+                unlink_after.append(source_vocals)
             vocals = dest
         else:
             dest = sep_dir / f"{source_vocals.stem}.flac"
             shutil.move(str(vocals), str(dest))
-            unlink_after = source_vocals
+            unlink_after.append(source_vocals)
             vocals = dest
     episode = {
         "schema": "episode.v1",
@@ -341,8 +354,8 @@ def prepare(
     }
     write_json(out / "segments.json", rows)
     save_episode(out, episode)
-    if unlink_after is not None:
-        unlink_after.unlink(missing_ok=True)
+    for path in unlink_after:
+        path.unlink(missing_ok=True)
     return {
         "episode": name,
         "segments": len(rows),
@@ -651,6 +664,7 @@ def add_episode(
     vocals: Path | None = None,
     skip_separation: bool = False,
     move_vocals: bool = False,
+    move_audio: bool = False,
 ) -> dict[str, Any]:
     """One command adds one episode: `prepare`, the few voiceprints the interface needs, and the
     secondary subtitles if given. `report` gets one line for each step. `styles` are the subtitle
@@ -803,6 +817,7 @@ def add_episode(
                 spoken,
                 skip_separation,
                 move_vocals,
+                move_audio,
             )
         except BaseException:
             if out.exists():
@@ -992,18 +1007,11 @@ def separate_media(
     if pending:
         download_separation_model(report, MODELS_DIR)
 
-    total = len(pending)
-    for idx, (item, dest) in enumerate(pending, 1):
-        report(
-            say(
-                f"[{idx}/{total}] 正在分离人声：{item.name}",
-                f"[{idx}/{total}] Separating vocals: {item.name}",
-            )
-        )
-        with tempfile.TemporaryDirectory(
-            prefix=".avoc-sep-", dir=target_dir, ignore_cleanup_errors=True
-        ) as tmp:
-            tmp_path = Path(tmp)
+    from concurrent.futures import Future, ThreadPoolExecutor
+
+    def _prepare_item(item: Path) -> tuple[Path, Path, int]:
+        tmp_path = Path(tempfile.mkdtemp(prefix=".avoc-sep-", dir=target_dir))
+        try:
             tracks = audio_tracks(item)
             if not tracks and not can_read(item):
                 raise ValueError(
@@ -1018,14 +1026,47 @@ def separate_media(
             extracted = tmp_path / "source.flac"
             extract_audio(item, extracted, track or 0)
             info = audio_info(extracted)
-            produced = separate_vocals(
-                extracted,
-                tmp_path / "out",
-                MODELS_DIR,
-                info.sample_rate,
-                precision=chosen_precision,
-            )
-            shutil.move(str(produced), str(dest))
-            done.append(str(dest))
+            return tmp_path, extracted, info.sample_rate
+        except BaseException:
+            shutil.rmtree(tmp_path, ignore_errors=True)
+            raise
+
+    total = len(pending)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="avoc-sep-prep") as prep_pool:
+        next_future: Future[tuple[Path, Path, int]] | None = (
+            prep_pool.submit(_prepare_item, pending[0][0]) if pending else None
+        )
+        try:
+            for idx, (item, dest) in enumerate(pending, 1):
+                assert next_future is not None
+                tmp_path, extracted, sample_rate = next_future.result()
+                next_future = (
+                    prep_pool.submit(_prepare_item, pending[idx][0]) if idx < total else None
+                )
+                try:
+                    report(
+                        say(
+                            f"[{idx}/{total}] 正在分离人声：{item.name}",
+                            f"[{idx}/{total}] Separating vocals: {item.name}",
+                        )
+                    )
+                    produced = separate_vocals(
+                        extracted,
+                        tmp_path / "out",
+                        MODELS_DIR,
+                        sample_rate,
+                        precision=chosen_precision,
+                    )
+                    shutil.move(str(produced), str(dest))
+                    done.append(str(dest))
+                finally:
+                    shutil.rmtree(tmp_path, ignore_errors=True)
+        finally:
+            if next_future is not None and not next_future.cancel():
+                try:
+                    leftover_tmp, _, _ = next_future.result()
+                    shutil.rmtree(leftover_tmp, ignore_errors=True)
+                except BaseException:
+                    pass
 
     return {"out": str(target_dir), "separated": done, "skipped": skipped}

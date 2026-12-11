@@ -232,6 +232,13 @@ def add(
         Path | None,
         typer.Option(help="Separate original audio track; if omitted, it is taken from the video"),
     ] = None,
+    move_audio: Annotated[
+        bool,
+        typer.Option(
+            "--move-audio",
+            help="Move the given audio file into the episode folder after cutting succeeds",
+        ),
+    ] = False,
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,
@@ -293,6 +300,7 @@ def add(
             vocals=vocals,
             skip_separation=skip_separation,
             move_vocals=move_vocals,
+            move_audio=move_audio,
         )
     except ValueError as exc:
         typer.echo(say(f"出错：{exc}", f"Error: {exc}"), err=True)
@@ -318,6 +326,13 @@ def prepare(
         Path | None,
         typer.Option(help="Separate original audio track; if omitted, it is taken from the video"),
     ] = None,
+    move_audio: Annotated[
+        bool,
+        typer.Option(
+            "--move-audio",
+            help="Move the given audio file into the episode folder after cutting succeeds",
+        ),
+    ] = False,
     vocals: Annotated[
         Path | None, typer.Option(help="Reuse an existing vocal track at its original sample rate")
     ] = None,

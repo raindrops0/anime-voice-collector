@@ -94,7 +94,13 @@ class WorkspaceService:
         self._base_workspace = load_workspace(root, models, grouping)
         self.workspace = self._base_workspace
         self.store = LabelStore(self.workspace.labels_dir)
-        self.adding = Adding(root, lambda _: self.reload())
+
+        def _on_episode_added(name: str) -> None:
+            self.reload()
+            if self.background and name in self.workspace.episodes:
+                self.playback.want_copy(name)
+
+        self.adding = Adding(root, _on_episode_added)
         self.adding.drop_records(set(self.workspace.episodes))
         self.lock = threading.RLock()
         self._reembed_cond = threading.Condition(threading.Lock())
