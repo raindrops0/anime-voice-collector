@@ -255,7 +255,7 @@ export function Stage({
       if (!clip) return;
       setDraftRange(range ? { forId: clip.id, ...range } : null);
     },
-    [clip],
+    [clip, setDraftRange],
   );
   const hasDraftRange = !!activeRange;
   useEffect(() => {

@@ -1,5 +1,12 @@
 import { cn } from "cn";
-import { ChevronDownIcon, DownloadIcon, MoonIcon, PlusIcon, SunIcon } from "lucide-react";
+import {
+  ArrowUpCircleIcon,
+  ChevronDownIcon,
+  DownloadIcon,
+  MoonIcon,
+  PlusIcon,
+  SunIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 import {
@@ -13,6 +20,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { Kbd } from "@/components/ui/kbd";
 import { Spinner } from "@/components/ui/spinner";
+import type { UpdateStatus } from "../api";
 import { lines, many, tr } from "../language";
 import { TODO_COUNT } from "../looks";
 import { withKeys } from "./Keys";
@@ -71,6 +79,8 @@ interface TopBarProps {
   onLanguage: () => void;
   onGuide: () => void;
   onHelp: () => void;
+  update?: UpdateStatus | null;
+  onUpdate?: () => void;
 }
 
 /* A box of view tabs, in the look of shadcn's tabs. They stay plain buttons: each one only switches the view. */
@@ -250,6 +260,49 @@ export function TopBar(p: TopBarProps) {
         </Button>
       </Tip>
       <LanguageButton onSwitch={p.onLanguage} />
+      {p.onUpdate &&
+        (() => {
+          const hasNew = Boolean(
+            p.update &&
+            p.update.available &&
+            p.update.latest &&
+            p.update.latest.version !== p.update.skipped_version,
+          );
+          const tipText = hasNew
+            ? tr(
+                `发现新版本 v${p.update?.latest?.version}，点击查看或更新`,
+                `New version v${p.update?.latest?.version} available. Click to view or update`,
+              )
+            : tr(
+                `版本与更新（当前 v${p.update?.current_version ?? ""}）`,
+                `Updates (current v${p.update?.current_version ?? ""})`,
+              );
+          return (
+            <Tip text={tipText}>
+              {hasNew ? (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  className="flex-none border-primary/40 bg-primary/10 text-primary hover:bg-primary/15"
+                  onClick={p.onUpdate}
+                >
+                  <ArrowUpCircleIcon />
+                  <span>v{p.update?.latest?.version}</span>
+                </Button>
+              ) : (
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  className="flex-none"
+                  onClick={p.onUpdate}
+                  aria-label={tipText}
+                >
+                  <ArrowUpCircleIcon />
+                </Button>
+              )}
+            </Tip>
+          );
+        })()}
       <Tip text={themeText}>
         <Button
           variant="ghost"

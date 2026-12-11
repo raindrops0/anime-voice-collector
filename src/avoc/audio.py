@@ -11,7 +11,8 @@ from pathlib import Path
 
 import soundfile as sf
 
-SEPARATION_MODEL = "mel_band_roformer_kim_ft2_bleedless_unwa.ckpt"
+SEPARATION_MODEL = "mel_band_roformer_vocals_becruily.ckpt"
+SEPARATION_MODEL_CPU = "Kim_Vocal_2.onnx"
 MODELS_DIR = Path("models")
 """Where the voice separation model is kept: `models` in the folder avoc was started in."""
 PRECISIONS = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
@@ -132,7 +133,10 @@ def download_separation_model(
     from avoc.language import say
 
     class Reporting(Separator):
-        def download_file_if_not_exists(self, url: str, output_path: str) -> None:
+        def download_file_if_not_exists(
+            self, url: str, output_path: str, verify_checksum: bool = False
+        ) -> None:
+            del verify_checksum
             target = Path(output_path)
             if target.is_file():
                 return

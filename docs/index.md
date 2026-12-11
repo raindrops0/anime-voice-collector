@@ -29,7 +29,7 @@ What each part of the app does, and every option in it.
 ## Plans and contributing
 
 - [ROADMAP.md](ROADMAP.md) owns planned user-facing features and platform support.
-- [CONTRIBUTING.md](CONTRIBUTING.md) owns development setup, checks, web builds and releases.
+- [CONTRIBUTING.md](CONTRIBUTING.md) owns development setup, checks, web builds, common web pitfalls and releases.
 - [UI_DESIGN.md](UI_DESIGN.md) owns interface conventions for appearance and interaction.
 
 [USAGE.md](USAGE.md) only says where its old sections moved.

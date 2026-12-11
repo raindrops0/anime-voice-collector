@@ -281,7 +281,7 @@ def prepare(
     # exactly what is said in it. Others are cut one entry at a time, as before.
     by_turns = list(subtitle_languages(subtitles, styles)) == [spoken]
     if by_turns:
-        lines = [(x.start, x.end) for x in turn_lines(subtitles, styles)]
+        lines = [(x.start, x.end) for x in turn_lines(subtitles, styles, spoken)]
     # Remove duplicate times from bilingual subtitles. Do not join adjacent lines. Each line's ends
     # move inward to its voice (see stages/trim.py); nothing is dropped.
     spans = sorted({(max(0.0, a), min(source.duration, b)) for a, b in shift_lines(lines, parts)})
@@ -343,19 +343,44 @@ def prepare(
 
 def tightened(analysis: Path, spans: list[tuple[float, float]]) -> list[dict[str, float]]:
     """One clip per subtitle span, its ends moved inward to the voice in the separated vocals
-    (`analysis` is their 16 kHz copy). The span itself is kept as `line_start` and `line_end`."""
+    (`analysis` is their 16 kHz copy). Adjacent spans that share an exact boundary (such as
+    multi-speaker turns split from one subtitle entry) have their internal cut point refined to
+    the acoustic silence valley before trimming, while the original subtitle span is kept as
+    `line_start` and `line_end`."""
     import soundfile as sf
 
-    from avoc.stages.trim import voice_span
+    from avoc.stages.trim import frame_levels, split_turn_acoustically, voice_span
 
     audio, rate = sf.read(str(analysis), dtype="float32", always_2d=True)
     mono = audio[:, 0]
+    levels = frame_levels(mono, rate)
+
+    # Refine internal boundaries of touching multi-turn chains to acoustic silence valleys.
+    working = list(spans)
+    idx = 0
+    while idx < len(spans):
+        end_idx = idx
+        while end_idx + 1 < len(spans) and abs(spans[end_idx][1] - spans[end_idx + 1][0]) < 1e-6:
+            end_idx += 1
+        if end_idx > idx:
+            chain = spans[idx : end_idx + 1]
+            weights = [max(b - a, 1e-3) for a, b in chain]
+            refined = split_turn_acoustically(
+                mono, rate, chain[0][0], chain[-1][1], weights, levels=levels
+            )
+            working[idx : end_idx + 1] = refined
+        idx = end_idx + 1
+
     rows = []
-    for i, (a, b) in enumerate(spans):
-        prev_end = spans[i - 1][1] if i > 0 else None
-        next_start = spans[i + 1][0] if i + 1 < len(spans) else None
-        start, end = voice_span(mono, rate, a, b, prev_end=prev_end, next_start=next_start)
+    running_max_end: float | None = None
+    for i, ((a, b), (wa, wb)) in enumerate(zip(spans, working, strict=True)):
+        prev_end = running_max_end
+        next_start = working[i + 1][0] if i + 1 < len(working) else None
+        start, end = voice_span(
+            mono, rate, wa, wb, prev_end=prev_end, next_start=next_start, levels=levels
+        )
         rows.append({"start": start, "end": end, "line_start": a, "line_end": b})
+        running_max_end = wb if running_max_end is None else max(running_max_end, wb)
     return rows
 
 

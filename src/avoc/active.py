@@ -1,0 +1,164 @@
+"""Active learning scheduling and adaptive mutual-kNN graph clustering.
+
+These two pieces target the highest-leverage human bottleneck: deciding which unlabeled lines
+give the most information per click, and grouping unlabeled lines before enough labels exist for
+a classifier.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+
+def active_learning_order(
+    guesses: dict[int, Any],
+    graph: Any,
+    candidate_rows: list[int],
+    *,
+    limit: int | None = None,
+    diversity_penalty: float = 0.5,
+) -> list[tuple[int, float]]:
+    """Rank unlabeled candidate rows by expected information gain per human label.
+
+    Each candidate's base value is `normalized_entropy * (0.25 + unlabeled_density)`:
+    - `normalized_entropy` measures how uncertain the current classifier is on that clip.
+    - `unlabeled_density` is the clip's total affinity to *other unlabeled* candidates in the
+      voiceprint graph, measuring how many neighboring clips are likely to flip once this one is
+      labeled.
+
+    When `diversity_penalty > 0` and `limit` is set, greedy submodular suppression down-weights
+    candidates strongly connected to already-selected ones so a batch covers distinct voices and
+    emotions instead of repeating near-duplicates.
+    """
+    import numpy as np
+
+    if not candidate_rows:
+        return []
+    n_total = graph.shape[0] if graph is not None else (max(candidate_rows) + 1)
+    unlabeled_mask = np.zeros(n_total, dtype=np.float64)
+    for r in candidate_rows:
+        if 0 <= r < n_total:
+            unlabeled_mask[r] = 1.0
+
+    if graph is not None and n_total > 0:
+        density_all = np.asarray(graph @ unlabeled_mask).ravel()
+        max_d = float(density_all[candidate_rows].max()) if candidate_rows else 0.0
+        if max_d > 1e-12:
+            density_all = density_all / max_d
+    else:
+        density_all = np.ones(n_total, dtype=np.float64)
+
+    base_scores = np.zeros(len(candidate_rows), dtype=np.float64)
+    for idx, row in enumerate(candidate_rows):
+        guess = guesses.get(row)
+        if guess is None or not guess.probabilities:
+            entropy = 1.0
+        else:
+            probs = np.array([p for p in guess.probabilities if p > 0.0], dtype=np.float64)
+            if len(probs) <= 1:
+                entropy = 0.0
+            else:
+                probs = probs / probs.sum()
+                entropy = float(-np.sum(probs * np.log(probs)) / np.log(len(probs)))
+        density = float(density_all[row]) if 0 <= row < n_total else 1.0
+        base_scores[idx] = entropy * (0.25 + 0.75 * density)
+
+    if limit is None or diversity_penalty <= 0.0 or graph is None:
+        order = np.argsort(-base_scores, kind="stable")
+        picked = order[:limit] if limit is not None else order
+        return [(candidate_rows[int(i)], round(float(base_scores[int(i)]), 4)) for i in picked]
+
+    # Greedy submodular diversity selection over the top pool.
+    k_pick = min(limit, len(candidate_rows))
+    row_to_local = {r: i for i, r in enumerate(candidate_rows)}
+    remaining = base_scores.copy()
+    selected: list[tuple[int, float]] = []
+    for _ in range(k_pick):
+        best_local = int(np.argmax(remaining))
+        best_score = float(remaining[best_local])
+        if best_score < 0.0:
+            break
+        best_row = candidate_rows[best_local]
+        selected.append((best_row, round(best_score, 4)))
+        remaining[best_local] = -1.0
+        # Suppress close graph neighbors of the selected clip.
+        start_ptr = graph.indptr[best_row]
+        end_ptr = graph.indptr[best_row + 1]
+        for col, weight in zip(
+            graph.indices[start_ptr:end_ptr], graph.data[start_ptr:end_ptr], strict=True
+        ):
+            local_nb = row_to_local.get(int(col))
+            if local_nb is not None and remaining[local_nb] > 0.0:
+                remaining[local_nb] *= max(0.0, 1.0 - diversity_penalty * float(weight))
+    return selected
+
+
+def cluster_mutual_knn(
+    features: Any,
+    rows: list[int],
+    *,
+    k: int = 12,
+    min_similarity: float = 0.58,
+    min_size: int = 2,
+    iterations: int = 25,
+) -> list[list[int]]:
+    """Group unlabeled clips using a fused-feature mutual-kNN graph and weighted label propagation.
+
+    Two clips share an edge only when each lies in the other's `k` nearest cosine neighbors and
+    their cosine similarity is at least `min_similarity`. Reciprocity cuts cross-speaker bridge
+    hubs that cause false merges in fixed-threshold hierarchical clustering, while weighted label
+    propagation splits loosely bridged communities into clean character groups.
+
+    Returns groups as lists of global row indices, largest group first, each of size `>= min_size`.
+    """
+    import numpy as np
+
+    n = len(rows)
+    if n < min_size:
+        return []
+    x = np.asarray(features[rows], dtype=np.float32)
+    norms = np.linalg.norm(x, axis=1, keepdims=True)
+    x = x / np.maximum(norms, 1e-12)
+    sim = x @ x.T
+    np.fill_diagonal(sim, -1.0)
+
+    k_eff = min(k, n - 1)
+    top_idx = np.argpartition(sim, n - k_eff, axis=1)[:, -k_eff:]
+    top_mask = np.zeros((n, n), dtype=bool)
+    top_mask[np.arange(n)[:, None], top_idx] = True
+    mutual = top_mask & top_mask.T & (sim >= min_similarity)
+    weights = np.where(mutual, np.maximum(sim, 0.0) ** 3, 0.0).astype(np.float32)
+
+    # Build adjacency lists once for fast deterministic weighted label propagation.
+    neighbors: list[list[tuple[int, float]]] = []
+    for i in range(n):
+        cols = np.flatnonzero(weights[i] > 0.0)
+        neighbors.append([(int(j), float(weights[i, j])) for j in cols])
+
+    labels = list(range(n))
+    # Process higher-degree nodes first so dense speaker cores anchor communities.
+    visit_order = sorted(range(n), key=lambda i: (-len(neighbors[i]), i))
+    for _ in range(iterations):
+        changed = False
+        for i in visit_order:
+            nbs = neighbors[i]
+            if not nbs:
+                continue
+            tally: dict[int, float] = {}
+            for j, w in nbs:
+                lbl = labels[j]
+                tally[lbl] = tally.get(lbl, 0.0) + w
+            best_lbl = max(tally.items(), key=lambda kv: (kv[1], -kv[0]))[0]
+            if best_lbl != labels[i]:
+                labels[i] = best_lbl
+                changed = True
+        if not changed:
+            break
+
+    groups_by_label: dict[int, list[int]] = {}
+    for local_i, lbl in enumerate(labels):
+        if neighbors[local_i]:
+            groups_by_label.setdefault(lbl, []).append(rows[local_i])
+    groups = [g for g in groups_by_label.values() if len(g) >= min_size]
+    groups.sort(key=len, reverse=True)
+    return groups

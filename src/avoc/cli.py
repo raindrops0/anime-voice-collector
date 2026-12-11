@@ -9,7 +9,7 @@ from typing import Annotated
 
 import typer
 
-from avoc import pipeline
+from avoc import __version__, pipeline
 from avoc.language import say
 from avoc.stages.captions import marked_note
 
@@ -20,8 +20,25 @@ app = typer.Typer(
 )
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        typer.echo(f"avoc {__version__}")
+        raise typer.Exit()
+
+
 @app.callback()
-def main() -> None:
+def main(
+    version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            "-V",
+            callback=_print_version,
+            is_eager=True,
+            help="Show the installed version and exit",
+        ),
+    ] = False,
+) -> None:
     # The default encoding of a Windows pipe may not be able to show every character.
     for stream in (sys.stdout, sys.stderr):
         if isinstance(stream, io.TextIOWrapper):
@@ -72,6 +89,117 @@ def doctor() -> None:
     typer.echo(
         "All checks passed" if problems == 0 else f"Found {problems} item(s) that need attention"
     )
+
+
+@app.command()
+def update(
+    check_only: Annotated[
+        bool, typer.Option("--check", help="Only check for updates without installing")
+    ] = False,
+    prerelease: Annotated[
+        bool | None,
+        typer.Option(
+            "--prerelease/--stable",
+            help="Use the pre-release or stable release channel (defaults to saved setting)",
+        ),
+    ] = None,
+    mirror: Annotated[
+        str | None,
+        typer.Option(
+            help="Download acceleration: auto, direct, or a custom mirror URL prefix",
+        ),
+    ] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Install without asking for confirmation")
+    ] = False,
+) -> None:
+    """Check for a newer release and install it (Windows zip download) or show git commands."""
+    import os
+    import time
+
+    from avoc.updater import UpdateManager, download_archive, spawn_detached_updater, stage_archive
+
+    manager = UpdateManager()
+    if prerelease is not None or mirror is not None:
+        try:
+            manager.update_settings(
+                channel="prerelease" if prerelease else ("stable" if prerelease is False else None),
+                mirror=mirror,
+            )
+        except ValueError as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(1) from exc
+
+    info = manager.check(force=True)
+    if info["error"]:
+        typer.echo(info["error"], err=True)
+        raise typer.Exit(1)
+
+    latest = info["latest"]
+    typer.echo(
+        f"Current version: v{info['current_version']} ({info['install_mode']}, "
+        f"channel: {info['channel']})"
+    )
+    if not info["available"] or not latest:
+        typer.echo("Already up to date.")
+        return
+
+    tag_note = " (pre-release)" if latest["prerelease"] else ""
+    typer.echo(f"New version available: v{latest['version']}{tag_note}")
+    typer.echo(f"Release page: {latest['release_url']}")
+    if check_only:
+        return
+
+    if info["install_mode"] == "git":
+        typer.echo("This is a git checkout. Update with:")
+        typer.echo("  git pull && uv sync --locked")
+        return
+    if info["install_mode"] != "portable":
+        typer.echo("Automatic update is only supported for the Windows zip download.")
+        return
+    if not latest["zip_url"]:
+        typer.echo(
+            "This release has no Windows zip asset; download it from the release page.", err=True
+        )
+        raise typer.Exit(1)
+
+    if not yes and not typer.confirm(f"Download and install v{latest['version']} now?"):
+        return
+
+    zip_dest = (
+        manager.root
+        / ".runtime"
+        / "updates"
+        / f"anime-voice-collector-v{latest['version']}-windows.zip"
+    )
+    last_print = [0.0]
+
+    def on_progress(done: int, total: int) -> None:
+        now = time.monotonic()
+        if now - last_print[0] < 0.5 and done < total:
+            return
+        last_print[0] = now
+        if total > 0:
+            pct = int(done * 100 / total)
+            typer.echo(
+                f"Downloading... {pct}% ({done // (1024 * 1024)} / {total // (1024 * 1024)} MB)"
+            )
+
+    try:
+        download_archive(
+            latest["zip_url"],
+            zip_dest,
+            mirror=info["mirror"],
+            expected_sha256=latest["zip_sha256"],
+            on_progress=on_progress,
+        )
+        pending = stage_archive(zip_dest, manager.root, latest["version"])
+        typer.echo("Archive verified and unpacked. Launching updater...")
+        spawn_detached_updater(manager.root, pending, wait_pid=os.getpid())
+    except (OSError, ValueError) as exc:
+        typer.echo(f"Update failed: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    typer.echo("Updater started in a new window; this process will now exit.")
 
 
 @app.command()
@@ -567,7 +695,36 @@ def run_app(
     typer.echo(f"Open {url}")
     if open_browser:
         open_when_ready(port)
-    uvicorn.run(create_app(state), host="127.0.0.1", port=port, log_level="warning")
+
+    from avoc.updater import EXIT_UPDATE, UpdateManager
+
+    server_ref: list[uvicorn.Server] = []
+
+    def request_shutdown() -> None:
+        if server_ref:
+            server_ref[0].should_exit = True
+
+    def busy_reason() -> str | None:
+        if state.adding.state == "running":
+            return say(
+                "正在导入剧集，请等待完成后再更新",
+                "An episode is being added; wait until it finishes before updating",
+            )
+        for job in state.jobs.all():
+            if job.get("state") in ("queued", "running", "cancelling"):
+                return say(
+                    "有后台任务正在运行，请等待完成后再更新",
+                    "A background job is running; wait until it finishes before updating",
+                )
+        return None
+
+    updater = UpdateManager(busy_check=busy_reason, on_apply_exit=request_shutdown)
+    asgi = create_app(state, updater=updater)
+    server = uvicorn.Server(uvicorn.Config(asgi, host="127.0.0.1", port=port, log_level="warning"))
+    server_ref.append(server)
+    server.run()
+    if updater.restart_requested:
+        raise typer.Exit(EXIT_UPDATE)
 
 
 @app.command("workspace")

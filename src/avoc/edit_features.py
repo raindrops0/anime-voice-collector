@@ -228,6 +228,13 @@ def apply_overrides(
         spoken=base.spoken,
         quality=quality_mat,
         quality_rows=quality_rows,
+        quality_windows=base.quality_windows,
+        quality_window_rows={
+            cid: idx
+            for cid, idx in base.quality_window_rows.items()
+            if cid not in edits
+            or (edits[cid].get("start") is None and edits[cid].get("end") is None)
+        },
         quality_missing=base.quality_missing,
     )
     return updated, missing
@@ -312,20 +319,15 @@ def compute_batch(
         import torch
         import torchaudio
 
-        from avoc.quality import LAYERS
+        from avoc.quality import extract_wavlm_features
 
         model: Any = torchaudio.pipelines.WAVLM_LARGE.get_model().to(resolved).eval()
         try:
-            with torch.inference_mode():
-                for cid in qual_needed:
-                    wave = torch.from_numpy(np.ascontiguousarray(chunks[cid]))[None].to(resolved)
-                    wave = (wave - wave.mean()) / (wave.std() + 1e-7)
-                    layers, _ = model.extract_features(wave, num_layers=max(LAYERS))
-                    parts = []
-                    for layer in LAYERS:
-                        frames = layers[layer - 1][0]
-                        parts += [frames.mean(0), frames.std(0)]
-                    per_quality[cid] = torch.cat(parts).float().cpu().numpy().astype(np.float16)
+            feats = extract_wavlm_features(
+                model, [chunks[cid] for cid in qual_needed], device=resolved
+            )
+            for cid, vec in zip(qual_needed, feats, strict=True):
+                per_quality[cid] = vec.astype(np.float16)
         finally:
             del model
             gc.collect()

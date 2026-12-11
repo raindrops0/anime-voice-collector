@@ -13,6 +13,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from avoc import __version__
+
 WORKSPACE_PATH = "/api/workspace"
 DEFAULT_PORT = 8765
 TRIED_PORTS = 20
@@ -60,6 +62,7 @@ def server_info(workspace: Path) -> dict[str, Any]:
     started = json.loads(os.environ.get(STARTED_BY, "{}"))
     return {
         "app": "avoc",
+        "version": __version__,
         "workspace": str(workspace.resolve()),
         "pid": os.getpid(),
         **started,

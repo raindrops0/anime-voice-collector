@@ -15,6 +15,8 @@ export type {
   Summary,
   ChangeResult,
   Job,
+  UpdateRelease,
+  UpdateStatus,
 } from "./generated";
 
 export interface AudioTracks {

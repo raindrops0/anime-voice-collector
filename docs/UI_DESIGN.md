@@ -7,6 +7,17 @@ Two words used below:
 - A **chip** is a rounded button with a small picture and a name, like the ones in the bottom bar.
 - A **pill** is a small rounded label inside a line of text, like "Confirmed" or "52%" (the machine's chance, orange when it is not confident).
 
+Contents:
+
+- [What the interface is for](#what-the-interface-is-for)
+- [The same thing looks the same everywhere](#the-same-thing-looks-the-same-everywhere)
+- [Words, errors and numbers](#words-errors-and-numbers)
+- [Color](#color)
+- [Typing](#typing)
+- [Layout](#layout)
+- [Dialogs, lists and forms](#dialogs-lists-and-forms)
+- [Interaction and playback](#interaction-and-playback)
+
 ## What the interface is for
 
 - Avatars are the main way to identify people, and names can be left blank. Until an avatar is cropped, a default picture that is easy to tell apart from the others is shown. Users crop the avatars from the picture themselves.
@@ -34,6 +45,14 @@ Two words used below:
 - **A choice that labels the line shows it most clearly on hover**: under the mouse, a "who is it" chip or a guess on the left gets a solid border in the main color and a light shadow. The machine's top guess keeps its accent background (see [Color](#color)), so the hover look tells which one a click will pick.
 - **The selected line looks the same in every list**: a border in a light main color, the accent background and a light shadow. Only the line is marked, not the box around it, such as a group's card.
 - **Selecting and playing are kept apart.** In a list with tick boxes, the box selects and the rest of the row plays the line. The box takes the whole left end of the row, top to bottom, so it is easy to hit; only that part shows the hand and has its own hover color, so it is clear where it ends.
+
+## Words, errors and numbers
+
+- **Keep Chinese wording concise and formal**, matching the terms in [the glossary](HOW_IT_WORKS.md#glossary). Avoid chatty or spoken phrases such as 「这一句放不了」 or 「认不出」; write 「无法播放」 or 「无法识别」 instead.
+- **Say each note once, in the part that owns it.** Never repeat the same warning or hint across a step bar, a log, a field title, a placeholder and a footer note (such as repeating "slowest step" or "leave blank to detect automatically" in several places). Keep each topic inside its own part of a form: subtitle discovery and embedded subtitle tracks belong in the subtitle section, not under the video path.
+- **Every error or warning explains the cause and what to do next.** Never show a raw command line from FFmpeg, a bare HTTP error code, or a silent blank box when something fails to load (such as a waveform). State in plain words why it failed and how to fix it (for example, if a source video was moved, name the missing path and point to `avoc set-video` or re-adding the episode).
+- **Show numbers that match what the person will actually get.** A character's duration in Characters and Export counts only confirmed clean lines that can be exported, never including lines marked "Low quality". When the same figure appears in two places (such as the character list and the character header), both use the exact same definition.
+- **Never name a theme color in prose.** When a handle or border uses a theme color (`primary` is dark in day mode and white in night mode), describe it by role or shape ("the start and end handles", "the dashed original boundary"), never "the blue line".
 
 ## Color
 
@@ -68,3 +87,24 @@ The colors below are the theme's color names, set in `web/src/index.css`. Use th
 - A chance is never written as 100%: the machine is never certain, so 99.6% shows as 99%. Next to "Maybe someone new" no chance is shown, because it is a chance among the known characters only.
 - Wherever percentages are listed, the page says once, in plain words, that they are the machine's probability; every percentage pill also says so in its hint. A line in "Maybe missed" shows only the chance of the character it may belong to: the chance of its current owner would mostly be the rest of 100%.
 - Short messages show at the bottom, above the bottom bar; **while a dialog is open they show at the top of the window**, so they never cover its buttons.
+
+## Dialogs, lists and forms
+
+- **Anchor variable-height dialogs near the top**, not centered vertically (`top-[8vh]` instead of `top-1/2 -translate-y-1/2`). When a dialog holds collapsible groups or panels that open and close, centering shifts the whole dialog up and down and pulls the clicked row away from the pointer. Size result dialogs to fit long file names and a useful slice of the list (using window height rather than a cramped fixed pixel box).
+- **Shorten long file names in the middle, never only at the end.** Anime file names put the group and title at the start and the episode number, language tag and file extension at the end (`[Group] Long Title - 01 [JPN].ass`). Cutting off the end hides the episode and language; keep both the start and the tail with `…` in the middle, and show the full name on hover.
+- **Do not repeat the same button on every row of a list.** When every row has only one action (such as downloading a subtitle), make the whole row clickable, state the action once in the section title, and show a light hint on the row under the mouse or keyboard focus.
+- **Group many search results into collapsible levels** (for example, by subtitle group or release). Start collapsed when there are several groups and many rows so all groups fit at a glance; start expanded when there is only one group or only a few rows.
+- **Keep related controls together and keep everyday controls on screen.** Put a filter right next to the list it filters, not far above it. Put settings of the same kind side by side (for example, playback context padding next to playback speed). For a tool used during normal labeling, prefer a light, always-visible strip (such as the waveform under the video, with fine-tuning controls collapsed until needed) over a separate popup dialog.
+- **Batch forms show what was matched and skip what is already done.** After picking a folder, list the matched videos right away. Leave episodes that are already imported (or partly added) out of the default selection, and allow picking a subset instead of forcing "all".
+- **Never carry over a per-episode setting that silently breaks the next episode.** Settings that differ from episode to episode, such as subtitle offset, always start at automatic detection rather than reusing the last episode's value.
+- **Keep single-episode, batch and command-line options in step.** When an option is added to one (such as auto-finding subtitles, skipping vocal separation or choosing a separate vocal file), wire it into the others too. Any "equivalent command" shown in a form is built live from the current form values, never written as a fixed string that falls behind.
+- **Every button has one clear, repeatable effect.** Do not leave a separate trigger button that does nothing or unexpectedly changes results that were already loaded by an earlier step.
+
+## Interaction and playback
+
+- **Every user edit can be undone.** Any new editing action (such as trimming a clip's start/end or editing its text) must go through the same undo history and appear in the history panel, never write only to a side table.
+- **Show clearly when an old label needs to be confirmed again.** When a line appears for review because of a newer change (such as an earlier "Not a target" made before a new target character was added, now listed under "Maybe missed"), explain why it is there and let Enter confirm the current choice instead of showing a plain green "Confirmed" pill and silently skipping it.
+- **Never let background updates swallow a key press or hide an error.** An episode finishing in the background must not cause the person's next key press to fail silently, and a background notice must not overwrite an error message.
+- **Keep the waveform playhead and drag preview predictable.** When a clip finishes playing, the playhead stops squarely on the right boundary. Dragging the end handle past the original end previews from the original end boundary so the newly added tail is heard right away; dragging the end handle earlier, or dragging the start handle, previews from the clip's start.
+
+Code-level rules for implementing these (dialog grid overflow, undo and cache invalidation, revision conflicts and Chromium playback speed quirks) are in [CONTRIBUTING.md](CONTRIBUTING.md#common-web-pitfalls).

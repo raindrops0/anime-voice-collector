@@ -200,7 +200,11 @@ def test_prepare_cuts_subtitles_in_the_spoken_language_one_person_at_a_time(
     out = tmp_path / "prepared"
     result = pipeline.prepare(video, subtitles, out, "new", source, 0.0, audio=source, spoken="ja")
     rows = read_json(out / "segments.json")
-    assert [(r["start"], round(r["end"], 3)) for r in rows] == [(1.0, 1.4), (1.4, 2.0), (3.0, 4.0)]
+    assert [(r["start"], round(r["end"], 3)) for r in rows] == [
+        (1.0, 1.25),
+        (1.25, 2.0),
+        (3.0, 4.0),
+    ]
     assert result["by_turns"]
     assert read_json(out / "episode.json")["segmentation"] == "speaker_turns"
 

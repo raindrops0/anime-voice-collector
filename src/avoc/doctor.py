@@ -120,12 +120,23 @@ def checks(where: Path) -> list[Check]:
     """`where` is the folder whose disk is checked for free space."""
     import torch
 
+    from avoc import __version__
     from avoc.audio import MODELS_DIR, SEPARATION_MODEL
+    from avoc.updater import detect_install_mode
 
     cuda = torch.cuda.is_available()
     gpu = torch.cuda.get_device_name(0) if cuda else ""
     windows = sys.platform == "win32"
+    mode = detect_install_mode()
     found = [
+        Check(
+            True,
+            say(
+                f"版本：avoc {__version__}（{mode}）",
+                f"Version: avoc {__version__} ({mode})",
+            ),
+            required=False,
+        ),
         Check(
             windows,
             say(f"系统：{system_name()}", f"System: {system_name()}"),

@@ -1,6 +1,6 @@
 [project]
 name = "anime-voice-collector"
-version = "0.2.2"
+version = "0.2.3"
 description = "Collect an anime character's lines: label a few, the model sorts the rest, export for voice training"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -26,7 +26,7 @@ dependencies = [
 avoc = "avoc.cli:app"
 
 [build-system]
-requires = ["uv_build>=0.12.9,<0.13.0"]
+requires = ["uv_build>=0.13.0,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -55,7 +55,7 @@ dev = [
     "ruff>=0.14",
     "pytest>=8.4",
     "pytest-cov>=7.0",
-    "httpx>=0.28.1",
+    "httpx2>=2.18.1",
     "watchfiles>=1.3.0",
 ]
 

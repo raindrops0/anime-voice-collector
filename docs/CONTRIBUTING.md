@@ -62,6 +62,16 @@ npx --prefix web shadcn@latest add COMPONENT -c web
 
 It is copied into `web/src/components/ui/`, where it can be changed like any other file; say so in a comment at the top when you do.
 
+### Common web pitfalls
+
+Past changes ran into a few recurring traps. Check these before finishing a web change:
+
+- **Dialog grid overflow**: `DialogContent` uses CSS Grid, whose default single column expands to fit long unbreakable lines. Keep `grid-cols-[minmax(0,1fr)]` on `DialogContent`, put `min-w-0` on containers around shortened text, and put `shrink-0` on adjacent buttons, or long file names will push buttons off the right edge.
+- **Edits, undo and derived data**: Route every user edit through `Operations` and `LabelStore` batch history so Undo (`Z`) and History stay complete. When clip boundaries change, clear playback and waveform caches and recompute derived voiceprints, low-quality features and overlap flags. Only send fields the person actually changed (for example, do not submit `text` when only trimming start/end, or a translated episode's display text will overwrite the missing spoken text and clear its warning).
+- **Revision races and toast overwrites**: Background work (such as an episode finishing import) bumps the workspace revision. Only accept `/api/state` responses whose revision is at least the current one, automatically refresh and retry non-undo actions on `409 revision_conflict`, and never share the same toast ID between background notices and error messages.
+- **Audio playback at faster speeds in Chromium**: Keep preloading the next few vocal WAV cuts even after the whole-episode video is ready, wait for `HAVE_ENOUGH_DATA` before starting playback when `playbackRate !== 1` (starting earlier causes crackling or drops the opening syllables), and snap the playhead to the clip's end on `ended` (at 2x speed, Chromium's `currentTime` stops 0.1–0.2 s short of the true end).
+- **Tests without FFmpeg**: CI runners do not always have FFmpeg installed. Unit tests for import or preparation paths should mock external audio/video tool calls where FFmpeg is not the thing under test.
+
 ## Pictures and videos
 
 No pictures, GIFs or videos are committed, so `git clone` stays small. Upload them as attachments to a comment on the GitHub issue for media, and link to their addresses from the Markdown.

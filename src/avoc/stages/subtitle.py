@@ -334,6 +334,26 @@ def _mask(spans: list[tuple[float, float]], length: int) -> Any:
     return grid
 
 
+def _correlate_masks(spoken: Any, subtitle: Any, length: int) -> tuple[Any, Any, Any, float]:
+    """Linear cross-correlation via FFT between speech and subtitle timelines."""
+    import numpy as np
+
+    reach = min(round(SEARCH_SECONDS / STEP), length - 1)
+    n = 1 << (2 * length - 1).bit_length()
+    corr = np.fft.irfft(np.fft.rfft(spoken, n) * np.conj(np.fft.rfft(subtitle, n)), n)
+    sub_prefix = np.concatenate([[0.0], np.cumsum(subtitle)])
+    spoken_sum = float(spoken.sum())
+
+    shifts = np.arange(-reach, reach + 1)
+    inter = np.round(corr[shifts % n]).clip(min=0.0)
+    moved_sum = np.where(
+        shifts >= 0,
+        sub_prefix[length - np.maximum(shifts, 0)],
+        sub_prefix[length] - sub_prefix[np.maximum(-shifts, 0)],
+    )
+    return shifts, inter, moved_sum, spoken_sum
+
+
 def find_offset(
     lines: list[tuple[float, float]], speech: list[tuple[float, float]], duration: float
 ) -> tuple[float, float]:
@@ -359,21 +379,7 @@ def find_offset(
         return 0.0, 0.0
     subtitle = _mask(lines, length)
     spoken = _mask(speech, length)
-
-    # Linear cross-correlation via FFT: avoids circular wrap-around and scans all shifts in ms.
-    reach = min(round(SEARCH_SECONDS / STEP), length - 1)
-    n = 1 << (2 * length - 1).bit_length()
-    corr = np.fft.irfft(np.fft.rfft(spoken, n) * np.conj(np.fft.rfft(subtitle, n)), n)
-    sub_prefix = np.concatenate([[0.0], np.cumsum(subtitle)])
-    spoken_sum = float(spoken.sum())
-
-    shifts = np.arange(-reach, reach + 1)
-    inter = np.round(corr[shifts % n]).clip(min=0.0)
-    moved_sum = np.where(
-        shifts >= 0,
-        sub_prefix[length - np.maximum(shifts, 0)],
-        sub_prefix[length] - sub_prefix[np.maximum(-shifts, 0)],
-    )
+    shifts, inter, moved_sum, spoken_sum = _correlate_masks(spoken, subtitle, length)
     union = moved_sum + spoken_sum - inter
     scores = np.divide(inter, union, out=np.zeros_like(inter), where=union > 0)
     best_idx = int(np.argmax(scores))
@@ -456,9 +462,18 @@ def find_offsets(
     lines = sorted(lines)
     if not lines:
         return [(0.0, 0.0)], 0.0
-    centre, score = find_offset(lines, speech, duration)
     length = int((duration + SEARCH_SECONDS) / STEP)
+    if length <= 0:
+        return [(0.0, 0.0)], 0.0
+    subtitle = _mask(lines, length)
     spoken = _mask(speech, length)
+    shifts, inter, moved_sum, spoken_sum = _correlate_masks(spoken, subtitle, length)
+    union_arr = moved_sum + spoken_sum - inter
+    scores = np.divide(inter, union_arr, out=np.zeros_like(inter), where=union_arr > 0)
+    best_idx = int(np.argmax(scores))
+    centre = round(int(shifts[best_idx]) * STEP, 3)
+    score = round(float(scores[best_idx]), 4)
+
     reach = round(PART_REACH / STEP)
     blocks: list[list[tuple[float, float]]] = [[lines[0]]]
     block_ends: list[float] = [lines[0][1]]
@@ -477,26 +492,52 @@ def find_offsets(
         high = min(length, int((block_ends[i] + centre) / STEP) + 1)
         if high <= low:
             continue
-        cells = _mask([(a + centre, b + centre) for a, b in block], length)[low:high]
+        cells = np.zeros(high - low, dtype=np.float64)
+        for a, b in block:
+            c0 = max(low, int((a + centre) / STEP)) - low
+            c1 = min(high, int((b + centre) / STEP)) - low
+            if c1 > c0:
+                cells[c0:c1] = 1.0
         table[i] = np.correlate(padded[low : high + 2 * reach], cells, mode="valid")
     sums = np.vstack([np.zeros(table.shape[1]), np.cumsum(table, axis=0)])
 
+    best_cache: dict[tuple[int, int], tuple[float, int]] = {}
+
     def best(first: int, end: int) -> tuple[float, int]:
         """Blocks first..end-1 as one part: its overlap and offset column."""
+        key = (first, end)
+        cached = best_cache.get(key)
+        if cached is not None:
+            return cached
         row = sums[end] - sums[first]
         column = int(row.argmax())
-        return float(row[column]), column
+        ans = (float(row[column]), column)
+        best_cache[key] = ans
+        return ans
 
     count = len(blocks)
-    # found[(p, end)]: the best grouping of blocks 0..end-1 into p parts: (overlap, part starts).
-    found = {(1, end): (best(0, end)[0], [0]) for end in range(1, count + 1)}
+    # found[(p, end)]: best grouping of blocks 0..end-1 into p parts: (overlap, starts, last_col).
+    found: dict[tuple[int, int], tuple[float, list[int], int]] = {}
+    for end in range(1, count + 1):
+        val, col = best(0, end)
+        # Allow end == count even for short episodes; prefixes only feed p >= 2 if >= MIN_PART.
+        if end == count or block_ends[end - 1] - blocks[0][0][0] >= MIN_PART:
+            found[(1, end)] = (val, [0], col)
     for p in range(2, MAX_PARTS + 1):
         for end in range(2, count + 1):
-            choices = [
-                (found[(p - 1, first)][0] + best(first, end)[0], [*found[(p - 1, first)][1], first])
-                for first in range(1, end)
-                if (p - 1, first) in found and block_ends[end - 1] - blocks[first][0][0] >= MIN_PART
-            ]
+            choices = []
+            for first in range(1, end):
+                prev = found.get((p - 1, first))
+                if prev is None:
+                    continue
+                if block_ends[end - 1] - blocks[first][0][0] < MIN_PART:
+                    continue
+                cur_val, cur_col = best(first, end)
+                # Keep adjacent parts from crossing each other in audio time.
+                gap = blocks[first][0][0] - block_ends[first - 1]
+                if (prev[2] - cur_col) * STEP > gap:
+                    continue
+                choices.append((prev[0] + cur_val, [*prev[1], first], cur_col))
             if choices:
                 found[(p, end)] = max(choices, key=lambda c: c[0])
     total = sum(b - a for a, b in lines) / STEP
@@ -554,17 +595,7 @@ def alignment_matches(
         return False
 
     subtitle = _mask(lines, length)
-    reach = min(round(SEARCH_SECONDS / STEP), length - 1)
-    n = 1 << (2 * length - 1).bit_length()
-    corr = np.fft.irfft(np.fft.rfft(spoken, n) * np.conj(np.fft.rfft(subtitle, n)), n)
-    sub_prefix = np.concatenate([[0.0], np.cumsum(subtitle)])
-    shifts = np.arange(-reach, reach + 1)
-    inter = np.round(corr[shifts % n]).clip(min=0.0)
-    moved_sum = np.where(
-        shifts >= 0,
-        sub_prefix[length - np.maximum(shifts, 0)],
-        sub_prefix[length] - sub_prefix[np.maximum(-shifts, 0)],
-    )
+    shifts, inter, moved_sum, _ = _correlate_masks(spoken, subtitle, length)
     rec = np.divide(inter, moved_sum, out=np.zeros_like(inter), where=moved_sum > 0)
     shift_seconds = shifts * STEP
     far = np.ones(len(shifts), dtype=bool)
@@ -593,7 +624,10 @@ def subtitle_lines(episode: dict[str, Any]) -> list[tuple[float, float, str]]:
     parts = episode_parts(episode)
     styles = episode.get("subtitle_styles")
     if episode.get("segmentation") == "speaker_turns":
-        timed = [(x.start, x.end, x.text) for x in turn_lines(path, styles)]
+        timed = [
+            (x.start, x.end, x.text)
+            for x in turn_lines(path, styles, episode.get("spoken_language"))
+        ]
     else:
         timed = [(d["start"], d["end"], d["text"]) for d in load_dialogue(path, styles)]
     return [(a + offset_at(parts, a), b + offset_at(parts, a), text) for a, b, text in timed]

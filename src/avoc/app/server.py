@@ -11,6 +11,7 @@ import contextlib
 import os
 import re
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,8 @@ from avoc.contracts import (
     SubtitleStylesBody,
     SubtitleWorksBody,
     SummaryView,
+    UpdateSettingsBody,
+    UpdateStatusView,
 )
 from avoc.contracts import (
     QueuedEpisode as QueuedEpisode,
@@ -57,6 +60,7 @@ from avoc.playback import _cut_audio as _cut_audio
 from avoc.project import free_export_folder as free_export_folder
 from avoc.service import WorkspaceService as AppState
 from avoc.stages.captions import marked_note
+from avoc.updater import UpdateManager
 from avoc.video import COPY_FOLDER
 from avoc.workspace import DEFAULT_MODELS
 
@@ -91,6 +95,7 @@ DEMO_OFF = (
     "/api/subtitle-styles",
     "/api/subtitles",
     "/api/export",
+    "/api/update",
 )
 """What the online demo turns off: everything that reads or writes files on the server's disk
 outside the workspace, or starts long work on it. Commands that add or export are refused in
@@ -98,7 +103,7 @@ outside the workspace, or starts long work on it. Commands that add or export ar
 
 
 def _demo_off(method: str, path: str) -> bool:
-    if path == "/api/doctor":
+    if path == "/api/doctor" or path == "/api/update" or path.startswith("/api/update/"):
         return True
     return method == "POST" and any(path == p or path.startswith(p + "/") for p in DEMO_OFF)
 
@@ -120,16 +125,39 @@ async def _quiet_closed_connections(_app: Any) -> Any:
     yield
 
 
-def create_app(state: AppState) -> Any:
+def create_app(
+    state: AppState,
+    *,
+    updater: UpdateManager | None = None,
+    on_apply_exit: Callable[[], None] | None = None,
+) -> Any:
     from fastapi import FastAPI, HTTPException
     from fastapi.exceptions import RequestValidationError
     from fastapi.responses import FileResponse, JSONResponse
     from fastapi.staticfiles import StaticFiles
     from pydantic import ValidationError
 
+    def _busy_reason() -> str | None:
+        if state.adding.state == "running":
+            return say(
+                "正在导入剧集，请等待完成后再更新",
+                "An episode is being added; wait until it finishes before updating",
+            )
+        for job in state.jobs.all():
+            if job.get("state") in ("queued", "running", "cancelling"):
+                return say(
+                    "有后台任务正在运行，请等待完成后再更新",
+                    "A background job is running; wait until it finishes before updating",
+                )
+        return None
+
+    update_manager = updater or UpdateManager(busy_check=_busy_reason, on_apply_exit=on_apply_exit)
+
     @contextlib.asynccontextmanager
     async def lifespan(app: Any) -> Any:
         async with _quiet_closed_connections(app):
+            if not state.demo:
+                update_manager.check_in_background()
             try:
                 yield
             finally:
@@ -231,6 +259,28 @@ def create_app(state: AppState) -> Any:
         the app is busy."""
         return server_info(state.workspace.root)
 
+    @app.get("/api/update", response_model=UpdateStatusView)
+    def read_update() -> dict[str, Any]:
+        return update_manager.status()
+
+    @app.post("/api/update/check", response_model=UpdateStatusView)
+    def post_update_check() -> dict[str, Any]:
+        return update_manager.check(force=True)
+
+    @app.post("/api/update/settings", response_model=UpdateStatusView)
+    def post_update_settings(body: UpdateSettingsBody) -> dict[str, Any]:
+        return update_manager.update_settings(
+            channel=body.channel,
+            mirror=body.mirror,
+            auto_check=body.auto_check,
+            skipped_version=body.skipped_version,
+            clear_skipped=body.clear_skipped,
+        )
+
+    @app.post("/api/update/install", response_model=UpdateStatusView)
+    def post_update_install() -> dict[str, Any]:
+        return update_manager.start_install()
+
     @app.get("/api/revision")
     def read_revision() -> dict[str, int]:
         from avoc.storage import connect
@@ -271,6 +321,12 @@ def create_app(state: AppState) -> Any:
         with state.lock:
             state.retrain_if_changed()
             return state.groups(episode, include_other=include_other)
+
+    @app.get("/api/active")
+    def read_active(limit: int = 30, episode: str | None = None) -> list[dict[str, Any]]:
+        with state.lock:
+            state.retrain_if_changed()
+            return state.active_queue(limit=max(1, min(limit, 200)), episode=episode)
 
     @app.get("/api/references")
     def read_references(name: str) -> list[dict[str, Any]]:

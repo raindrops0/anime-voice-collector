@@ -251,21 +251,30 @@ def _shown_together(path: Path, styles: list[str] | None) -> list[tuple[float, f
     return found
 
 
-def turn_lines(path: Path, styles: list[str] | None = None) -> list[TextLine]:
+def turn_lines(
+    path: Path, styles: list[str] | None = None, language: str | None = None
+) -> list[TextLine]:
     """The lines of subtitles in the language spoken, one for each person in each entry, sorted by
     time. Clips are cut from them when the subtitles are in the spoken language; see
     `speaker_turns` in captions.py for where an entry is split, and `_shown_together` for lines
-    shown at the same time. An entry's time is shared among its people by character count, as in
-    `load_text_lines`. The times are the subtitle file's own."""
+    shown at the same time. An entry's time is shared among its people by spoken syllable count
+    (falling back to character count when a turn has no countable syllables). The times are the
+    subtitle file's own."""
     from avoc.stages.captions import speaker_turns
+    from avoc.stages.text_language import ASSUMED, syllables
 
+    lang = language or ASSUMED
     lines: list[TextLine] = []
     for start, end, parts in _shown_together(path, styles):
         turns = [turn for part in parts for turn in speaker_turns(part)]
-        total = sum(len(words) for turn in turns for words, _ in turn)
+        weights = [
+            syllables(" ".join(w for w, _ in turn), lang) or sum(len(w) for w, _ in turn)
+            for turn in turns
+        ]
+        total = sum(weights)
         at = start
-        for turn in turns:
-            length = (end - start) * sum(len(words) for words, _ in turn) / total
+        for turn, weight in zip(turns, weights, strict=True):
+            length = (end - start) * weight / total
             speaker = next((name for _, name in turn if name), "")
             lines.append(TextLine(at, at + length, " ".join(w for w, _ in turn), speaker))
             at += length

@@ -156,3 +156,17 @@ def test_alignment_matches_rejects_tiny_stub_subtitles() -> None:
     parts, overlap = find_offsets(stub, speech, 120.0)
     assert overlap < 0.5
     assert not alignment_matches(stub, speech, 120.0, parts, overlap)
+
+
+def test_find_offsets_enforces_min_part_on_first_segment() -> None:
+    from avoc.stages.subtitle import MIN_PART, find_offsets
+
+    # A 15-second cold open shifted by +1.0 s, followed by a long body shifted by 0.0 s.
+    # Because the cold open is shorter than MIN_PART (60 s), it must not become its own part.
+    cold_open = [(5.0, 8.0), (10.0, 14.0), (16.0, 20.0)]
+    body = [(a + 40.0, b + 40.0) for a, b in episode_speech(300.0, seed=5)]
+    speech = cold_open + body
+    lines = [(a + 1.0, b + 1.0) for a, b in cold_open] + body
+    parts, _ = find_offsets(lines, speech, 360.0)
+    if len(parts) > 1:
+        assert parts[1][0] - lines[0][0] >= MIN_PART

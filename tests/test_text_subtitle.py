@@ -175,8 +175,8 @@ def test_cutting_lines_are_one_person_each_and_repeats_are_one_entry(tmp_path: P
     assert [(x.start, round(x.end, 6), x.text, x.speaker) for x in lines] == [
         (0.0, 3.0, "わあ～！", ""),
         (1.0, 3.0, "ものすごい脚で", ""),
-        (4.0, 4.4, "ん？", "マルゼン"),
-        (4.4, 5.0, "あれは", "記者"),
+        (4.0, 4.25, "ん？", "マルゼン"),
+        (4.25, 5.0, "あれは", "記者"),
         (6.0, 7.0, "わあ～！", ""),
     ]
 
