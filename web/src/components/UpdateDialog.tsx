@@ -87,10 +87,7 @@ export function UpdateDialog({ open, onOpenChange, status, onChange }: UpdateDia
     setSaving(true);
     setLocalError(null);
     try {
-      const next = await call<UpdateStatus>("/api/update/settings", {
-        method: "POST",
-        body: JSON.stringify(body),
-      });
+      const next = await call<UpdateStatus>("/api/update/settings", body);
       onChange(next);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
@@ -103,7 +100,7 @@ export function UpdateDialog({ open, onOpenChange, status, onChange }: UpdateDia
     setSaving(true);
     setLocalError(null);
     try {
-      const next = await call<UpdateStatus>("/api/update/check", { method: "POST" });
+      const next = await call<UpdateStatus>("/api/update/check", {});
       onChange(next);
     } catch (err) {
       setLocalError(err instanceof Error ? err.message : String(err));
@@ -116,7 +113,7 @@ export function UpdateDialog({ open, onOpenChange, status, onChange }: UpdateDia
     setSaving(true);
     setLocalError(null);
     try {
-      const next = await call<UpdateStatus>("/api/update/install", { method: "POST" });
+      const next = await call<UpdateStatus>("/api/update/install", {});
       onChange(next);
       if (next.phase === "applying") setReconnecting(true);
     } catch (err) {
