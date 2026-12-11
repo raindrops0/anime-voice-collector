@@ -1,7 +1,15 @@
 import { cn } from "cn";
 import { useEffect, useRef, useState, type RefObject, type SyntheticEvent } from "react";
 import { episodeMedia, media, type Clip } from "../api";
-import { DRIFT, outputLag, playLog, releaseMedia, type Player, type Sound } from "../playback";
+import {
+  AUDIO_PREROLL,
+  DRIFT,
+  outputLag,
+  playLog,
+  releaseMedia,
+  type Player,
+  type Sound,
+} from "../playback";
 
 /* Seconds before the line's start and end at which the sound turns on, is muted or stops: a timer may wake a few
    milliseconds before the sound's clock gets there. */
@@ -117,10 +125,22 @@ export function EpisodePlayer({
   /* The players already sent to the line's start; a player made anew (another sound) is sent again. */
   const moved = useRef(new WeakSet<HTMLMediaElement>());
   const picture = () => (hasVideo ? video.current : null);
+  /* Episode timestamp currently played by `a`, removing the leading silence preroll on per-line
+     WAV cuts so the playhead and video stay aligned with `[clip.start, clip.end]`. */
+  const audioEpisodeTime = (a: HTMLMediaElement) =>
+    now.current.ownCut
+      ? now.current.shift + Math.max(0, a.currentTime - AUDIO_PREROLL)
+      : a.currentTime + now.current.shift;
+  /* Target `currentTime` inside `a` for an episode timestamp. Starting at the clip's beginning
+     targets 0 so Firefox primes SoundTouch/WASAPI on the silence preroll. */
+  const audioTargetTime = (episodeTime: number) => {
+    if (!now.current.ownCut) return Math.max(0, episodeTime);
+    const rel = episodeTime - now.current.shift;
+    return rel <= 0.005 ? 0 : rel + AUDIO_PREROLL;
+  };
   /* The moment of sound going to the speakers now: ahead of the time heard by the output's lag (see outputLag),
      so stopping and muting by it take effect when the line's end is heard, not that lag later. */
-  const sent = (a: HTMLMediaElement) =>
-    a.currentTime + now.current.shift + outputLag() * a.playbackRate;
+  const sent = (a: HTMLMediaElement) => audioEpisodeTime(a) + outputLag() * a.playbackRate;
   /* Whether the sound at this time is heard: always, unless the vocals are muted outside the line. */
   const heard = (t: number) => {
     if (freeSeek.current) return true;
@@ -154,18 +174,17 @@ export function EpisodePlayer({
       if (!moved.current.has(m)) {
         moved.current.add(m);
         const startAt = pendingSeek.current?.time ?? now.current.from;
-        const target = Math.max(0, startAt - (m === a ? now.current.shift : 0));
+        const target = m === a ? audioTargetTime(startAt) : Math.max(0, startAt);
         if (Math.abs(m.currentTime - target) > 0.005 || m.ended) {
           /* Reset playback rate to 1 before seeking audio so Chromium flushes WSOLA cleanly. */
           if (m === a && m.playbackRate !== 1) m.playbackRate = 1;
           m.currentTime = target;
         }
       }
-      /* For a short per-line WAV cut, wait until the whole file is buffered (HAVE_ENOUGH_DATA) before
-         starting playback: at 1.25x-2x speed, starting Chromium's WSOLA on a partial buffer can crackle
-         or swallow the opening syllables. */
+      /* Wait until the buffer is full (HAVE_ENOUGH_DATA) for per-line WAV cuts or non-1x speeds so
+         Chromium's WSOLA and Firefox's SoundTouch do not crackle or swallow opening syllables. */
       const need =
-        m === a && now.current.ownCut
+        m === a && (now.current.ownCut || now.current.speed !== 1)
           ? HTMLMediaElement.HAVE_ENOUGH_DATA
           : HTMLMediaElement.HAVE_FUTURE_DATA;
       if (m.seeking || m.readyState < need) there = false;
@@ -178,12 +197,8 @@ export function EpisodePlayer({
       a.defaultPlaybackRate = now.current.speed;
       a.playbackRate = now.current.speed;
     }
-    a.muted = !heard(a.currentTime + now.current.shift);
-    playLog(
-      a.muted ? "start, muted," : "start",
-      a.currentTime + now.current.shift,
-      now.current.from,
-    );
+    a.muted = !heard(audioEpisodeTime(a));
+    playLog(a.muted ? "start, muted," : "start", audioEpisodeTime(a), now.current.from);
     now.current.onReady();
     if (wantPlay) {
       a.play().catch(() => {});
@@ -275,7 +290,7 @@ export function EpisodePlayer({
         if (!a || a.readyState < HTMLMediaElement.HAVE_METADATA) return null;
         if (a.paused && endedAt.current !== null) return endedAt.current;
         if (a.ended && now.current.ownCut) return now.current.to;
-        return a.currentTime + now.current.shift;
+        return audioEpisodeTime(a);
       },
       seek: (episodeTime: number, play = false) => {
         const a = audio.current;
@@ -302,18 +317,29 @@ export function EpisodePlayer({
         }
         if (a && a.readyState >= HTMLMediaElement.HAVE_METADATA) {
           a.pause();
-          const rel = Math.max(0, target - n.shift);
+          const rel = audioTargetTime(target);
           if (a.playbackRate !== 1) a.playbackRate = 1;
           a.currentTime = Number.isFinite(a.duration)
             ? Math.min(rel, Math.max(0, a.duration - 0.01))
             : rel;
-          if (a.playbackRate !== n.speed) {
+          if (play) {
+            if (a.seeking) {
+              /* Wait for Firefox/Chromium to finish seeking before starting playback so
+                 SoundTouch/WSOLA does not pop or drop opening samples mid-seek. */
+              pendingSeek.current = { time: target, play: true };
+              startWhenThere.current = true;
+              moved.current = new WeakSet([a, ...(v ? [v] : [])]);
+            } else {
+              if (a.playbackRate !== n.speed) {
+                a.defaultPlaybackRate = n.speed;
+                a.playbackRate = n.speed;
+              }
+              a.muted = !heard(target);
+              a.play().catch(() => {});
+            }
+          } else if (a.playbackRate !== n.speed) {
             a.defaultPlaybackRate = n.speed;
             a.playbackRate = n.speed;
-          }
-          if (play) {
-            a.muted = !heard(target);
-            a.play().catch(() => {});
           }
         } else {
           pendingSeek.current = { time: target, play };
@@ -352,7 +378,7 @@ export function EpisodePlayer({
       playLog(muted ? "muted" : "sound on", t, muted ? n.heardTo : n.heardFrom);
     }
     const v = picture();
-    const at = a.currentTime + n.shift;
+    const at = audioEpisodeTime(a);
     if (v && !v.seeking && Math.abs(v.currentTime - at) > DRIFT) v.currentTime = at;
     /* Playing frames are drawn as they come; this also covers a jump whose frame was never reported drawn. */
     if (v && !v.seeking && !v.paused) reveal(v.currentTime);
@@ -460,7 +486,7 @@ export function EpisodePlayer({
   const toggle = () => {
     const a = audio.current;
     if (!a) return;
-    const at = a.currentTime + shift;
+    const at = audioEpisodeTime(a);
     if (!a.paused) a.pause();
     else if (a.ended || at >= to - 0.05 || at < from - 0.5) jump();
     else a.play().catch(() => {});

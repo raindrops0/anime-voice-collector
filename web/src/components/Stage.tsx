@@ -24,7 +24,15 @@ import {
 import { pct } from "../format";
 import { tr } from "../language";
 import { needsText } from "../purpose";
-import { CONTEXTS, playLog, releaseMedia, SPEEDS, type Player, type Sound } from "../playback";
+import {
+  AUDIO_PREROLL,
+  CONTEXTS,
+  playLog,
+  releaseMedia,
+  SPEEDS,
+  type Player,
+  type Sound,
+} from "../playback";
 import { EpisodePlayer } from "./EpisodePlayer";
 import { WaveformTimeline } from "./WaveformTimeline";
 import { Avatar } from "./Avatar";
@@ -291,7 +299,7 @@ export function Stage({
           sound === "vocals" &&
           a &&
           a.readyState >= HTMLMediaElement.HAVE_METADATA
-            ? Math.max(0, clip.start - mediaContext) + a.currentTime
+            ? Math.max(0, clip.start - mediaContext) + Math.max(0, a.currentTime - AUDIO_PREROLL)
             : clipOrigin + p.currentTime;
         return hasDraftRange ? raw : Math.min(playEnd, raw);
       },
@@ -403,7 +411,8 @@ export function Stage({
       return;
     }
     const start = () => {
-      const target = Math.max(0, picture.currentTime - lead);
+      const raw = Math.max(0, picture.currentTime - lead);
+      const target = raw <= 0.02 ? 0 : raw + AUDIO_PREROLL;
       /* Never yank currentTime or playbackRate on an already-playing audio element unless
          this came from an explicit seek or drift exceeds 0.25 s; mid-playback seeks pop. */
       if (

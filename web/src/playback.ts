@@ -26,6 +26,11 @@ export interface Player {
    reported time trails the picture by about 0.2 seconds, so the bar sits above that. */
 export const DRIFT = 0.3;
 
+/* Leading silence (seconds) prepended by the server to per-line preview WAV cuts (`AUDIO_PREROLL`
+   in `src/avoc/video.py`) so Firefox's WASAPI startup and SoundTouch priming window consume silence
+   instead of clipping or popping the opening syllables. */
+export const AUDIO_PREROLL = 0.08;
+
 /* How long after the browser plays a moment of sound it comes out of the speakers: about 0.07 seconds on a
    desktop, more over Bluetooth. A player's time is the moment heard now, so by then this much more has already
    gone to the speakers, and pausing does not take it back: stopping at a line's end played the start of the next

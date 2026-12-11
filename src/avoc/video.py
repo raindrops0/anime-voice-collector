@@ -24,6 +24,11 @@ was used before. The page reads it from the server, so changing it takes only a 
 the browser's console when the sound starts, is muted and stops, run
 `localStorage.setItem("avoc-debug-playback", "1")` there and reload."""
 
+AUDIO_PREROLL = 0.08
+"""Leading silence (seconds) prepended to per-line preview WAV cuts (never exported audio) so
+Firefox's cubeb/WASAPI stream startup and SoundTouch time-stretcher priming window consume pure
+silence instead of clipping or popping the opening syllables."""
+
 
 def media_name(kind: str, clip_id: str, context: int = 0, pad: float = 0.0) -> str:
     """Where one line's cut is kept under `app_media/`: the picture, or the vocals as "audio". With
@@ -31,7 +36,8 @@ def media_name(kind: str, clip_id: str, context: int = 0, pad: float = 0.0) -> s
     (`PICTURE_PAD`). A picture of the line alone ends in ".line": older cuts of the line alone,
     named without it, had half a second more at each end, and are not used."""
     if kind == "audio":
-        return f"audio/{clip_id}{f'.ctx{context}' if context else ''}.wav"
+        preroll = f".p{round(AUDIO_PREROLL * 1000)}" if AUDIO_PREROLL else ""
+        return f"audio/{clip_id}{f'.ctx{context}' if context else ''}{preroll}.wav"
     extra = f".pad{round(pad * 1000)}" if pad else ""
     return f"video/{clip_id}.{f'ctx{context}' if context else 'line'}{extra}.mp4"
 

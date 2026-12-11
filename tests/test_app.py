@@ -1054,8 +1054,10 @@ def test_longer_context_is_cut_separately_on_request(tmp_path: Path) -> None:
     assert plain.status_code == wide.status_code == 200
     plain_path, wide_path = state.media("audio", clip.id), state.media("audio", clip.id, 5)
     assert plain_path != wide_path
+    from avoc.video import AUDIO_PREROLL
+
     total = sf.info(str(state.workspace.episodes[clip.episode]["vocals"])).duration
-    expected = min(clip.end + 5, total) - max(0, clip.start - 5)
+    expected = min(clip.end + 5, total) - max(0, clip.start - 5) + AUDIO_PREROLL
     assert sf.info(str(wide_path)).duration == pytest.approx(expected, abs=0.01)
     assert client.get(f"/media/audio/{clip.id}.wav?context=7").status_code == 404
 
@@ -1082,6 +1084,7 @@ def test_audio_cut_does_not_share_its_unfinished_file_with_another_app(tmp_path:
     import soundfile as sf
 
     from avoc.app.server import _cut_audio
+    from avoc.video import AUDIO_PREROLL
 
     vocals = tmp_path / "vocals.wav"
     sf.write(str(vocals), np.zeros(16000, dtype=np.float32), 16000)
@@ -1090,7 +1093,7 @@ def test_audio_cut_does_not_share_its_unfinished_file_with_another_app(tmp_path:
     other = target.with_suffix(".1.part.wav")
     other.write_bytes(b"half")
     _cut_audio(vocals, 0.25, 0.75, target)
-    assert sf.info(str(target)).frames == 8000
+    assert sf.info(str(target)).frames == 8000 + round(AUDIO_PREROLL * 16000)
     assert other.read_bytes() == b"half"
     assert sorted(p.name for p in tmp_path.iterdir()) == ["cut.1.part.wav", "cut.wav", "vocals.wav"]
 
@@ -1104,8 +1107,12 @@ def test_a_broken_cut_is_cut_again_on_request(tmp_path: Path) -> None:
     path = state.media("audio", clip.id)
     path.write_bytes(b"broken")
     assert client.get(f"/media/audio/{clip.id}.wav").content == b"broken"
+    from avoc.video import AUDIO_PREROLL
+
     assert client.get(f"/media/audio/{clip.id}.wav?fresh=1").status_code == 200
-    assert sf.info(str(path)).duration == pytest.approx(clip.end - clip.start, abs=0.01)
+    assert sf.info(str(path)).duration == pytest.approx(
+        clip.end - clip.start + AUDIO_PREROLL, abs=0.01
+    )
 
 
 def test_no_folder_is_made_for_an_episode_moved_away(tmp_path: Path) -> None:
@@ -1203,7 +1210,7 @@ def test_each_picture_pad_keeps_its_own_cuts() -> None:
 
     assert media_name("video", "a") == "video/a.line.mp4"
     assert media_name("video", "a", 5, 0.5) == "video/a.ctx5.pad500.mp4"
-    assert media_name("audio", "a", 5, 0.5) == "audio/a.ctx5.wav"
+    assert media_name("audio", "a", 5, 0.5) == "audio/a.ctx5.p80.wav"
 
 
 def test_a_connection_the_browser_closed_is_not_printed() -> None:

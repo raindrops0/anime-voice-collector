@@ -13,7 +13,7 @@ from typing import Any
 
 from avoc.language import say
 from avoc.project import resolve_device
-from avoc.video import PICTURE_PAD, copy_ready, cut_video, make_copy, media_name
+from avoc.video import AUDIO_PREROLL, PICTURE_PAD, copy_ready, cut_video, make_copy, media_name
 
 SAFE_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -332,12 +332,17 @@ def _cut_audio(vocals: Path, start: float, end: float, target: Path) -> None:
         always_2d=True,
     )
     # Tiny 3 ms edge fade on preview cuts only (export cuts directly from vocals.flac) to avoid
-    # DC-step clicks at sample 0 when starting playback.
+    # DC-step clicks at sample 0 when starting playback, preceded by a short silence preroll so
+    # Firefox's cubeb/WASAPI startup and SoundTouch priming window never clip or pop opening audio.
     fade = min(int(0.003 * rate), len(wave) // 4)
     if fade > 1:
         ramp = np.linspace(0.0, 1.0, fade, dtype=np.float32)[:, None]
         wave[:fade] = wave[:fade] * ramp
         wave[-fade:] = wave[-fade:] * ramp[::-1]
+    preroll_frames = round(AUDIO_PREROLL * rate)
+    if preroll_frames > 0:
+        silence = np.zeros((preroll_frames, wave.shape[1]), dtype=np.float32)
+        wave = np.concatenate([silence, wave], axis=0)
     # The process number keeps two apps open on the same project from writing into one file.
     temporary = target.with_suffix(f".{os.getpid()}.part.wav")
     try:
