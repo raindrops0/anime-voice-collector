@@ -791,17 +791,22 @@ export function App() {
     /* The server makes the episode's whole copy in the background, and until it is ready first cuts the clips
        within a minute of this line, then on to the end of the episode. The answer says when the copy is ready.
        While J/K is held down to flip fast, only the line you stop on is sent. */
+    let cancelled = false;
     const wait = setTimeout(() => {
       const ep = byId[focus]?.episode;
       call<{ player?: { ready: boolean } }>("/api/prefetch", { clip: focus })
         .then((r) => {
-          if (ep && r.player?.ready) setCopies((c) => (c[ep] ? c : { ...c, [ep]: true }));
+          if (!cancelled && ep && r.player?.ready)
+            setCopies((c) => (c[ep] ? c : { ...c, [ep]: true }));
         })
         .catch(() => {});
     }, 300);
-    return () => clearTimeout(wait);
+    return () => {
+      cancelled = true;
+      clearTimeout(wait);
+    };
     // oxlint-disable-next-line react-hooks/exhaustive-deps -- only on moving to another line, not on every save
-  }, [focus, order, context]);
+  }, [focus, order, context, workspaceKey]);
 
   /* The Groups order only has unlabeled lines. When a labeled one is open, find next and previous by its place
      in the group. */
@@ -1882,6 +1887,7 @@ export function App() {
       )}
       {guide && (
         <Guide
+          minLabels={state.model.min_labels}
           progress={{
             ticked: Object.values(picked).reduce((n, ids) => n + (ids?.size ?? 0), 0),
             targets: state.roles.filter((r) => r.target).length,

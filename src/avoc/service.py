@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 from collections import Counter, defaultdict
+from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 from typing import Any
@@ -75,6 +76,29 @@ def _code_stamp() -> float:
     stamp = max(p.stat().st_mtime for p in Path(__file__).parent.rglob("*.py"))
     _CODE_STAMP_CACHE = (now, stamp)
     return stamp
+
+
+@dataclass
+class _Adaptation:
+    """Keep the fitted voice features, graph and confidence scale together."""
+
+    workspace_version: int
+    targets: tuple[str, ...]
+    answers: dict[int, frozenset[str]]
+    features: Any
+    graph: Any
+    temperature: float | None
+
+    def reusable(
+        self, version: int, targets: tuple[str, ...], answers: dict[int, frozenset[str]]
+    ) -> bool:
+        # Batch new examples, but never train on withdrawn or corrected answers.
+        return (
+            version == self.workspace_version
+            and targets == self.targets
+            and len(answers) - len(self.answers) < max(10, len(self.answers) // 5)
+            and self.answers.items() <= answers.items()
+        )
 
 
 class WorkspaceService:
@@ -148,9 +172,8 @@ class WorkspaceService:
         self._quality_cal: tuple[float, float] = (1.0, 0.0)
         self._quality_cal_count: int = -1
         self._quality_cal_mil: bool = False
-        self._temp_cache: tuple[tuple[str, ...], int, float] | None = None
         self._whitened_cache: tuple[int, Any] | None = None
-        self._subspace_cache: tuple[int, tuple[str, ...], int, Any, Any] | None = None
+        self._subspace_cache: _Adaptation | None = None
         self._quality_key: Any = None
         self._text_cache: dict[tuple[str, str | None], tuple[str, str | None]] = {}
         self._groups_cache: tuple[Any, list[list[str]]] | None = None
@@ -450,15 +473,10 @@ class WorkspaceService:
             ws_ver = self._workspace_version
             guessed_key = tuple(guessed)
             n_ans = len(answers)
-            need_cal = (
-                self._temp_cache is None
-                or self._temp_cache[0] != guessed_key
-                or abs(n_ans - self._temp_cache[1]) >= max(10, self._temp_cache[1] // 5)
-                or self._subspace_cache is None
-                or self._subspace_cache[0] != ws_ver
-                or self._subspace_cache[1] != guessed_key
-            )
-            if need_cal and n_ans >= 15:
+            cached = self._subspace_cache
+            if cached is not None and not cached.reusable(ws_ver, guessed_key, answers):
+                self._subspace_cache = None
+            if self._subspace_cache is None and n_ans >= 15:
                 import numpy as np
 
                 # 1-step transductive WCCN + Fisher adaptation on show-whitened voiceprints.
@@ -499,7 +517,6 @@ class WorkspaceService:
                     between_boost=0.3,
                 )
                 adapted_graph = build_affinity_graph(adapted, scene_edges=self._scene_edges())
-                self._subspace_cache = (ws_ver, guessed_key, n_ans, adapted, adapted_graph)
 
                 cal_rows, cal_choices = [], []
                 for row, may in answers.items():
@@ -509,7 +526,7 @@ class WorkspaceService:
                         cal_rows.append(row)
                         cal_choices.append(allowed)
                 if len(cal_rows) >= 15:
-                    temp = calibrate_temperature(
+                    temperature = calibrate_temperature(
                         adapted[cal_rows],
                         np.array(cal_choices, dtype=bool),
                         device=self.device,
@@ -521,16 +538,13 @@ class WorkspaceService:
                         diffusion_steps=diff_steps,
                         kernel_weight=kernel_w,
                     )
-                    self._temp_cache = (guessed_key, n_ans, temp)
-            if (
-                self._subspace_cache is not None
-                and self._subspace_cache[0] == ws_ver
-                and self._subspace_cache[1] == guessed_key
-            ):
-                active_features = self._subspace_cache[3]
-                active_graph = self._subspace_cache[4]
-            if self._temp_cache is not None and self._temp_cache[0] == guessed_key:
-                temperature = self._temp_cache[2]
+                self._subspace_cache = _Adaptation(
+                    ws_ver, guessed_key, answers, adapted, adapted_graph, temperature
+                )
+            if self._subspace_cache is not None:
+                active_features = self._subspace_cache.features
+                active_graph = self._subspace_cache.graph
+                temperature = self._subspace_cache.temperature
         trained = train_and_predict(
             active_features,
             targets,
@@ -747,8 +761,8 @@ class WorkspaceService:
             old_bounds = self.clip_bounds(clip)
             was_trained = self._trained_revision == self.store.revision
             self.store.set_clip_edit(clip_id, None, None, None)
-            self.playback.invalidate(clip_id)
             if self.clip_bounds(clip) != old_bounds:
+                self.playback.invalidate(clip_id)
                 self._apply_edit_overrides()
                 self.retrain()
             elif was_trained:
@@ -777,9 +791,9 @@ class WorkspaceService:
                                 f"end time exceeds the episode duration ({limit:.2f} s)",
                             )
                         )
-                    eff_end = min(eff_end, round(limit, 3))
+                    eff_end = min(eff_end, math.floor(limit * 1000 + 1e-9) / 1000)
                     break
-        if eff_end - eff_start < 0.05:
+        if eff_end - eff_start < 0.05 - 1e-9:
             raise ValueError(
                 say("片段时长至少要 0.05 秒", "clip duration must be at least 0.05 seconds")
             )
@@ -800,8 +814,8 @@ class WorkspaceService:
                 save_text = cleaned
         was_trained = self._trained_revision == self.store.revision
         self.store.set_clip_edit(clip_id, save_start, save_end, save_text)
-        self.playback.invalidate(clip_id)
         if self.clip_bounds(clip) != (cur_start, cur_end):
+            self.playback.invalidate(clip_id)
             self._apply_edit_overrides()
             self.retrain()
         elif was_trained:
@@ -1093,6 +1107,11 @@ class WorkspaceService:
                 return {"batch": None, "updated": [], "ripple": 0, "state": self.summary()}
             edited = False
             for change in batch["changes"]:
+                if "edit" in change:
+                    prior = change.get("before") or {}
+                    updated = change.get("after") or {}
+                    if all(prior.get(k) == updated.get(k) for k in ("start", "end")):
+                        continue
                 if "edit" in change or "fork" in change:
                     self.playback.invalidate(change["clip"])
                     edited = True

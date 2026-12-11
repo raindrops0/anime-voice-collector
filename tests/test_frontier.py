@@ -634,3 +634,15 @@ def test_fork_inherits_unmutated_parent_and_short_fork_leaves_no_orphan_row(
     assert updated.quality is not None
     assert np.allclose(updated.quality[updated.quality_rows["ep01_0001_f1"]], [0.5, 0.5])
     assert updated.quality_window_rows["ep01_0001_f1"] == 0
+
+
+def test_adaptation_reuses_additions_but_not_corrected_or_undone_labels() -> None:
+    from avoc.service import _Adaptation
+
+    answers = {i: frozenset({"A"}) for i in range(15)}
+    cache = _Adaptation(1, ("A",), answers, None, None, 1.0)
+    assert cache.reusable(1, ("A",), {**answers, 15: frozenset({"A"})})
+    assert not cache.reusable(1, ("A",), {**answers, 3: frozenset({"B"})})
+    assert not cache.reusable(1, ("A",), dict(list(answers.items())[1:]))
+    assert not cache.reusable(2, ("A",), answers)
+    assert not cache.reusable(1, ("B",), answers)

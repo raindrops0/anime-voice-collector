@@ -126,3 +126,45 @@ def test_ephemeral_temp_workspaces_are_not_recorded_and_are_pruned(
     assert all(not item["name"].startswith("avoc-e2e-") for item in listed)
     saved = json.loads(reg.read_text(encoding="utf-8"))
     assert str(leaked_e2e) not in saved
+
+
+def test_summary_tracks_labels_and_undo(tmp_path: Path) -> None:
+    from avoc.labels import LabelStore
+    from avoc.workspaces import summarize_workspace
+
+    store = LabelStore(tmp_path / "labels")
+    store.apply([{"clip": "a", "label": "A"}, {"clip": "b", "label": "A"}])
+    store.apply([{"clip": "b", "label": "B"}])
+    assert summarize_workspace(tmp_path)["targets"] == [
+        {"name": "A", "confirmed": 1},
+        {"name": "B", "confirmed": 1},
+    ]
+    undo = store.undo()
+    assert undo is not None
+    assert summarize_workspace(tmp_path)["targets"][0] == {"name": "A", "confirmed": 2}
+    store.revert([undo["batch"]])
+    assert summarize_workspace(tmp_path)["targets"][0] == {"name": "A", "confirmed": 1}
+
+
+def test_bad_history_does_not_break_summary(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from avoc.labels import LabelStore
+    from avoc.workspaces import summarize_workspace
+
+    folder = tmp_path / "labels"
+    LabelStore(folder).apply([{"clip": "a", "label": "A"}])
+    with closing(sqlite3.connect(folder / "workspace.sqlite3")) as db, db:
+        db.execute("UPDATE batches SET body = 'broken'")
+    assert summarize_workspace(tmp_path)["targets"] == []
+
+
+def test_concurrent_opens_keep_all_entries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("AVOC_WORKSPACES_FILE", str(tmp_path / "workspaces.json"))
+    roots = [tmp_path / str(i) for i in range(12)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(remember_workspace, roots))
+    assert {entry["path"] for entry in list_workspaces(roots[0])} == set(map(str, roots))

@@ -77,7 +77,7 @@ _METERS: dict[int, Any] = {}
 
 
 def _normalize(mono: Any, sample_rate: int) -> tuple[Any, float | None, float]:
-    """Adjust a piece of audio to the target loudness, and scale it back down if the peak overflows.
+    """Adjust a piece of audio to the target loudness when the measurement is reliable.
     Returns (audio, original loudness, gain added in dB)."""
     import numpy as np
     import pyloudnorm
@@ -96,12 +96,19 @@ def _normalize(mono: Any, sample_rate: int) -> tuple[Any, float | None, float]:
     gain_db = TARGET_LUFS - loudness
     scaled = mono * (10.0 ** (gain_db / 20.0))
 
+    return scaled, loudness, gain_db
+
+
+def _limit_peak(scaled: Any, gain_db: float) -> tuple[Any, float]:
+    """Limit the final samples, including short clips and peaks added by resampling."""
+    import numpy as np
+
     peak = float(np.max(np.abs(scaled))) if len(scaled) else 0.0
     ceiling = 10.0 ** (PEAK_CEILING / 20.0)
     if peak > ceiling:
         scaled = scaled * (ceiling / peak)
         gain_db += 20.0 * float(np.log10(ceiling / peak))
-    return scaled, loudness, gain_db
+    return scaled, gain_db
 
 
 def export(
@@ -174,15 +181,12 @@ def export(
                 handle.seek(start_frame)
                 data = handle.read(stop_frame - start_frame, always_2d=True, dtype="float32")
                 rate = info.samplerate
+                if len(data) != stop_frame - start_frame or not np.isfinite(data).all():
+                    raise ValueError(f"{clip.episode} has incomplete or invalid audio samples")
                 mono = data.mean(axis=1)
                 scaled, before, gain = _normalize(mono, rate)
                 scaled, out_rate = _downsample(scaled, rate, sample_rate)
-                if out_rate != rate and len(scaled):
-                    peak = float(np.max(np.abs(scaled)))
-                    ceiling = 10.0 ** (PEAK_CEILING / 20.0)
-                    if peak > ceiling:
-                        scaled = scaled * (ceiling / peak)
-                        gain += 20.0 * float(np.log10(ceiling / peak))
+                scaled, gain = _limit_peak(scaled, gain)
                 base_name = f"{clip.episode}_{clip.start:012.6f}_{clip.end:012.6f}"
                 out = folder / f"{base_name}.wav"
                 if out.exists():

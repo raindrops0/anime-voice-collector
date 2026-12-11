@@ -373,7 +373,11 @@ def test_with_one_target_it_is_the_old_logistic_regression() -> None:
     target = features[:, 0] + rng.normal(0, 0.3, 60) > 0
     pos, neg = list(np.flatnonzero(target)), list(np.flatnonzero(~target))
     trained = train_and_predict(features, ["A"], _answers(A=pos, other=neg), {}, min_labels=1)
-    old = LogisticRegression(C=STRENGTH, max_iter=3000, tol=1e-10)
+    old = LogisticRegression(max_iter=3000, tol=1e-10)
+    if "alpha" in old.get_params():
+        old.set_params(alpha=1 / STRENGTH)
+    else:
+        old.set_params(C=STRENGTH)
     old.fit(features, target)
     expected = old.predict_proba(features)[:, 1]
     got = np.array([trained.guesses[r].p("A") for r in range(60)])

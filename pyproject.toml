@@ -1,6 +1,6 @@
 [project]
 name = "anime-voice-collector"
-version = "0.2.3"
+version = "0.2.4"
 description = "Collect an anime character's lines: label a few, the model sorts the rest, export for voice training"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
@@ -10,6 +10,7 @@ dependencies = [
     "audioread>=3.1.0",  # undeclared runtime import in audio_separator.separator.uvr_lib_v5.spec_utils
     "charset-normalizer>=3.4",
     "fastapi>=0.143.3",
+    "filelock>=3.12",
     "numpy>=2.5.2",
     "pyloudnorm>=0.2.0",
     "pysubs2>=1.9.0",

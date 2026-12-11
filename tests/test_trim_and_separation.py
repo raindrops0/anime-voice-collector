@@ -459,3 +459,23 @@ def test_carry_on_after_cut_with_skip_separation_does_not_pass_vocals(
     # _launch receives vocals=None and skip_separation=True (positions 7 and 8).
     assert seen["args"][7] is None
     assert seen["args"][8] is True
+
+
+def test_exact_minimum_duration_and_fractional_end(tmp_path: Path) -> None:
+    root, state, clip_id = _workspace_with_audio(tmp_path)
+    state.edit_clip(clip_id, start=2.0, end=2.05)
+    path = root / "episodes" / "ep01" / "ep01.wav"
+    sf.write(path, np.zeros(44100 * 6 - 10), 44100)
+    state.edit_clip(clip_id, start=5.0, end=6.0)
+    assert state.store.edits[clip_id]["end"] == 5.999
+
+
+def test_text_only_edits_keep_audio_cut(tmp_path: Path) -> None:
+    _, state, clip_id = _workspace_with_audio(tmp_path)
+    path = state.playback.media("audio", clip_id)
+    state.edit_clip(clip_id, text="Hello")
+    assert path.exists()
+    state.change(state.store.undo)
+    assert path.exists()
+    state.edit_clip(clip_id, end=2.0)
+    assert not path.exists()

@@ -104,8 +104,9 @@ export function WaveformTimeline({
     let alive = true;
     call<WaveformData>(`/api/clip/${encodeURIComponent(clip.id)}/waveform?pad=${winPad}&bins=160`)
       .then((d) => {
+        if (!alive) return;
         cacheWaveform(cacheKey, d);
-        if (alive) setWaveState({ key: cacheKey, data: d });
+        setWaveState({ key: cacheKey, data: d });
       })
       .catch((e) => {
         if (alive)

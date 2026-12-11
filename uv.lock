@@ -35,7 +35,7 @@ wheels = [
 
 [[package]]
 name = "anime-voice-collector"
-version = "0.2.3"
+version = "0.2.4"
 source = { editable = "." }
 dependencies = [
     { name = "anime-speaker-embedding" },
@@ -44,6 +44,7 @@ dependencies = [
     { name = "audioread" },
     { name = "charset-normalizer" },
     { name = "fastapi" },
+    { name = "filelock" },
     { name = "numpy" },
     { name = "pyloudnorm" },
     { name = "pysubs2" },
@@ -74,6 +75,7 @@ requires-dist = [
     { name = "audioread", specifier = ">=3.1.0" },
     { name = "charset-normalizer", specifier = ">=3.4" },
     { name = "fastapi", specifier = ">=0.143.3" },
+    { name = "filelock", specifier = ">=3.12" },
     { name = "numpy", specifier = ">=2.5.2" },
     { name = "pyloudnorm", specifier = ">=0.2.0" },
     { name = "pysubs2", specifier = ">=1.9.0" },

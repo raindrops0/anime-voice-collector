@@ -7,9 +7,14 @@ import os
 import sqlite3
 import tempfile
 import uuid
+from collections import Counter
+from collections.abc import Generator
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from filelock import FileLock
 
 
 def registry_path() -> Path:
@@ -109,32 +114,40 @@ def _save_registry(data: dict[str, dict[str, Any]]) -> None:
         tmp.unlink(missing_ok=True)
 
 
+@contextmanager
+def _edit_registry() -> Generator[dict[str, dict[str, Any]]]:
+    """Keep concurrent app instances from saving over each other's changes."""
+    path = registry_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", timeout=10):
+        original = _load_registry()
+        entries = original.copy()
+        yield entries
+        if entries != original:
+            _save_registry(entries)
+
+
+def _record_opened(data: dict[str, dict[str, Any]], root: Path) -> None:
+    data[str(root.resolve())] = {"last_opened": datetime.now(UTC).isoformat(timespec="seconds")}
+
+
 def remember_workspace(root: Path) -> None:
-    """Record `root` as opened right now (ignoring ephemeral temp/test directories unless a custom
-    registry file is explicitly configured for tests)."""
-    if _is_ephemeral_temp(root):
-        return
-    key = str(root.resolve())
-    data = _load_registry()
-    data[key] = {"last_opened": datetime.now(UTC).isoformat(timespec="seconds")}
-    _save_registry(data)
+    """Record when a workspace was opened, ignoring temporary test folders."""
+    if not _is_ephemeral_temp(root):
+        with _edit_registry() as data:
+            _record_opened(data, root)
 
 
 def forget_workspace(path_str: str) -> None:
-    """Remove a workspace path from the registry (or hide an auto-discovered sibling folder)."""
+    """Remove a workspace from the registry and hide it from sibling discovery."""
     target = Path(path_str)
     target_norm = _norm_key(target)
-    data = _load_registry()
-    removed = False
-    for existing in list(data):
-        if existing == path_str or _norm_key(Path(existing)) == target_norm:
-            del data[existing]
-            removed = True
-    if _is_workspace_dir(target):
-        data[str(target.resolve())] = {"hidden": True}
-        _save_registry(data)
-    elif removed:
-        _save_registry(data)
+    with _edit_registry() as data:
+        for existing in list(data):
+            if existing == path_str or _norm_key(Path(existing)) == target_norm:
+                del data[existing]
+        if _is_workspace_dir(target):
+            data[str(target.resolve())] = {"hidden": True}
 
 
 def summarize_workspace(
@@ -190,48 +203,37 @@ def summarize_workspace(
 
 
 def _read_targets_readonly(db_path: Path) -> list[dict[str, Any]]:
-    """Read target role names and confirmed counts using a read-only SQLite connection so we never
-    trigger migrations or block on another process's write lock."""
-    from avoc.labels import current, flag_of, undone_by
+    """Read roles and label history from the same snapshot without migrating the database."""
+    from avoc.labels import current, flag_of
 
-    conn: sqlite3.Connection | None = None
     try:
-        conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
-        state_row = conn.execute("SELECT roles FROM state WHERE singleton = 1").fetchone()
-        if not state_row:
-            return []
-        roles = json.loads(state_row[0])
-        if not isinstance(roles, list):
-            return []
-        batch_rows = conn.execute("SELECT body FROM batches ORDER BY number").fetchall()
-    except (sqlite3.Error, ValueError, OSError):
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+            conn.execute("BEGIN")
+            row = conn.execute("SELECT roles FROM state WHERE singleton = 1").fetchone()
+            if not row or not isinstance(roles := json.loads(row[0]), list):
+                return []
+            labels: dict[str, str] = {}
+            # Undo and revert also record the resulting label. Apply them in file order.
+            for (body,) in conn.execute("SELECT body FROM batches ORDER BY number"):
+                for change in json.loads(body)["changes"]:
+                    if "fork" in change or "edit" in change or "reject" in change:
+                        continue
+                    if flag_of(change) is not None:
+                        continue
+                    clip = change["clip"]
+                    after = current(change["after"])
+                    if after is None:
+                        labels.pop(clip, None)
+                    else:
+                        labels[clip] = after
+    except (sqlite3.Error, ValueError, OSError, KeyError, TypeError, AttributeError):
         return []
-    finally:
-        if conn is not None:
-            conn.close()
 
-    batches = [json.loads(r[0]) for r in batch_rows]
-    undone: set[int] = set()
-    for batch in batches:
-        undone.update(undone_by(batch))
-
-    labels: dict[str, str | None] = {}
-    for batch in batches:
-        if batch.get("batch") in undone or undone_by(batch):
-            continue
-        for change in batch.get("changes", ()):
-            if "fork" in change or "reject" in change or flag_of(change) is not None:
-                continue
-            if "clip" in change and "to" in change:
-                labels[change["clip"]] = current(change["to"])
-
-    counts: dict[str, int] = {}
-    for label in labels.values():
-        if label:
-            counts[label] = counts.get(label, 0) + 1
+    counts = Counter(labels.values())
     targets: list[dict[str, Any]] = []
     for role in roles:
-        if isinstance(role, dict) and role.get("target"):
+        if isinstance(role, dict) and role.get("target") and isinstance(role.get("name"), str):
             rname = str(role["name"])
             targets.append({"name": rname, "confirmed": counts.get(rname, 0)})
     targets.sort(key=lambda t: (-t["confirmed"], t["name"]))
@@ -242,22 +244,14 @@ def list_workspaces(active_root: Path) -> list[dict[str, Any]]:
     """Return every remembered and sibling workspace with the active one first."""
     active_resolved = active_root.resolve() if active_root.exists() else active_root
     active_norm = _norm_key(active_resolved)
-    data = _load_registry()
-
-    # Prune any previously leaked ephemeral temp/test entries from the global registry.
-    pruned = False
-    for path_str in list(data):
-        if _norm_key(Path(path_str)) != active_norm and _is_ephemeral_temp(Path(path_str)):
-            del data[path_str]
-            pruned = True
-    if pruned:
-        _save_registry(data)
-
-    if not any(_norm_key(Path(k)) == active_norm for k in data) and not _is_ephemeral_temp(
-        active_resolved
-    ):
-        remember_workspace(active_resolved)
-        data = _load_registry()
+    with _edit_registry() as data:
+        for path_str in list(data):
+            if _norm_key(Path(path_str)) != active_norm and _is_ephemeral_temp(Path(path_str)):
+                del data[path_str]
+        if not any(_norm_key(Path(k)) == active_norm for k in data) and not _is_ephemeral_temp(
+            active_resolved
+        ):
+            _record_opened(data, active_resolved)
 
     hidden_norms: set[str] = set()
     seen_norms: set[str] = set()

@@ -4,7 +4,7 @@
 
 [English](README.md) · **简体中文**
 
-**把整集动画变成一个角色的干净语音数据集，可以直接训练 GPT-SoVITS 或 RVC。<br>你标出这个角色的 10 句台词，剩下的它帮你分。**
+**把整集动画变成一个角色的干净语音数据集，可以直接训练 GPT-SoVITS 或 RVC。<br>标出几句台词，剩下的它帮你分。**
 
 [![CI](https://github.com/raindrops0/anime-voice-collector/actions/workflows/ci.yml/badge.svg)](https://github.com/raindrops0/anime-voice-collector/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -95,7 +95,7 @@ uv run avoc app workspace
 | **角色** | `O` | 机器分给一个角色的全部台词，最不自信的排在前面。改掉错的，用 `Shift+Enter` 确认其余的，再看看它可能漏掉的台词。 |
 | **导出** | `E` | 写出数据集。 |
 
-一个角色确认满 10 句、别人也标了几句「不是目标」以后，机器就开始猜，之后每标一句它都马上重新学。`Z` 撤销，`?` 列出所有按键，「指南」按钮可以再走一遍引导。完整步骤见 [第一份数据集](docs/guide/first-dataset.zh.md)。
+确认某个角色的 5 句台词，再确认至少 1 句是别人说的以后，机器就开始猜，之后每标一句它都马上重新学。`Z` 撤销，`?` 列出所有按键，「指南」按钮可以再走一遍引导。完整步骤见 [第一份数据集](docs/guide/first-dataset.zh.md)。
 
 ## 得到什么
 
