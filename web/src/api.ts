@@ -41,6 +41,8 @@ export interface HistoryEntry {
   /* The steps this one takes back; empty for an ordinary step. */
   undo_of: number[];
   lines: number;
+  /* The first line ID touched by this step, so clicking it can jump to that line in Scenes. */
+  first?: string | null;
   /* The first line's text and episode, so the step can be recognized. */
   text: string | null;
   episode: string | null;

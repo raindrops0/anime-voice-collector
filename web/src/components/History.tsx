@@ -20,12 +20,14 @@ interface HistoryProps {
   version: unknown;
   /* Take back these steps, as one new step. `what` is the message shown after. */
   onRevert: (batches: number[], what: string) => Promise<unknown>;
+  /* Jump to the first line touched by a step in Scenes, enabling its filter if needed. */
+  onJump?: (episode: string, clipId: string) => void;
 }
 
 /* The history next to Undo: the newest steps first. Any step still in effect can be taken back alone, several can
    be ticked and taken back together, and "Back to here" takes back every step after one. Taking back is a step of
    its own, so the list only grows, and a take-back can itself be taken back. */
-export function History({ roles, labelText, version, onRevert }: HistoryProps) {
+export function History({ roles, labelText, version, onRevert, onJump }: HistoryProps) {
   const [open, setOpen] = useState(false);
   const [limit, setLimit] = useState(PAGE);
   const [page, setPage] = useState<HistoryPage | null>(null);
@@ -183,8 +185,8 @@ export function History({ roles, labelText, version, onRevert }: HistoryProps) {
           <PopoverTitle>{tr("操作历史", "History")}</PopoverTitle>
           <p className="mt-0.5 text-xs text-muted-foreground">
             {tr(
-              "最新的在上面。撤销也算一步，可以再撤销。之后又改过的台词保持后来的样子。",
-              "Newest first. Taking back is a step too, and can be taken back. Lines changed again later keep the later change.",
+              "最新的在上面。点击条目可跳转到「场景」中的对应台词。撤销也算一步，可以再撤销。",
+              "Newest first. Click a step to jump to its line in Scenes. Taking back is a step too, and can be taken back.",
             )}
           </p>
         </div>
@@ -201,6 +203,12 @@ export function History({ roles, labelText, version, onRevert }: HistoryProps) {
           {entries.map((e) => {
             const gone = e.undone_by !== null;
             const back = after(e.batch);
+            const canJump = Boolean(onJump && e.episode && e.first);
+            const jump = () => {
+              if (!onJump || !e.episode || !e.first) return;
+              onJump(e.episode, e.first);
+              setOpen(false);
+            };
             return (
               <div
                 key={e.batch}
@@ -217,9 +225,24 @@ export function History({ roles, labelText, version, onRevert }: HistoryProps) {
                   </span>
                 </Tip>
                 <div
+                  role={canJump ? "button" : undefined}
+                  tabIndex={canJump ? 0 : undefined}
+                  onClick={canJump ? jump : undefined}
+                  onKeyDown={
+                    canJump
+                      ? (ev) => {
+                          if (ev.key === "Enter" || ev.key === " ") {
+                            ev.preventDefault();
+                            jump();
+                          }
+                        }
+                      : undefined
+                  }
                   className={cn(
                     "min-w-0 flex-1 text-sm",
                     gone && "text-muted-foreground line-through",
+                    canJump &&
+                      "rounded-sm outline-none focus-visible:ring-2 focus-visible:ring-ring",
                   )}
                 >
                   <div className="flex items-baseline gap-2">

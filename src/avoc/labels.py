@@ -932,11 +932,14 @@ def _account(batch: dict[str, Any]) -> dict[str, Any]:
     """A short account of one batch for the history list: how many lines it labeled and as whom,
     how many it marked or unmarked as low quality, and what it did to the character list."""
     lines: list[str] = []
+    first_clip: str | None = None
     to: Counter[str | None] = Counter()
     low = Counter[bool]()
     rejects = 0
     edits = 0
     for change in batch["changes"]:
+        if first_clip is None and change.get("clip"):
+            first_clip = change["clip"]
         if "edit" in change:
             edits += 1
             if change["clip"] not in lines:
@@ -964,7 +967,7 @@ def _account(batch: dict[str, Any]) -> dict[str, Any]:
         "source": batch["source"],
         "undo_of": undone_by(batch),
         "lines": len(lines),
-        "first": lines[0] if lines else None,
+        "first": lines[0] if lines else first_clip,
         "to": [{"name": name, "count": count} for name, count in to.most_common()],
         "low": low[True],
         "not_low": low[False],
